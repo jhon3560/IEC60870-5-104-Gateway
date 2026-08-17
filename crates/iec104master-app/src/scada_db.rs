@@ -1,0 +1,1145 @@
+//! SCADA 配置存储 (SQLite)。
+//!
+//! v2 数据模型:
+//! - `stations.station_id` (TEXT 业务码) 作为全库外键,`stations.id` 仅为内部 rowid;
+//! - 每条链路可独立启停 (`links.enabled`);
+//! - 点表含分类/ASDU 类型/工程变换/量程;
+//! - `station_params` 在创建子站时自动 seed 默认行;
+//! - `soe_archive` 保存 SOE 事件归档(独立写线程见 scada_runtime)。
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ScadaError {
+    #[error("数据库错误: {0}")]
+    Db(#[from] rusqlite::Error),
+    #[error("锁错误: {0}")]
+    Lock(String),
+    #[error("记录不存在: {0}")]
+    NotFound(String),
+    #[error("业务冲突: {0}")]
+    Conflict(String),
+}
+
+impl From<std::sync::PoisonError<std::sync::MutexGuard<'_, Connection>>> for ScadaError {
+    fn from(e: std::sync::PoisonError<std::sync::MutexGuard<'_, Connection>>) -> Self {
+        ScadaError::Lock(e.to_string())
+    }
+}
+
+pub type Result<T> = std::result::Result<T, ScadaError>;
+
+// ---------------------------------------------------------------------------
+// 实体
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Group {
+    pub id: i64,
+    pub name: String,
+    pub parent_id: Option<i64>,
+    pub sort_order: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Station {
+    pub id: i64,
+    pub station_id: String,
+    pub group_id: i64,
+    pub name: String,
+    /// 是否随程序启动(持久化的期望运行态)。
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Link {
+    pub id: i64,
+    pub station_id: String,
+    pub link_id: String,
+    pub name: String,
+    pub ip: String,
+    pub port: u16,
+    pub common_addr: u16,
+    /// primary | backup | bypass
+    pub role: String,
+    pub priority: i32,
+    pub enabled: bool,
+    // TLS
+    pub use_tls: bool,
+    pub ca_file: String,
+    pub cert_file: String,
+    pub key_file: String,
+    pub accept_invalid_certs: bool,
+    /// 接受与主机名不匹配的证书(现场证书 CN/SAN 为设备序列号时开启)。
+    pub accept_invalid_hostnames: bool,
+    pub tls_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Point {
+    pub id: i64,
+    pub station_id: String,
+    pub point_id: i32,
+    pub target_name: String,
+    /// YX | YC | SOE | KWH
+    pub category: String,
+    /// IEC104 类型标识 (如 1=M_SP_NA_1, 13=M_ME_NC_1)。0 = 自动匹配。
+    pub asdu_type_id: i32,
+    pub unit: String,
+    pub scale: Option<f64>,
+    pub offset: Option<f64>,
+    pub invert: bool,
+    pub range_lo: Option<f64>,
+    pub range_hi: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StationParams {
+    pub station_id: String,
+    pub asdu_addr_len: i32,
+    pub cot_len: i32,
+    pub ioa_len: i32,
+    pub t0: i32,
+    pub t1: i32,
+    pub t2: i32,
+    pub t3: i32,
+    pub k: i32,
+    pub w: i32,
+    /// 总召 IOA: 0 = 标准(无 IOA), 1 = 使用 IOA 0 的总召帧(部分厂商方言)
+    pub gi_ioa: i32,
+    pub gi_interval: i32,
+    pub counter_interval: i32,
+    pub clock_sync_interval: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoeRecord {
+    pub id: i64,
+    pub station_id: String,
+    /// ISO8601 UTC
+    pub ts: String,
+    pub point_id: i32,
+    pub target_name: String,
+    pub old_value: String,
+    pub new_value: String,
+    pub quality: String,
+    pub source_link: String,
+}
+
+// ---------------------------------------------------------------------------
+// 数据库
+// ---------------------------------------------------------------------------
+
+const SCHEMA_VERSION: i32 = 6;
+
+pub struct Database {
+    pub conn: Mutex<Connection>,
+}
+
+impl Database {
+    pub fn open(path: PathBuf) -> Result<Self> {
+        let conn = Connection::open(&path)?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        let db = Database { conn: Mutex::new(conn) };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    /// 测试用:打开内存库。
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+        let db = Database { conn: Mutex::new(conn) };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    fn migrate(&self) -> Result<()> {
+        let conn = self.conn.lock()?;
+        let ver: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if ver >= SCHEMA_VERSION {
+            return Ok(());
+        }
+        if ver < 2 {
+            // 预发布阶段:旧版 schema 直接重建(无生产数据)。
+            conn.execute_batch(
+                r#"
+                DROP TABLE IF EXISTS soe_archive;
+                DROP TABLE IF EXISTS station_params;
+                DROP TABLE IF EXISTS points;
+                DROP TABLE IF EXISTS links;
+                DROP TABLE IF EXISTS stations;
+                DROP TABLE IF EXISTS groups;
+                DROP TABLE IF EXISTS app_settings;
+
+                CREATE TABLE groups (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    parent_id INTEGER,
+                    sort_order INTEGER DEFAULT 0
+                );
+                CREATE TABLE stations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    station_id TEXT NOT NULL UNIQUE,
+                    group_id INTEGER NOT NULL,
+                    name TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE
+                );
+                CREATE TABLE links (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    station_id TEXT NOT NULL,
+                    link_id TEXT NOT NULL,
+                    name TEXT NOT NULL DEFAULT '',
+                    ip TEXT NOT NULL DEFAULT '127.0.0.1',
+                    port INTEGER NOT NULL DEFAULT 2404,
+                    common_addr INTEGER NOT NULL DEFAULT 1,
+                    role TEXT NOT NULL DEFAULT 'primary',
+                    priority INTEGER NOT NULL DEFAULT 100,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    use_tls INTEGER NOT NULL DEFAULT 0,
+                    ca_file TEXT NOT NULL DEFAULT '',
+                    cert_file TEXT NOT NULL DEFAULT '',
+                    key_file TEXT NOT NULL DEFAULT '',
+                    accept_invalid_certs INTEGER NOT NULL DEFAULT 0,
+                    accept_invalid_hostnames INTEGER NOT NULL DEFAULT 0,
+                    tls_version TEXT NOT NULL DEFAULT 'auto',
+                    UNIQUE(station_id, link_id),
+                    FOREIGN KEY (station_id) REFERENCES stations(station_id) ON DELETE CASCADE
+                );
+                CREATE TABLE points (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    station_id TEXT NOT NULL,
+                    point_id INTEGER NOT NULL,
+                    target_name TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL DEFAULT 'YC',
+                    asdu_type_id INTEGER NOT NULL DEFAULT 0,
+                    unit TEXT NOT NULL DEFAULT '',
+                    scale REAL,
+                    offset REAL,
+                    invert INTEGER NOT NULL DEFAULT 0,
+                    range_lo REAL,
+                    range_hi REAL,
+                    UNIQUE(station_id, point_id),
+                    FOREIGN KEY (station_id) REFERENCES stations(station_id) ON DELETE CASCADE
+                );
+                CREATE TABLE station_params (
+                    station_id TEXT PRIMARY KEY,
+                    asdu_addr_len INTEGER NOT NULL DEFAULT 2,
+                    cot_len INTEGER NOT NULL DEFAULT 2,
+                    ioa_len INTEGER NOT NULL DEFAULT 3,
+                    t0 INTEGER NOT NULL DEFAULT 30,
+                    t1 INTEGER NOT NULL DEFAULT 15,
+                    t2 INTEGER NOT NULL DEFAULT 10,
+                    t3 INTEGER NOT NULL DEFAULT 20,
+                    k INTEGER NOT NULL DEFAULT 12,
+                    w INTEGER NOT NULL DEFAULT 8,
+                    gi_ioa INTEGER NOT NULL DEFAULT 0,
+                    gi_interval INTEGER NOT NULL DEFAULT 0,
+                    counter_interval INTEGER NOT NULL DEFAULT 0,
+                    clock_sync_interval INTEGER NOT NULL DEFAULT 0,
+                    FOREIGN KEY (station_id) REFERENCES stations(station_id) ON DELETE CASCADE
+                );
+                CREATE TABLE soe_archive (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    station_id TEXT NOT NULL,
+                    ts TEXT NOT NULL,
+                    point_id INTEGER NOT NULL,
+                    target_name TEXT NOT NULL DEFAULT '',
+                    old_value TEXT NOT NULL DEFAULT '',
+                    new_value TEXT NOT NULL DEFAULT '',
+                    quality TEXT NOT NULL DEFAULT '',
+                    source_link TEXT NOT NULL DEFAULT ''
+                );
+                "#,
+            )?;
+        }
+        // v2 → v5: 应用设置表(InfluxDB 配置等)+ 用户表(登录鉴权)。
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_soe_station_ts ON soe_archive(station_id, ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_points_station ON points(station_id);
+            PRAGMA user_version = 5;
+            "#,
+        )?;
+        // v5 → v6: links.accept_invalid_hostnames 补列(H5,已有库)。
+        {
+            let mut has_col = false;
+            let mut stmt = conn.prepare("PRAGMA table_info(links)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for name in rows.flatten() {
+                if name == "accept_invalid_hostnames" {
+                    has_col = true;
+                }
+            }
+            if !has_col {
+                conn.execute_batch(
+                    "ALTER TABLE links ADD COLUMN accept_invalid_hostnames INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+            conn.execute_batch("PRAGMA user_version = 6;")?;
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // 应用设置(键值)
+    // -----------------------------------------------------------------------
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock()?;
+        conn.query_row(
+            "SELECT value FROM app_settings WHERE key=?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.lock()?.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // 单位
+    // -----------------------------------------------------------------------
+
+    pub fn list_groups(&self) -> Result<Vec<Group>> {
+        let conn = self.conn.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, parent_id, sort_order FROM groups ORDER BY sort_order, id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Group {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                parent_id: row.get(2)?,
+                sort_order: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn create_group(&self, name: &str, parent_id: Option<i64>) -> Result<Group> {
+        let conn = self.conn.lock()?;
+        conn.execute(
+            "INSERT INTO groups (name, parent_id) VALUES (?1, ?2)",
+            params![name, parent_id],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(Group { id, name: name.to_string(), parent_id, sort_order: 0 })
+    }
+
+    pub fn rename_group(&self, id: i64, name: &str) -> Result<()> {
+        let n = self.conn.lock()?.execute(
+            "UPDATE groups SET name=?1 WHERE id=?2",
+            params![name, id],
+        )?;
+        if n == 0 { return Err(ScadaError::NotFound(format!("单位 {id}"))); }
+        Ok(())
+    }
+
+    pub fn move_group(&self, id: i64, parent_id: Option<i64>) -> Result<()> {
+        // 禁止把自己挂到自己/自己的子孙下,否则树环。
+        let mut cur = parent_id;
+        while let Some(p) = cur {
+            if p == id { return Err(ScadaError::Conflict("不能移动到自身或子孙单位下".into())); }
+            let conn = self.conn.lock()?;
+            cur = conn
+                .query_row("SELECT parent_id FROM groups WHERE id=?1", params![p], |r| r.get(0))
+                .optional()?
+                .flatten();
+        }
+        let n = self.conn.lock()?.execute(
+            "UPDATE groups SET parent_id=?1 WHERE id=?2",
+            params![parent_id, id],
+        )?;
+        if n == 0 { return Err(ScadaError::NotFound(format!("单位 {id}"))); }
+        Ok(())
+    }
+
+    pub fn delete_group(&self, id: i64) -> Result<()> {
+        // 子单位上移一级,再删(级联删除其子站)。
+        let conn = self.conn.lock()?;
+        let parent: Option<i64> = conn
+            .query_row("SELECT parent_id FROM groups WHERE id=?1", params![id], |r| r.get(0))
+            .optional()?
+            .flatten();
+        conn.execute(
+            "UPDATE groups SET parent_id=?1 WHERE parent_id=?2",
+            params![parent, id],
+        )?;
+        conn.execute("DELETE FROM groups WHERE id=?1", params![id])?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // 子站
+    // -----------------------------------------------------------------------
+
+    pub fn list_stations(&self) -> Result<Vec<Station>> {
+        let conn = self.conn.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, station_id, group_id, name, enabled FROM stations ORDER BY station_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Station {
+                id: row.get(0)?,
+                station_id: row.get(1)?,
+                group_id: row.get(2)?,
+                name: row.get(3)?,
+                enabled: row.get::<_, i32>(4)? != 0,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn get_station(&self, station_id: &str) -> Result<Option<Station>> {
+        let conn = self.conn.lock()?;
+        conn.query_row(
+            "SELECT id, station_id, group_id, name, enabled FROM stations WHERE station_id=?1",
+            params![station_id],
+            |row| {
+                Ok(Station {
+                    id: row.get(0)?,
+                    station_id: row.get(1)?,
+                    group_id: row.get(2)?,
+                    name: row.get(3)?,
+                    enabled: row.get::<_, i32>(4)? != 0,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn create_station(&self, group_id: i64, station_id: &str, name: &str) -> Result<Station> {
+        let station_id = station_id.trim();
+        if station_id.is_empty() {
+            return Err(ScadaError::Conflict("子站编码不能为空".into()));
+        }
+        let mut conn = self.conn.lock()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO stations (group_id, station_id, name) VALUES (?1, ?2, ?3)",
+            params![group_id, station_id, name],
+        )?;
+        let id = tx.last_insert_rowid();
+        // seed 默认协议参数,保证 scada_get_params 永远可查。
+        tx.execute(
+            "INSERT INTO station_params (station_id) VALUES (?1)",
+            params![station_id],
+        )?;
+        tx.commit()?;
+        Ok(Station { id, station_id: station_id.to_string(), group_id, name: name.to_string(), enabled: true })
+    }
+
+    pub fn update_station(&self, id: i64, name: &str, group_id: i64) -> Result<()> {
+        let n = self.conn.lock()?.execute(
+            "UPDATE stations SET name=?1, group_id=?2 WHERE id=?3",
+            params![name, group_id, id],
+        )?;
+        if n == 0 { return Err(ScadaError::NotFound(format!("子站 {id}"))); }
+        Ok(())
+    }
+
+    pub fn set_station_enabled(&self, id: i64, enabled: bool) -> Result<()> {
+        let n = self.conn.lock()?.execute(
+            "UPDATE stations SET enabled=?1 WHERE id=?2",
+            params![enabled as i32, id],
+        )?;
+        if n == 0 { return Err(ScadaError::NotFound(format!("子站 {id}"))); }
+        Ok(())
+    }
+
+    pub fn delete_station(&self, id: i64) -> Result<()> {
+        self.conn.lock()?.execute("DELETE FROM stations WHERE id=?1", params![id])?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // 链路
+    // -----------------------------------------------------------------------
+
+    pub fn list_links(&self, station_id: &str) -> Result<Vec<Link>> {
+        let conn = self.conn.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, station_id, link_id, name, ip, port, common_addr, role, priority, enabled, \
+             use_tls, ca_file, cert_file, key_file, accept_invalid_certs, accept_invalid_hostnames, tls_version \
+             FROM links WHERE station_id=?1 ORDER BY priority DESC, id",
+        )?;
+        let rows = stmt.query_map(params![station_id], |row| {
+            Ok(Link {
+                id: row.get(0)?,
+                station_id: row.get(1)?,
+                link_id: row.get(2)?,
+                name: row.get(3)?,
+                ip: row.get(4)?,
+                port: row.get(5)?,
+                common_addr: row.get(6)?,
+                role: row.get(7)?,
+                priority: row.get(8)?,
+                enabled: row.get::<_, i32>(9)? != 0,
+                use_tls: row.get::<_, i32>(10)? != 0,
+                ca_file: row.get(11)?,
+                cert_file: row.get(12)?,
+                key_file: row.get(13)?,
+                accept_invalid_certs: row.get::<_, i32>(14)? != 0,
+                accept_invalid_hostnames: row.get::<_, i32>(15)? != 0,
+                tls_version: row.get(16)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn get_link(&self, link_id_db: i64) -> Result<Option<Link>> {
+        let conn = self.conn.lock()?;
+        conn.query_row(
+            "SELECT id, station_id, link_id, name, ip, port, common_addr, role, priority, enabled, \
+             use_tls, ca_file, cert_file, key_file, accept_invalid_certs, accept_invalid_hostnames, tls_version \
+             FROM links WHERE id=?1",
+            params![link_id_db],
+            |row| {
+                Ok(Link {
+                    id: row.get(0)?,
+                    station_id: row.get(1)?,
+                    link_id: row.get(2)?,
+                    name: row.get(3)?,
+                    ip: row.get(4)?,
+                    port: row.get(5)?,
+                    common_addr: row.get(6)?,
+                    role: row.get(7)?,
+                    priority: row.get(8)?,
+                    enabled: row.get::<_, i32>(9)? != 0,
+                    use_tls: row.get::<_, i32>(10)? != 0,
+                    ca_file: row.get(11)?,
+                    cert_file: row.get(12)?,
+                    key_file: row.get(13)?,
+                    accept_invalid_certs: row.get::<_, i32>(14)? != 0,
+                    accept_invalid_hostnames: row.get::<_, i32>(15)? != 0,
+                    tls_version: row.get(16)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn create_link(&self, link: &Link) -> Result<Link> {
+        let conn = self.conn.lock()?;
+        conn.execute(
+            "INSERT INTO links (station_id, link_id, name, ip, port, common_addr, role, priority, enabled, \
+             use_tls, ca_file, cert_file, key_file, accept_invalid_certs, accept_invalid_hostnames, tls_version) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+            params![
+                link.station_id, link.link_id, link.name, link.ip, link.port, link.common_addr,
+                link.role, link.priority, link.enabled as i32,
+                link.use_tls as i32, link.ca_file, link.cert_file, link.key_file,
+                link.accept_invalid_certs as i32, link.accept_invalid_hostnames as i32, link.tls_version,
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(Link { id, ..link.clone() })
+    }
+
+    pub fn update_link(&self, link: &Link) -> Result<()> {
+        let n = self.conn.lock()?.execute(
+            "UPDATE links SET link_id=?1, name=?2, ip=?3, port=?4, common_addr=?5, role=?6, \
+             priority=?7, enabled=?8, use_tls=?9, ca_file=?10, cert_file=?11, key_file=?12, \
+             accept_invalid_certs=?13, accept_invalid_hostnames=?14, tls_version=?15 WHERE id=?16",
+            params![
+                link.link_id, link.name, link.ip, link.port, link.common_addr,
+                link.role, link.priority, link.enabled as i32,
+                link.use_tls as i32, link.ca_file, link.cert_file, link.key_file,
+                link.accept_invalid_certs as i32, link.accept_invalid_hostnames as i32, link.tls_version, link.id,
+            ],
+        )?;
+        if n == 0 { return Err(ScadaError::NotFound(format!("链路 {}", link.id))); }
+        Ok(())
+    }
+
+    pub fn delete_link(&self, id: i64) -> Result<()> {
+        self.conn.lock()?.execute("DELETE FROM links WHERE id=?1", params![id])?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // 测点
+    // -----------------------------------------------------------------------
+
+    pub fn list_points(&self, station_id: &str) -> Result<Vec<Point>> {
+        let conn = self.conn.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, station_id, point_id, target_name, category, asdu_type_id, unit, \
+             scale, offset, invert, range_lo, range_hi \
+             FROM points WHERE station_id=?1 ORDER BY point_id",
+        )?;
+        let rows = stmt.query_map(params![station_id], |row| {
+            Ok(Point {
+                id: row.get(0)?,
+                station_id: row.get(1)?,
+                point_id: row.get(2)?,
+                target_name: row.get(3)?,
+                category: row.get(4)?,
+                asdu_type_id: row.get(5)?,
+                unit: row.get(6)?,
+                scale: row.get(7)?,
+                offset: row.get(8)?,
+                invert: row.get::<_, i32>(9)? != 0,
+                range_lo: row.get(10)?,
+                range_hi: row.get(11)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn create_point(&self, p: &Point) -> Result<Point> {
+        let conn = self.conn.lock()?;
+        conn.execute(
+            "INSERT INTO points (station_id, point_id, target_name, category, asdu_type_id, unit, \
+             scale, offset, invert, range_lo, range_hi) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![
+                p.station_id, p.point_id, p.target_name, p.category, p.asdu_type_id, p.unit,
+                p.scale, p.offset, p.invert as i32, p.range_lo, p.range_hi,
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(Point { id, ..p.clone() })
+    }
+
+    pub fn update_point(&self, p: &Point) -> Result<()> {
+        let n = self.conn.lock()?.execute(
+            "UPDATE points SET point_id=?1, target_name=?2, category=?3, asdu_type_id=?4, unit=?5, \
+             scale=?6, offset=?7, invert=?8, range_lo=?9, range_hi=?10 WHERE id=?11",
+            params![
+                p.point_id, p.target_name, p.category, p.asdu_type_id, p.unit,
+                p.scale, p.offset, p.invert as i32, p.range_lo, p.range_hi, p.id,
+            ],
+        )?;
+        if n == 0 { return Err(ScadaError::NotFound(format!("测点 {}", p.id))); }
+        Ok(())
+    }
+
+    pub fn delete_point(&self, id: i64) -> Result<()> {
+        self.conn.lock()?.execute("DELETE FROM points WHERE id=?1", params![id])?;
+        Ok(())
+    }
+
+    /// 批量导入测点:同一子站内 (station_id, point_id) 冲突时跳过。
+    /// 返回 (新增数, 跳过数)。
+    pub fn bulk_create_points(&self, points: &[Point]) -> Result<(usize, usize)> {
+        let mut conn = self.conn.lock()?;
+        let tx = conn.transaction()?;
+        let mut added = 0;
+        let mut skipped = 0;
+        for p in points {
+            let res = tx.execute(
+                "INSERT OR IGNORE INTO points (station_id, point_id, target_name, category, \
+                 asdu_type_id, unit, scale, offset, invert, range_lo, range_hi) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    p.station_id, p.point_id, p.target_name, p.category, p.asdu_type_id, p.unit,
+                    p.scale, p.offset, p.invert as i32, p.range_lo, p.range_hi,
+                ],
+            )?;
+            if res > 0 { added += 1; } else { skipped += 1; }
+        }
+        tx.commit()?;
+        Ok((added, skipped))
+    }
+
+    // -----------------------------------------------------------------------
+    // 协议参数
+    // -----------------------------------------------------------------------
+
+    pub fn get_params(&self, station_id: &str) -> Result<StationParams> {
+        let conn = self.conn.lock()?;
+        conn.query_row(
+            "SELECT station_id, asdu_addr_len, cot_len, ioa_len, t0, t1, t2, t3, k, w, \
+             gi_ioa, gi_interval, counter_interval, clock_sync_interval \
+             FROM station_params WHERE station_id=?1",
+            params![station_id],
+            |row| {
+                Ok(StationParams {
+                    station_id: row.get(0)?,
+                    asdu_addr_len: row.get(1)?,
+                    cot_len: row.get(2)?,
+                    ioa_len: row.get(3)?,
+                    t0: row.get(4)?,
+                    t1: row.get(5)?,
+                    t2: row.get(6)?,
+                    t3: row.get(7)?,
+                    k: row.get(8)?,
+                    w: row.get(9)?,
+                    gi_ioa: row.get(10)?,
+                    gi_interval: row.get(11)?,
+                    counter_interval: row.get(12)?,
+                    clock_sync_interval: row.get(13)?,
+                })
+            },
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows =>
+                ScadaError::NotFound(format!("子站 {station_id} 的参数")),
+            other => other.into(),
+        })
+    }
+
+    pub fn upsert_params(&self, p: &StationParams) -> Result<()> {
+        self.conn.lock()?.execute(
+            "INSERT INTO station_params (station_id, asdu_addr_len, cot_len, ioa_len, t0, t1, t2, \
+             t3, k, w, gi_ioa, gi_interval, counter_interval, clock_sync_interval) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) \
+             ON CONFLICT(station_id) DO UPDATE SET \
+             asdu_addr_len=excluded.asdu_addr_len, cot_len=excluded.cot_len, ioa_len=excluded.ioa_len, \
+             t0=excluded.t0, t1=excluded.t1, t2=excluded.t2, t3=excluded.t3, \
+             k=excluded.k, w=excluded.w, gi_ioa=excluded.gi_ioa, \
+             gi_interval=excluded.gi_interval, counter_interval=excluded.counter_interval, \
+             clock_sync_interval=excluded.clock_sync_interval",
+            params![
+                p.station_id, p.asdu_addr_len, p.cot_len, p.ioa_len, p.t0, p.t1, p.t2, p.t3,
+                p.k, p.w, p.gi_ioa, p.gi_interval, p.counter_interval, p.clock_sync_interval,
+            ],
+        )?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // SOE 归档
+    // -----------------------------------------------------------------------
+
+    pub fn insert_soe(&self, r: &SoeRecord) -> Result<i64> {
+        let conn = self.conn.lock()?;
+        conn.execute(
+            "INSERT INTO soe_archive (station_id, ts, point_id, target_name, old_value, new_value, \
+             quality, source_link) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                r.station_id, r.ts, r.point_id, r.target_name, r.old_value, r.new_value,
+                r.quality, r.source_link,
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// 批量写 SOE(独立写线程调用,单事务)。
+    pub fn bulk_insert_soe(&self, rs: &[SoeRecord]) -> Result<()> {
+        let mut conn = self.conn.lock()?;
+        let tx = conn.transaction()?;
+        for r in rs {
+            tx.execute(
+                "INSERT INTO soe_archive (station_id, ts, point_id, target_name, old_value, \
+                 new_value, quality, source_link) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    r.station_id, r.ts, r.point_id, r.target_name, r.old_value, r.new_value,
+                    r.quality, r.source_link,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 查询 SOE 归档。`station_id` 为 None 查全部;`limit` 上限 5000。
+    pub fn query_soe(
+        &self,
+        station_id: Option<&str>,
+        before_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<SoeRecord>> {
+        let conn = self.conn.lock()?;
+        let limit = limit.min(5000) as i64;
+        let rows = match (station_id, before_id) {
+            (Some(s), Some(b)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, station_id, ts, point_id, target_name, old_value, new_value, \
+                     quality, source_link FROM soe_archive WHERE station_id=?1 AND id<?2 \
+                     ORDER BY id DESC LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![s, b, limit], |row| soe_from_row(row))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            }
+            (Some(s), None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, station_id, ts, point_id, target_name, old_value, new_value, \
+                     quality, source_link FROM soe_archive WHERE station_id=?1 \
+                     ORDER BY id DESC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![s, limit], |row| soe_from_row(row))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            }
+            (None, Some(b)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, station_id, ts, point_id, target_name, old_value, new_value, \
+                     quality, source_link FROM soe_archive WHERE id<?1 \
+                     ORDER BY id DESC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![b, limit], |row| soe_from_row(row))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            }
+            (None, None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, station_id, ts, point_id, target_name, old_value, new_value, \
+                     quality, source_link FROM soe_archive ORDER BY id DESC LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![limit], |row| soe_from_row(row))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            }
+        };
+        Ok(rows)
+    }
+}
+
+fn soe_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SoeRecord> {
+    Ok(SoeRecord {
+        id: row.get(0)?,
+        station_id: row.get(1)?,
+        ts: row.get(2)?,
+        point_id: row.get(3)?,
+        target_name: row.get(4)?,
+        old_value: row.get(5)?,
+        new_value: row.get(6)?,
+        quality: row.get(7)?,
+        source_link: row.get(8)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_link(station_id: &str, link_id: &str) -> Link {
+        Link {
+            id: 0,
+            station_id: station_id.to_string(),
+            link_id: link_id.to_string(),
+            name: format!("链路{link_id}"),
+            ip: "127.0.0.1".into(),
+            port: 2404,
+            common_addr: 1,
+            role: "primary".into(),
+            priority: 100,
+            enabled: true,
+            use_tls: false,
+            ca_file: String::new(),
+            cert_file: String::new(),
+            key_file: String::new(),
+            accept_invalid_certs: false,
+            accept_invalid_hostnames: false,
+            tls_version: "auto".into(),
+        }
+    }
+
+    fn sample_point(station_id: &str, point_id: i32) -> Point {
+        Point {
+            id: 0,
+            station_id: station_id.to_string(),
+            point_id,
+            target_name: format!("P{point_id}"),
+            category: "YX".into(),
+            asdu_type_id: 1,
+            unit: String::new(),
+            scale: Some(1.0),
+            offset: Some(0.0),
+            invert: false,
+            range_lo: None,
+            range_hi: None,
+        }
+    }
+
+    #[test]
+    fn station_creation_seeds_params() {
+        let db = Database::open_in_memory().unwrap();
+        let g = db.create_group("华北", None).unwrap();
+        let s = db.create_station(g.id, "RTU001", "1号机组").unwrap();
+        let p = db.get_params(&s.station_id).unwrap();
+        assert_eq!(p.asdu_addr_len, 2);
+        assert_eq!(p.ioa_len, 3);
+        assert_eq!(p.t0, 30);
+    }
+
+    #[test]
+    fn station_id_unique_conflict() {
+        let db = Database::open_in_memory().unwrap();
+        let g = db.create_group("g", None).unwrap();
+        db.create_station(g.id, "RTU001", "a").unwrap();
+        assert!(db.create_station(g.id, "RTU001", "b").is_err());
+    }
+
+    #[test]
+    fn link_crud_and_cascade() {
+        let db = Database::open_in_memory().unwrap();
+        let g = db.create_group("g", None).unwrap();
+        let s = db.create_station(g.id, "RTU001", "a").unwrap();
+        let l = db.create_link(&sample_link(&s.station_id, "L1")).unwrap();
+        assert_eq!(db.list_links(&s.station_id).unwrap().len(), 1);
+
+        // update
+        let mut l2 = l.clone();
+        l2.port = 2500;
+        l2.priority = 200;
+        db.update_link(&l2).unwrap();
+        assert_eq!(db.list_links(&s.station_id).unwrap()[0].port, 2500);
+
+        // unique (station, link_id)
+        assert!(db.create_link(&sample_link(&s.station_id, "L1")).is_err());
+
+        // delete
+        db.delete_link(l.id).unwrap();
+        assert!(db.list_links(&s.station_id).unwrap().is_empty());
+
+        // cascade on station delete
+        let l3 = db.create_link(&sample_link(&s.station_id, "L2")).unwrap();
+        db.delete_station(s.id).unwrap();
+        assert!(db.get_link(l3.id).unwrap().is_none());
+        assert!(db.get_params("RTU001").is_err());
+    }
+
+    #[test]
+    fn point_crud_bulk_and_params_upsert() {
+        let db = Database::open_in_memory().unwrap();
+        let g = db.create_group("g", None).unwrap();
+        let s = db.create_station(g.id, "RTU001", "a").unwrap();
+
+        let p = db.create_point(&sample_point(&s.station_id, 1)).unwrap();
+        assert_eq!(db.list_points(&s.station_id).unwrap().len(), 1);
+
+        let mut p2 = p.clone();
+        p2.scale = Some(0.5);
+        db.update_point(&p2).unwrap();
+        assert_eq!(db.list_points(&s.station_id).unwrap()[0].scale, Some(0.5));
+
+        // unique (station, point_id)
+        assert!(db.create_point(&sample_point(&s.station_id, 1)).is_err());
+
+        db.delete_point(p.id).unwrap();
+        assert!(db.list_points(&s.station_id).unwrap().is_empty());
+
+        // bulk with conflicts
+        let pts = vec![
+            sample_point(&s.station_id, 1),
+            sample_point(&s.station_id, 1),
+            sample_point(&s.station_id, 2),
+        ];
+        let (added, skipped) = db.bulk_create_points(&pts).unwrap();
+        assert_eq!((added, skipped), (2, 1));
+
+        // params upsert
+        let mut pr = db.get_params(&s.station_id).unwrap();
+        pr.ioa_len = 2;
+        pr.t1 = 5;
+        db.upsert_params(&pr).unwrap();
+        let pr2 = db.get_params(&s.station_id).unwrap();
+        assert_eq!(pr2.ioa_len, 2);
+        assert_eq!(pr2.t1, 5);
+    }
+
+    #[test]
+    fn group_tree_operations() {
+        let db = Database::open_in_memory().unwrap();
+        let root = db.create_group("华北", None).unwrap();
+        let child = db.create_group("风陵渡", Some(root.id)).unwrap();
+        let leaf = db.create_group("1号机组", Some(child.id)).unwrap();
+
+        // move 不能造成环
+        assert!(db.move_group(root.id, Some(leaf.id)).is_err());
+        // 正常移动
+        db.move_group(leaf.id, Some(root.id)).unwrap();
+        assert_eq!(db.list_groups().unwrap().iter().find(|g| g.id == leaf.id).unwrap().parent_id, Some(root.id));
+
+        // 删除中间层:子单位上移
+        db.delete_group(child.id).unwrap();
+        let groups = db.list_groups().unwrap();
+        assert!(groups.iter().all(|g| g.id != child.id));
+    }
+
+    #[test]
+    fn soe_archive_roundtrip() {
+        let db = Database::open_in_memory().unwrap();
+        let g = db.create_group("g", None).unwrap();
+        let s = db.create_station(g.id, "RTU001", "a").unwrap();
+        let recs: Vec<SoeRecord> = (0..10)
+            .map(|i| SoeRecord {
+                id: 0,
+                station_id: s.station_id.clone(),
+                ts: format!("2026-01-01T00:00:{i:02}.000Z"),
+                point_id: i,
+                target_name: format!("P{i}"),
+                old_value: "0".into(),
+                new_value: "1".into(),
+                quality: "OK".into(),
+                source_link: "L1".into(),
+            })
+            .collect();
+        db.bulk_insert_soe(&recs).unwrap();
+        let q = db.query_soe(Some(&s.station_id), None, 100).unwrap();
+        assert_eq!(q.len(), 10);
+        assert_eq!(q[0].point_id, 9, "倒序:最新在前");
+        // before_id 分页
+        let oldest_id = q[9].id;
+        let q2 = db.query_soe(Some(&s.station_id), Some(oldest_id), 100).unwrap();
+        assert!(q2.is_empty());
+    }
+}
+
+// -----------------------------------------------------------------------
+// 集群配置同步(阶段 2): 全量导出/导入 + 版本号
+// -----------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigDump {
+    pub revision: i64,
+    pub groups: Vec<Group>,
+    pub stations: Vec<Station>,
+    pub links: Vec<Link>,
+    pub points: Vec<Point>,
+    pub params: Vec<StationParams>,
+    /// 存储连接配置(JSON 字符串): 仅当 sync_storage 开启时携带,
+    /// 否则 None(节点独立数据库)。
+    #[serde(default)]
+    pub influx_config: Option<String>,
+}
+
+impl Database {
+    /// 配置版本号(集群同步用): 单调递增,时间戳毫秒 + 随机后缀避免同毫秒冲突。
+    pub fn bump_config_revision(&self) -> Result<i64> {
+        let rev = chrono::Utc::now().timestamp_millis() * 1000 + rand::random::<u16>() as i64 % 1000;
+        self.set_setting("config_rev", &rev.to_string())?;
+        Ok(rev)
+    }
+
+    pub fn config_revision(&self) -> i64 {
+        self.get_setting("config_rev")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// 全量导出配置(不含 SOE 归档与集群配置——集群配置按节点各自维护)。
+    pub fn export_config(&self) -> Result<ConfigDump> {
+        let mut dump = ConfigDump {
+            revision: self.config_revision(),
+            groups: self.list_groups()?,
+            stations: self.list_stations()?,
+            links: vec![],
+            points: vec![],
+            params: vec![],
+            influx_config: None,
+        };
+        // 存储配置: 仅在节点选择"同步存储"时携带。
+        if let Ok(Some(raw)) = self.get_setting("influx_config") {
+            if let Ok(cfg) = serde_json::from_str::<crate::scada_influx::InfluxConfig>(&raw) {
+                if cfg.sync_storage {
+                    dump.influx_config = Some(raw);
+                }
+            }
+        }
+        for s in &dump.stations {
+            dump.links.extend(self.list_links(&s.station_id)?);
+            dump.points.extend(self.list_points(&s.station_id)?);
+            if let Ok(p) = self.get_params(&s.station_id) {
+                dump.params.push(p);
+            }
+        }
+        Ok(dump)
+    }
+
+    /// 全量导入配置(整体替换配置表,单事务;SOE/集群设置不动)。
+    pub fn import_config(&self, dump: &ConfigDump) -> Result<()> {
+        let mut conn = self.conn.lock()?;
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "DELETE FROM points; DELETE FROM links; DELETE FROM station_params; \
+             DELETE FROM stations; DELETE FROM groups;",
+        )?;
+        // 单位先建(保留 id 以便子站挂载)。
+        for g in &dump.groups {
+            tx.execute(
+                "INSERT INTO groups (id, name, parent_id, sort_order) VALUES (?1,?2,?3,?4)",
+                params![g.id, g.name, g.parent_id, g.sort_order],
+            )?;
+        }
+        for s in &dump.stations {
+            tx.execute(
+                "INSERT INTO stations (id, station_id, group_id, name, enabled) VALUES (?1,?2,?3,?4,?5)",
+                params![s.id, s.station_id, s.group_id, s.name, s.enabled as i32],
+            )?;
+        }
+        for p in &dump.params {
+            tx.execute(
+                "INSERT INTO station_params (station_id, asdu_addr_len, cot_len, ioa_len, t0, t1, t2, t3, k, w, gi_ioa, gi_interval, counter_interval, clock_sync_interval) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                params![
+                    p.station_id, p.asdu_addr_len, p.cot_len, p.ioa_len, p.t0, p.t1, p.t2, p.t3,
+                    p.k, p.w, p.gi_ioa, p.gi_interval, p.counter_interval, p.clock_sync_interval,
+                ],
+            )?;
+        }
+        for l in &dump.links {
+            tx.execute(
+                "INSERT INTO links (id, station_id, link_id, name, ip, port, common_addr, role, priority, enabled, \
+                 use_tls, ca_file, cert_file, key_file, accept_invalid_certs, accept_invalid_hostnames, tls_version) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                params![
+                    l.id, l.station_id, l.link_id, l.name, l.ip, l.port, l.common_addr,
+                    l.role, l.priority, l.enabled as i32,
+                    l.use_tls as i32, l.ca_file, l.cert_file, l.key_file,
+                    l.accept_invalid_certs as i32, l.accept_invalid_hostnames as i32, l.tls_version,
+                ],
+            )?;
+        }
+        for p in &dump.points {
+            tx.execute(
+                "INSERT INTO points (id, station_id, point_id, target_name, category, asdu_type_id, unit, scale, offset, invert, range_lo, range_hi) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                params![
+                    p.id, p.station_id, p.point_id, p.target_name, p.category, p.asdu_type_id,
+                    p.unit, p.scale, p.offset, p.invert as i32, p.range_lo, p.range_hi,
+                ],
+            )?;
+        }
+        if let Some(ic) = &dump.influx_config {
+            tx.execute(
+                "INSERT INTO app_settings (key, value) VALUES ('influx_config', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![ic],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('config_rev', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![dump.revision.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}

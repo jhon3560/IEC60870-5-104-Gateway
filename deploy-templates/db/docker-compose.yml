@@ -1,0 +1,108 @@
+# SCADA 网关时序数据库部署(三选一,由 db-manage.sh 指定 profile)
+# 用法: docker compose --profile <influx|vm|vm-cluster> up -d
+version: "3.8"
+
+services:
+  # ---------- InfluxDB 1.x 单机 ----------
+  influxdb:
+    image: influxdb:1.12
+    profiles: ["influx"]
+    container_name: scada-influxdb
+    restart: unless-stopped
+    ports:
+      - "8086:8086"
+    volumes:
+      - influxdb-data:/var/lib/influxdb
+      - ./init-scada.iql:/docker-entrypoint-initdb.d/init-scada.iql:ro
+    environment:
+      TZ: "Asia/Shanghai"
+      INFLUXDB_DB: "scada"                                  # 自动建库
+      INFLUXDB_HTTP_AUTH_ENABLED: "true"                    # 强制认证(H8)
+      INFLUXDB_ADMIN_USER: "${INFLUX_ADMIN_USER:-admin}"
+      INFLUXDB_ADMIN_PASSWORD: "${INFLUX_ADMIN_PASSWORD:?请先运行 db-manage.sh 生成凭据(.env)}"
+      INFLUXDB_BIND_ADDRESS: ":8086"
+      # ---- 索引: TSI(高基数 tag 场景内存友好) ----
+      INFLUXDB_INDEX_VERSION: "tsi1"
+      # ---- 性能优化(默认值偏保守) ----
+      INFLUXDB_DATA_CACHE_MAX_MEMORY_SIZE: "536870912"      # 写缓存 512MB
+      INFLUXDB_DATA_CACHE_SNAPSHOT_MEMORY_SIZE: "26214400"  # 快照缓存 25MB
+      INFLUXDB_DATA_MAX_SERIES_PER_DATABASE: "1000000"      # 单库最大序列数
+      INFLUXDB_DATA_WAL_FSYNC_DELAY: "1s"                   # WAL 批量落盘(1s)
+      INFLUXDB_HTTP_MAX_ROW_LIMIT: "10000"                  # 单查询最大行数
+      INFLUXDB_HTTP_LOG_ENABLED: "false"                   # 关闭访问日志(降 IO)
+      INFLUXDB_DATA_QUERY_LOG_ENABLED: "false"              # 关闭慢查询日志
+
+  # ---------- VictoriaMetrics 单机 ----------
+  victoria:
+    image: victoriametrics/victoria-metrics
+    profiles: ["vm"]
+    container_name: scada-victoria
+    restart: unless-stopped
+    ports:
+      - "8428:8428"
+    volumes:
+      - victoria-data:/victoria-metrics-data
+    command:
+      - "-retentionPeriod=30d"
+      - "-memory.allowedPercent=50"
+      - "-httpAuth.username=${VM_AUTH_USER:-admin}"
+      - "-httpAuth.password=${VM_AUTH_PASSWORD:?请先运行 db-manage.sh 生成凭据(.env)}"
+
+  # ---------- VictoriaMetrics 集群 ----------
+  vmstorage-1:
+    image: victoriametrics/vmstorage
+    profiles: ["vm-cluster"]
+    container_name: scada-vmstorage-1
+    restart: unless-stopped
+    volumes:
+      - vmstorage1-data:/storage
+    command:
+      - "-storageDataPath=/storage"
+      - "-retentionPeriod=30d"
+      - "-vminsertAddr=:8400"
+      - "-vmselectAddr=:8401"
+      - "-memory.allowedPercent=50"
+  vmstorage-2:
+    image: victoriametrics/vmstorage
+    profiles: ["vm-cluster"]
+    container_name: scada-vmstorage-2
+    restart: unless-stopped
+    volumes:
+      - vmstorage2-data:/storage
+    command:
+      - "-storageDataPath=/storage"
+      - "-retentionPeriod=30d"
+      - "-vminsertAddr=:8410"
+      - "-vmselectAddr=:8411"
+      - "-memory.allowedPercent=50"
+  vminsert:
+    image: victoriametrics/vminsert
+    profiles: ["vm-cluster"]
+    container_name: scada-vminsert
+    restart: unless-stopped
+    ports:
+      - "8480:8480"
+    command:
+      - "-storageNode=vmstorage-1:8400,vmstorage-2:8410"
+      - "-replicationFactor=2"
+      - "-httpListenAddr=:8480"
+      - "-httpAuth.username=${VM_AUTH_USER:-admin}"
+      - "-httpAuth.password=${VM_AUTH_PASSWORD:?请先运行 db-manage.sh 生成凭据(.env)}"
+  vmselect:
+    image: victoriametrics/vmselect
+    profiles: ["vm-cluster"]
+    container_name: scada-vmselect
+    restart: unless-stopped
+    ports:
+      - "8481:8481"
+    command:
+      - "-storageNode=vmstorage-1:8401,vmstorage-2:8411"
+      - "-httpListenAddr=:8481"
+      - "-httpAuth.username=${VM_AUTH_USER:-admin}"
+      - "-httpAuth.password=${VM_AUTH_PASSWORD:?请先运行 db-manage.sh 生成凭据(.env)}"
+
+volumes:
+  influxdb-data:
+  victoria-data:
+  vmstorage1-data:
+  vmstorage2-data:

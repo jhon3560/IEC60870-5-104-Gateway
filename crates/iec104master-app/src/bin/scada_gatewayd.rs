@@ -1,0 +1,647 @@
+//! SCADA 数据采集网关守护进程(无头)。
+//!
+//! 职责: IEC104 采集、主备切换、SOE 归档、InfluxDB 写入 —— 不依赖图形界面。
+//! 对外提供:
+//!   - REST API  http://127.0.0.1:9090/api/... (配置 CRUD / 运行控制 / 查询)
+//!   - WebSocket  /api/ws (链路状态/活跃链路/数据增量/SOE 事件推送)
+//!
+//! 控制台(iec104master-app)通过 HTTP+WS 连接本进程进行展示与配置。
+//!
+//! 环境变量:
+//!   SCADA_GATEWAY_BIND  监听地址(默认 0.0.0.0:9090,局域网可访问)
+//!   SCADA_GATEWAY_TOKEN API 鉴权令牌(设置后所有请求须携带
+//!                       `Authorization: Bearer <token>`,空=仅限本机无鉴权)
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Path, Query, State};
+use std::net::SocketAddr;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::{SinkExt, StreamExt};
+use iec104master_app_lib::scada_auth::AuthManager;
+use iec104master_app_lib::scada_db::Database;
+use iec104master_app_lib::scada_service as svc;
+use iec104master_app_lib::scada_runtime::ScadaState;
+use serde::Deserialize;
+use std::sync::Arc;
+use tower_http::cors::CorsLayer;
+
+type AppState = Arc<ScadaState>;
+
+
+
+fn ok<T: serde::Serialize>(v: T) -> Response {
+    Json(v).into_response()
+}
+
+fn fail(e: String) -> Response {
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response()
+}
+
+fn result<T: serde::Serialize>(r: Result<T, String>) -> Response {
+    match r {
+        Ok(v) => ok(v),
+        Err(e) => fail(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 查询参数
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct LocalQuery {
+    local: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SoeQuery {
+    station_id: Option<String>,
+    before_id: Option<i64>,
+    limit: Option<usize>,
+}
+
+// ---------------------------------------------------------------------------
+// 鉴权: Cookie 会话(用户登录) 或 Bearer SCADA_GATEWAY_TOKEN(机器通道)。
+// 登录/静态资源豁免;配置写与运行操作统一要求已认证。
+// ---------------------------------------------------------------------------
+
+const SESSION_COOKIE: &str = "scada_session";
+const SESSION_MAX_AGE_SECS: u64 = 7 * 24 * 3600;
+
+/// 提取 Cookie 头中指定名称的值。
+fn cookie_value(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
+    let header = headers.get(axum::http::header::COOKIE)?.to_str().ok()?;
+    for part in header.split(';') {
+        let part = part.trim();
+        if let Some((k, v)) = part.split_once('=') {
+            if k == name {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 从请求提取会话票据: Cookie 优先;其次 Bearer/查询参数(非机器令牌)。
+/// 桌面壳(Tauri)跨源 fetch 不携带 SameSite=Lax Cookie,登录后改用 Bearer 会话票据。
+fn session_from_request(
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+    machine_token: &str,
+) -> Option<String> {
+    if let Some(sid) = cookie_value(headers, SESSION_COOKIE) {
+        return Some(sid);
+    }
+    let bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if !bearer.is_empty() && bearer != machine_token {
+        return Some(bearer.to_string());
+    }
+    if !bearer.is_empty() && machine_token.is_empty() {
+        return Some(bearer.to_string());
+    }
+    // ?token= 查询参数(仅 WS/集群互信路径接受,其余路径只认 Header)。
+    if let Some(q) = uri.query() {
+        let allow_query = {
+            let p = uri.path().strip_prefix("/api").unwrap_or(uri.path());
+            p == "/ws" || p.starts_with("/cluster/")
+        };
+        if allow_query {
+            for kv in q.split('&') {
+                if let Some((k, v)) = kv.split_once('=') {
+                    if k == "token" && !v.is_empty() && v != machine_token {
+                        return Some(v.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn auth_check(
+    State((token, auth, require_pwd_change)): State<(String, Arc<AuthManager>, bool)>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    // 登录接口豁免(自身校验用户名密码)。
+    {
+        let p = path.strip_prefix("/api").unwrap_or(&path);
+        if p == "/auth/login" {
+            log::info!("登录请求到达: {method} {path}");
+            return next.run(req).await;
+        }
+    }
+    let denied = || {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "未认证: 请登录或携带访问令牌" })),
+        )
+            .into_response()
+    };
+    // 1. 机器通道: Bearer 令牌(WS 经 ?token= 查询参数,浏览器 WebSocket 无法自定义头)。
+    if !token.is_empty() {
+        let header_ok = req
+            .headers()
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(|t| t == token)
+            .unwrap_or(false);
+        let query_ok = {
+            let p = req.uri().path().strip_prefix("/api").unwrap_or(req.uri().path());
+            (p == "/ws" || p.starts_with("/cluster/"))
+                && req
+                    .uri()
+                    .query()
+                    .map(|q| {
+                        q.split('&').any(|kv| {
+                            kv.split_once('=')
+                                .map(|(k, v)| k == "token" && v == token)
+                                .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false)
+        };
+        if header_ok || query_ok {
+            return next.run(req).await;
+        }
+    }
+    // 2. 用户通道: Cookie 会话或 Bearer 会话票据(桌面壳跨源)。
+    if let Some(sid) = session_from_request(req.headers(), req.uri(), &token) {
+        if let Some((_, default_pwd)) = auth.validate_session(&sid) {
+            // 严格模式(SCADA_GATEWAY_REQUIRE_PWD_CHANGE=1,默认关闭):
+            // 默认密码未修改前拒绝配置写与遥控(仅 GET 与 /auth/* 放行)。
+            if default_pwd && require_pwd_change {
+                let p = req.uri().path().strip_prefix("/api").unwrap_or(req.uri().path());
+                if req.method() != axum::http::Method::GET && !p.starts_with("/auth/") {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({ "error": "默认密码尚未修改: 请点击控制台左下角「修改密码」后再执行操作" })),
+                    )
+                        .into_response();
+                }
+            }
+            return next.run(req).await;
+        }
+    }
+    log::info!("鉴权失败(拒绝): {method} {path}");
+    denied()
+}
+
+fn session_user(
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+    token: &str,
+    auth: &Arc<AuthManager>,
+) -> Option<String> {
+    session_from_request(headers, uri, token).and_then(|sid| auth.validate_session(&sid).map(|(u, _)| u))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoginReq {
+    username: String,
+    password: String,
+}
+
+// ---------------------------------------------------------------------------
+// WS 广播
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// WS 广播
+// ---------------------------------------------------------------------------
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(scada): State<AppState>,
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+) -> Response {
+    // 握手时记录会话(机器令牌通道为 None,不参与会话失效)。
+    // 桌面壳跨源不带 Cookie,经 ?token= 传会话票据。
+    let token = scada.api_token();
+    let session = session_from_request(&headers, &uri, &token);
+    ws.on_upgrade(move |socket| ws_loop(socket, scada, session))
+}
+
+async fn ws_loop(socket: WebSocket, scada: AppState, session: Option<String>) {
+    let (mut tx, mut rx) = socket.split();
+    let mut events = scada.runtime.subscribe();
+    let auth = scada.auth.clone();
+    // 连上先推一帧全站状态快照。
+    let snap = serde_json::json!({
+        "kind": "status_snapshot",
+        "stations": scada.runtime.all_status(),
+    });
+    if tx.send(Message::Text(snap.to_string().into())).await.is_err() {
+        return;
+    }
+    // 会话周期校验: 登出/过期后由服务端主动断开连接。
+    let mut session_tick = tokio::time::interval(std::time::Duration::from_secs(30));
+    session_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = session_tick.tick() => {
+                if let (Some(auth), Some(sid)) = (&auth, &session) {
+                    if auth.validate_session(sid).is_none() {
+                        log::info!("WS 会话已失效,断开连接");
+                        break;
+                    }
+                }
+            }
+            ev = events.recv() => {
+                match ev {
+                    Ok(ev) => {
+                        let text = serde_json::to_string(&ev).unwrap_or_default();
+                        if tx.send(Message::Text(text.into())).await.is_err() { break; }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        log::warn!("WS 广播落后 {n} 条");
+                        let _ = tx.send(Message::Text(
+                            serde_json::json!({ "kind": "lagged", "skipped": n }).to_string().into(),
+                        )).await;
+                    }
+                    Err(_) => break,
+                }
+            }
+            msg = rx.next() => {
+                match msg {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 路由
+// ---------------------------------------------------------------------------
+
+fn router(scada: AppState, token: String, auth: Arc<AuthManager>, require_pwd_change: bool) -> Router {
+    let api = Router::new()
+        .route("/auth/login", post(move |State(scada): State<AppState>, ConnectInfo(ip): ConnectInfo<SocketAddr>, Json(b): Json<LoginReq>| async move {
+            let auth = scada.auth.clone().expect("auth not mounted");
+            match auth.login(&ip.ip().to_string(), &b.username, &b.password) {
+                Ok(sid) => {
+                    log::info!("登录成功: user={} ip={}", b.username, ip.ip());
+                    let cookie = format!(
+                        "{}={}; HttpOnly; Path=/; SameSite=Lax; Max-Age={}",
+                        SESSION_COOKIE, sid, SESSION_MAX_AGE_SECS
+                    );
+                    let default_pwd = auth.using_default_password(&b.username);
+                    let expires_at = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() + SESSION_MAX_AGE_SECS)
+                        .unwrap_or(0);
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::SET_COOKIE, cookie)],
+                        Json(serde_json::json!({
+                            "username": b.username,
+                            "defaultPwd": default_pwd,
+                            // 严格模式开关(前端据此决定是否显示改密横幅)
+                            "requirePwdChange": require_pwd_change,
+                            // 桌面壳跨源 Cookie 不被携带 → 用 Bearer 会话票据
+                            "sessionToken": sid,
+                            "expiresAt": expires_at,
+                        })),
+                    )
+                        .into_response()
+                }
+                Err(e) => {
+                    log::warn!("登录失败: user={} ip={} 原因={}", b.username, ip.ip(), e);
+                    (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": e }))).into_response()
+                }
+            }
+        }))
+        .route("/auth/logout", post(|State(scada): State<AppState>, headers: axum::http::HeaderMap, uri: axum::http::Uri| async move {
+            let auth = scada.auth.clone().expect("auth not mounted");
+            let token = scada.api_token();
+            if let Some(sid) = session_from_request(&headers, &uri, &token) {
+                auth.logout(&sid);
+            }
+            let cookie = format!("{}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0", SESSION_COOKIE);
+            (
+                StatusCode::OK,
+                [(axum::http::header::SET_COOKIE, cookie)],
+                Json(serde_json::json!({ "ok": true })),
+            )
+                .into_response()
+        }))
+        .route("/auth/me", get(|State(scada): State<AppState>, headers: axum::http::HeaderMap, uri: axum::http::Uri| async move {
+            let auth = scada.auth.clone().expect("auth not mounted");
+            let token = scada.api_token();
+            match session_user(&headers, &uri, &token, &auth) {
+                Some(u) => ok(serde_json::json!({ "username": u, "defaultPwd": auth.using_default_password(&u) })),
+                None => (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "未登录" }))).into_response(),
+            }
+        }))
+        .route("/auth/change-password", post(|State(scada): State<AppState>, headers: axum::http::HeaderMap, uri: axum::http::Uri, Json(b): Json<serde_json::Value>| async move {
+            let auth = scada.auth.clone().expect("auth not mounted");
+            let token = scada.api_token();
+            let Some(u) = session_user(&headers, &uri, &token, &auth) else {
+                return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "未登录" }))).into_response();
+            };
+            let old = b.get("oldPassword").and_then(|v| v.as_str()).unwrap_or("");
+            let new = b.get("newPassword").and_then(|v| v.as_str()).unwrap_or("");
+            match auth.change_password(&u, old, new) {
+                Ok(()) => ok(serde_json::json!({ "ok": true })),
+                Err(e) => fail(e),
+            }
+        }))
+        .route("/health", get(|State(_s): State<AppState>| async move {
+            ok(serde_json::json!({ "ok": true, "service": "scada-gatewayd", "version": env!("CARGO_PKG_VERSION") }))
+        }))
+        // 单位树
+        .route("/tree", get(|State(s): State<AppState>| async move { result(svc::get_tree(&s)) }))
+        .route("/groups", post(|State(s): State<AppState>, Json(a): Json<svc::GroupArgs>| async move { result(svc::create_group(&s, a)) }))
+        .route("/groups/{id}/rename", post(|State(s): State<AppState>, Path(id): Path<i64>, Json(a): Json<svc::GroupArgs>| async move { result(svc::rename_group(&s, id, a.name)) }))
+        .route("/groups/{id}/move", post(|State(s): State<AppState>, Path(id): Path<i64>, Json(a): Json<svc::GroupArgs>| async move { result(svc::move_group(&s, id, a.parent_id)) }))
+        .route("/groups/{id}", axum::routing::delete(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(svc::delete_group(&s, id)) }))
+        // 子站
+        .route("/stations", post(|State(s): State<AppState>, Json(a): Json<svc::StationArgs>| async move { result(svc::create_station(&s, a)) }))
+        .route("/stations/{id}", post(|State(s): State<AppState>, Path(id): Path<i64>, Json(a): Json<svc::StationArgs>| async move { result(svc::update_station(&s, id, a.name, a.group_id)) }))
+        .route("/stations/{id}/start", post(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(svc::set_station_enabled_by_id(&s, id, true)) }))
+        .route("/stations/{id}/stop", post(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(svc::set_station_enabled_by_id(&s, id, false)) }))
+        .route("/stations/{id}", axum::routing::delete(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(svc::delete_station(&s, id)) }))
+        .route("/stations/enable", post(|State(s): State<AppState>, Json(a): Json<serde_json::Value>| async move {
+            let sid = a.get("stationId").and_then(|v| v.as_str()).unwrap_or("");
+            let enabled = a.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+            result(svc::set_station_enabled(&s, sid, enabled))
+        }))
+        // 链路
+        .route("/stations/{sid}/links", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::list_links(&s, &sid)) }))
+        .route("/links", post(|State(s): State<AppState>, Json(a): Json<svc::LinkArgs>| async move { result(svc::create_link(&s, a)) }))
+        .route("/links/{id}", post(|State(s): State<AppState>, Path(id): Path<i64>, Json(a): Json<svc::LinkArgs>| async move { result(svc::update_link(&s, a, id)) }))
+        .route("/links/{id}/start", post(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(svc::set_link_enabled(&s, id, true)) }))
+        .route("/links/{id}/stop", post(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(svc::set_link_enabled(&s, id, false)) }))
+        .route("/links/{id}", axum::routing::delete(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(svc::delete_link(&s, id)) }))
+        // 测点
+        .route("/stations/{sid}/points", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::list_points(&s, &sid)) }))
+        .route("/stations/{sid}/points/csv", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::export_points_csv(&s, &sid)) }))
+        .route("/stations/{sid}/points/csv", post(|State(s): State<AppState>, Path(sid): Path<String>, body: String| async move { result(svc::import_points_csv(&s, &sid, &body)) }))
+        .route("/points/csv/template", get(|| async move { ok(svc::points_csv_template()) }))
+        .route("/points", post(|State(s): State<AppState>, Json(a): Json<svc::PointArgs>| async move { result(svc::create_point(&s, a)) }))
+        .route("/points/{id}", post(|State(s): State<AppState>, Path(id): Path<i64>, Json(a): Json<svc::PointArgs>| async move { result(svc::update_point(&s, a, id)) }))
+        .route("/points/{id}", axum::routing::delete(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(svc::delete_point(&s, id)) }))
+        .route("/points/bulk", post(|State(s): State<AppState>, Json(a): Json<Vec<svc::PointArgs>>| async move { result(svc::bulk_create_points(&s, a)) }))
+        // 参数
+        .route("/stations/{sid}/params", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::get_params(&s, &sid)) }))
+        .route("/params", post(|State(s): State<AppState>, Json(p): Json<iec104master_app_lib::scada_db::StationParams>| async move { result(svc::save_params(&s, p)) }))
+        // SOE
+        .route("/trend", get(|State(s): State<AppState>, Query(q): Query<iec104master_app_lib::scada_service::TrendQuery>| async move { result(svc::trend_query(&s, q)) }))
+        .route("/soe", get(|State(s): State<AppState>, Query(q): Query<SoeQuery>| async move { result(svc::query_soe(&s, q.station_id.as_deref(), q.before_id, q.limit)) }))
+        // 运行时状态
+        .route("/status", get(|State(s): State<AppState>, Query(q): Query<LocalQuery>| async move {
+            if q.local.as_deref().is_some_and(|v| v == "1" || v == "true") {
+                ok(svc::all_status_local(&s))
+            } else {
+                ok(svc::all_status(&s))
+            }
+        }))
+        .route("/stations/{sid}/detail", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::station_detail(&s, &sid)) }))
+        .route("/stations/{sid}/links/status", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::list_link_status(&s, &sid)) }))
+        .route("/stations/{sid}/links/{lid}/logs", get(|State(s): State<AppState>, Path((sid, lid)): Path<(String, String)>| async move { result(svc::link_logs(&s, &sid, &lid)) }))
+        // 运行控制
+        .route("/stations/{sid}/gi", post(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::send_gi(&s, &sid).await) }))
+        .route("/stations/{sid}/clock", post(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::send_clock_sync(&s, &sid).await) }))
+        .route("/stations/{sid}/counter", post(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::send_counter_read(&s, &sid).await) }))
+        .route("/control", post(|State(s): State<AppState>, Json(a): Json<svc::ControlArgs>| async move { result(svc::send_control(&s, a).await) }))
+        // InfluxDB
+        .route("/influx/config", get(|State(s): State<AppState>| async move { ok(svc::get_influx_config(&s)) }))
+        .route("/influx/config", post(|State(s): State<AppState>, Json(c): Json<iec104master_app_lib::scada_influx::InfluxConfig>| async move { result(svc::save_influx_config(&s, c)) }))
+        .route("/influx/stats", get(|State(s): State<AppState>| async move { ok(svc::get_influx_stats(&s)) }))
+        .route("/influx/test", post(|Json(c): Json<iec104master_app_lib::scada_influx::InfluxConfig>| async move { result(svc::test_influx(c)) }))
+        // 集群
+        .route("/cluster/status", get(|State(s): State<AppState>| async move { ok(svc::cluster_report(&s)) }))
+        .route("/cluster/config", get(|State(s): State<AppState>| async move { ok(svc::get_cluster_config(&s)) }))
+        .route("/cluster/config", post(|State(s): State<AppState>, Json(c): Json<iec104master_app_lib::scada_cluster::ClusterConfig>| async move { result(svc::save_cluster_config(&s, c)) }))
+        .route("/cluster/config-dump", get(|State(s): State<AppState>| async move {
+            match svc::get_config_dump(&s) {
+                Ok(d) => {
+                    let plain = serde_json::to_string(&d).unwrap_or_default();
+                    let enc = s
+                        .runtime
+                        .cluster
+                        .read()
+                        .unwrap()
+                        .as_ref()
+                        .map(|c| iec104master_app_lib::scada_cluster::encrypt_sync_payload(&plain, &c.api_token()))
+                        .unwrap_or(plain);
+                    Response::builder()
+                        .header("Content-Type", "text/plain")
+                        .body(axum::body::Body::from(enc))
+                        .unwrap()
+                        .into_response()
+                }
+                Err(e) => fail(e),
+            }
+        }))
+        .route("/cluster/config-sync", post(|State(s): State<AppState>, body: String| async move {
+            // 节点间同步负载为 AES-GCM 密文(密钥由集群令牌派生);旧版明文兼容。
+            let plain = s
+                .runtime
+                .cluster
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|c| iec104master_app_lib::scada_cluster::decrypt_sync_payload(&body, &c.api_token()))
+                .unwrap_or(body);
+            match serde_json::from_str::<iec104master_app_lib::scada_db::ConfigDump>(&plain) {
+                Ok(d) => result(svc::apply_config_sync(&s, d)),
+                Err(e) => fail(format!("同步负载解析失败: {e}")),
+            }
+        }))
+        // WS
+        .route("/ws", get(ws_handler))
+        .layer(axum::middleware::from_fn_with_state(
+            (token.clone(), auth.clone(), require_pwd_change),
+            auth_check,
+        ))
+        .with_state(scada);
+
+    // 静态前端(公开,任意主机浏览器即可打开控制台)。
+    let ui_path = std::env::var("SCADA_GATEWAY_UI")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../master-frontend/dist")
+        });
+    let static_svc = tower_http::services::ServeDir::new(&ui_path)
+        .fallback(tower_http::services::ServeFile::new(ui_path.join("index.html")));
+
+    // CORS 白名单: 桌面壳(tauri://)与本机浏览器;凭据模式不允许通配 origin。
+    let cors = CorsLayer::new()
+        .allow_origin(tower_http::cors::AllowOrigin::predicate(
+            |origin: &axum::http::HeaderValue, _req: &axum::http::request::Parts| {
+                let Ok(o) = origin.to_str() else { return false };
+                o.starts_with("http://127.0.0.1:")
+                    || o.starts_with("http://localhost:")
+                    || o.starts_with("https://127.0.0.1:")
+                    || o.starts_with("https://localhost:")
+                    || o.starts_with("tauri://localhost")
+                    || o.starts_with("http://tauri.localhost")
+            },
+        ))
+        .allow_methods([
+            axum::http::Method::GET,
+            axum::http::Method::POST,
+            axum::http::Method::PUT,
+            axum::http::Method::DELETE,
+            axum::http::Method::OPTIONS,
+        ])
+        .allow_headers([axum::http::header::CONTENT_TYPE, axum::http::header::AUTHORIZATION])
+        .allow_credentials(true);
+    Router::new()
+        .nest("/api", api)
+        .fallback_service(static_svc)
+        .layer(cors)
+}
+
+fn init_logging() {
+    let log_dir = std::env::var("SCADA_GATEWAY_LOG_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            let base = std::env::var("XDG_DATA_HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| {
+                    std::path::PathBuf::from(
+                        std::env::var("HOME").unwrap_or_else(|_| ".".into()),
+                    )
+                    .join(".local/share")
+                });
+            base.join("com.iec104master.dev/logs")
+        });
+    if let Err(e) = std::fs::create_dir_all(&log_dir) {
+        eprintln!("创建日志目录失败: {e}");
+        env_logger::init();
+        return;
+    }
+    let log_file = log_dir.join("scada-gatewayd.log");
+    let stdout = log4rs::append::console::ConsoleAppender::builder().build();
+    // 滚动策略: 单文件 20MB 触发滚动,保留 5 个历史文件(scada-gatewayd.1.log ... .5.log)。
+    use log4rs::append::rolling_file::policy::compound::roll::fixed_window::FixedWindowRollerBuilder;
+    use log4rs::append::rolling_file::policy::compound::trigger::size::SizeTrigger;
+    use log4rs::append::rolling_file::policy::compound::CompoundPolicy;
+    let policy = CompoundPolicy::new(
+        Box::new(SizeTrigger::new(20 * 1024 * 1024)),
+        Box::new(
+            FixedWindowRollerBuilder::default()
+                .build("scada-gatewayd.{}.log", 5)
+                .expect("构建滚动策略失败"),
+        ),
+    );
+    let rolling = log4rs::append::rolling_file::RollingFileAppender::builder()
+        .encoder(Box::new(log4rs::encode::pattern::PatternEncoder::new(
+            "{d(%Y-%m-%d %H:%M:%S%.3f)} {l} {m}{n}",
+        )))
+        .build(log_file, Box::new(policy))
+        .unwrap_or_else(|e| panic!("创建日志文件 appender 失败: {e}"));
+    let config = log4rs::Config::builder()
+        .appender(log4rs::config::Appender::builder().build("stdout", Box::new(stdout)))
+        .appender(log4rs::config::Appender::builder().build("file", Box::new(rolling)))
+        .build(
+            log4rs::config::Root::builder()
+                .appender("stdout")
+                .appender("file")
+                .build(log::LevelFilter::Info),
+        )
+        .unwrap();
+    log4rs::init_config(config).expect("初始化日志失败");
+    log::info!("日志文件: {}", log_dir.join("scada-gatewayd.log").display());
+}
+
+#[tokio::main]
+async fn main() {
+    init_logging();
+    let db_path = daemon_db_path();
+    log::info!("SCADA 守护进程启动,配置库: {}", db_path.display());
+    let db = Arc::new(Database::open(db_path).expect("打开配置库失败"));
+    let auth = AuthManager::new(db.clone());
+    let scada = ScadaState::with_auth(db, Some(auth.clone()));
+    *scada.api_token.write().unwrap() = std::env::var("SCADA_GATEWAY_TOKEN").unwrap_or_default();
+    // 会话表/登录限速表周期清理(防长期运行内存缓慢增长)。
+    {
+        let auth_gc = auth.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(600));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                auth_gc.gc();
+            }
+        });
+    }
+    // 集群管理器: 读取配置;enabled 时先挂门控再拉起链路(仅拥有者上线)。
+    let api_token = std::env::var("SCADA_GATEWAY_TOKEN").unwrap_or_default();
+    let mut cluster_cfg = iec104master_app_lib::scada_cluster::load_cluster_config(&scada.db);
+    if cluster_cfg.enabled && api_token.is_empty() {
+        // 空令牌时节点互信必断(心跳/config-sync 全 401)→ 自动禁用集群并持久化,
+        // 单机运行,避免 HA 节点互相判死。
+        log::error!(
+            "集群模式已启用但未设置 SCADA_GATEWAY_TOKEN: 节点互信将全部失败,已自动禁用集群(单机运行)。请配置令牌后重新启用。"
+        );
+        cluster_cfg.enabled = false;
+        let _ = svc::save_cluster_config(&scada, cluster_cfg.clone());
+    }
+    let cm = iec104master_app_lib::scada_cluster::ClusterManager::new(
+        cluster_cfg,
+        scada.db.clone(),
+        scada.runtime.clone(),
+        api_token,
+    );
+    *scada.runtime.cluster.write().unwrap() = Some(cm.clone());
+    cm.start();
+    // 为所有 enabled 子站拉起链路(集群模式下仅本节点拥有的子站)。
+    scada.runtime.start_all();
+
+    // 严格模式: 1=true 时,默认密码未改前拒绝配置写/遥控(默认 0=允许默认密码正常操作)。
+    let require_pwd_change = std::env::var("SCADA_GATEWAY_REQUIRE_PWD_CHANGE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if require_pwd_change {
+        log::info!("已启用默认密码严格模式: 未改密前配置写/遥控将被拒绝。");
+    }
+    let bind = std::env::var("SCADA_GATEWAY_BIND").unwrap_or_else(|_| "0.0.0.0:9090".into());
+    let token = std::env::var("SCADA_GATEWAY_TOKEN").unwrap_or_default();
+    if token.is_empty() {
+        log::warn!("未设置 SCADA_GATEWAY_TOKEN: 用户通道仍可用(登录密码);集群互信与机器通道不可用。");
+    } else {
+        log::info!("已启用 Bearer 令牌鉴权。");
+    }
+    let listener = tokio::net::TcpListener::bind(&bind)
+        .await
+        .unwrap_or_else(|e| panic!("绑定 {bind} 失败: {e}"));
+    log::info!("REST API 就绪: http://{bind} (WS: /api/ws)");
+    axum::serve(
+        listener,
+        router(scada, token, auth, require_pwd_change).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .expect("HTTP 服务失败");
+}
+
+fn daemon_db_path() -> std::path::PathBuf {
+    std::env::var("SCADA_GATEWAY_DB")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            let base = std::env::var("XDG_DATA_HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| {
+                    std::path::PathBuf::from(
+                        std::env::var("HOME").unwrap_or_else(|_| ".".into()),
+                    )
+                    .join(".local/share")
+                });
+            base.join("com.iec104master.dev/scada.db")
+        })
+}

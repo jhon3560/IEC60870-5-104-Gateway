@@ -1,0 +1,3 @@
+-- InfluxDB 初始化: 建库 scada + 1 年默认保留策略
+CREATE DATABASE scada
+CREATE RETENTION POLICY "rp_1y" ON "scada" DURATION 52w REPLICATION 1 DEFAULT

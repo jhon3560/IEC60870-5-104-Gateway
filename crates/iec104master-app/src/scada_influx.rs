@@ -1,0 +1,614 @@
+//! InfluxDB 1.x 时序存储对接。
+//!
+//! 设计:
+//! - **行协议写入** (line protocol),HTTP POST `/write?db=<db>&precision=ms`;
+//! - **独立写线程**: 批量聚合(1s 或 2000 行一冲),不阻塞协议路径;
+//! - **有界缓冲**: Influx 不可用时丢弃并计数,网关内存有上界;
+//! - **三类数据**:
+//!   - 测点变位(实时值,按分类分 measurement 保持原生类型):
+//!     `scada_yx`(遥信·整型) / `scada_yc`(遥测·浮点) / `scada_kwh`(电度·整型)
+//!   - SOE 事件(measurement `scada_soe`)
+//!   - 周期快照(每站定时全量上送,用于趋势曲线,间隔可配)
+//! - 配置存 SQLite,运行时热更新(开关/地址/库名改动立即生效)。
+
+use crate::scada_db::SoeRecord;
+use crate::scada_runtime::EngineeredPoint;
+use serde::{Deserialize, Serialize};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+const BATCH_LINES: usize = 2000;
+const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+/// 行缓冲上限: Influx 宕机时超出即丢,避免内存膨胀。
+const CHANNEL_CAP: usize = 20_000;
+
+// ---------------------------------------------------------------------------
+// 配置
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InfluxConfig {
+    /// 存储后端: "influx" = InfluxDB 1.x; "victoria" = VictoriaMetrics。
+    #[serde(default = "default_storage_type")]
+    pub storage_type: String,
+    /// 总开关。
+    pub enabled: bool,
+    /// 形如 http://127.0.0.1:8086 (InfluxDB 1.x HTTP API);
+    /// VictoriaMetrics 集群时为 vminsert 地址(写入入口)。
+    pub url: String,
+    /// 查询地址(可选): VictoriaMetrics 集群时为 vmselect 地址(查询入口);
+    /// 缺省与 url 相同(单机版)。
+    #[serde(default)]
+    pub query_url: Option<String>,
+    /// VictoriaMetrics 集群模式(写/查走 /insert/0/、/select/0/ 租户路径)。
+    #[serde(default)]
+    pub vm_cluster: bool,
+    /// 数据库名(需预先创建)。
+    pub database: String,
+    pub username: String,
+    pub password: String,
+    /// 周期快照间隔(秒): 0 = 仅写变位;>0 = 每隔 N 秒全量上送一次快照。
+    pub snapshot_interval_s: u32,
+    /// 是否随集群同步存储配置(含账号密码,经 AES-GCM 加密传输)。
+    /// false = 节点独立数据库(各节点配置互不影响)。
+    #[serde(default)]
+    pub sync_storage: bool,
+}
+
+fn default_storage_type() -> String { "influx".into() }
+
+impl Default for InfluxConfig {
+    fn default() -> Self {
+        Self {
+            storage_type: "influx".into(),
+            enabled: false,
+            url: "http://127.0.0.1:8086".into(),
+            query_url: None,
+            vm_cluster: false,
+            database: "scada".into(),
+            username: String::new(),
+            password: String::new(),
+            snapshot_interval_s: 60,
+            sync_storage: false,
+        }
+    }
+}
+
+impl InfluxConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        let url = &self.url;
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err("地址必须以 http:// 或 https:// 开头".into());
+        }
+        if self.database.trim().is_empty() {
+            return Err("数据库名不能为空".into());
+        }
+        Ok(())
+    }
+
+    fn write_endpoint(&self) -> String {
+        let path = if self.storage_type == "victoria" && self.vm_cluster {
+            "/insert/0/influx/write"
+        } else {
+            "/write"
+        };
+        format!("{}{}?db={}&precision=ms", self.url.trim_end_matches('/'), path, self.database)
+    }
+
+    fn ping_endpoint(&self) -> String {
+        format!("{}/ping", self.url.trim_end_matches('/'))
+    }
+
+    pub fn auth_header(&self) -> Option<String> {
+        if self.username.is_empty() {
+            None
+        } else {
+            let cred = format!("{}:{}", self.username, self.password);
+            use base64::Engine;
+            Some(format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(cred.as_bytes())
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 待写条目
+// ---------------------------------------------------------------------------
+
+pub enum InfluxItem {
+    Point {
+        station_id: String,
+        p: EngineeredPoint,
+        ts_ms: i64,
+    },
+    Soe {
+        station_id: String,
+        rec: SoeRecord,
+        ts_ms: i64,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// 统计
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InfluxStats {
+    /// 成功写入的批次数。
+    pub ok_batches: u64,
+    /// 成功写入的行数。
+    pub ok_lines: u64,
+    /// 失败批次数。
+    pub err_batches: u64,
+    /// 因缓冲满被丢弃的行数。
+    pub dropped_lines: u64,
+    /// 最后一次错误信息。
+    pub last_error: String,
+    /// 最后一次成功写入时间(Unix 秒)。
+    pub last_ok_at: Option<u64>,
+}
+
+// ---------------------------------------------------------------------------
+// Sink
+// ---------------------------------------------------------------------------
+
+pub struct InfluxSink {
+    cfg: Arc<RwLock<InfluxConfig>>,
+    tx: SyncSender<InfluxItem>,
+    stats: Arc<RwLock<InfluxStats>>,
+}
+
+impl InfluxSink {
+    pub fn new(cfg: InfluxConfig) -> Arc<Self> {
+        let cfg = Arc::new(RwLock::new(cfg));
+        let stats = Arc::new(RwLock::new(InfluxStats::default()));
+        let (tx, rx) = sync_channel::<InfluxItem>(CHANNEL_CAP);
+        let sink = Arc::new(Self { cfg: cfg.clone(), tx, stats: stats.clone() });
+
+        let cfg_t = cfg.clone();
+        let stats_t = stats.clone();
+        std::thread::Builder::new()
+            .name("scada-influx-sink".into())
+            .spawn(move || sink_loop(rx, cfg_t, stats_t))
+            .expect("failed to spawn influx sink thread");
+        sink
+    }
+
+    /// 热更新配置。
+    pub fn update_config(&self, cfg: InfluxConfig) {
+        *self.cfg.write().unwrap() = cfg;
+    }
+
+    pub fn config(&self) -> InfluxConfig {
+        self.cfg.read().unwrap().clone()
+    }
+
+    pub fn stats(&self) -> InfluxStats {
+        self.stats.read().unwrap().clone()
+    }
+
+    pub fn push_point(&self, station_id: &str, p: EngineeredPoint, ts_ms: i64) {
+        if !self.cfg.read().unwrap().enabled {
+            return;
+        }
+        self.try_send(InfluxItem::Point { station_id: station_id.to_string(), p, ts_ms });
+    }
+
+    pub fn push_soe(&self, station_id: &str, rec: SoeRecord, ts_ms: i64) {
+        if !self.cfg.read().unwrap().enabled {
+            return;
+        }
+        self.try_send(InfluxItem::Soe { station_id: station_id.to_string(), rec, ts_ms });
+    }
+
+    fn try_send(&self, item: InfluxItem) {
+        match self.tx.try_send(item) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                self.stats.write().unwrap().dropped_lines += 1;
+            }
+            Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+
+    /// 测试连接: InfluxDB 返回版本串;VictoriaMetrics 返回健康状态。
+    pub fn test(cfg: &InfluxConfig) -> Result<String, String> {
+        cfg.validate()?;
+        let agent = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build();
+        if cfg.storage_type == "victoria" {
+            let mut req = agent.get(&format!("{}/health", cfg.url.trim_end_matches('/')));
+            if let Some(auth) = cfg.auth_header() {
+                req = req.set("Authorization", &auth);
+            }
+            let resp = req.call().map_err(|e| format!("连接失败: {e}"))?;
+            let body = resp.into_string().unwrap_or_default();
+            return if body.trim() == "OK" {
+                Ok("VictoriaMetrics (OK)".into())
+            } else {
+                Err(format!("VictoriaMetrics 异常: {body}"))
+            };
+        }
+        let mut req = agent.get(&cfg.ping_endpoint());
+        if let Some(auth) = cfg.auth_header() {
+            req = req.set("Authorization", &auth);
+        }
+        let resp = req
+            .call()
+            .map_err(|e| format!("连接失败: {e}"))?;
+        // 1.8 返回 X-Influxdb-Version;1.11+ 改返 X-Influxdb-Build。
+        let version = resp
+            .header("X-Influxdb-Version")
+            .or_else(|| resp.header("X-Influxdb-Build"))
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "1.x".into());
+        Ok(version)
+    }
+}
+
+fn sink_loop(rx: Receiver<InfluxItem>, cfg: Arc<RwLock<InfluxConfig>>, stats: Arc<RwLock<InfluxStats>>) {
+    let agent = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build();
+    let mut buf: Vec<String> = Vec::with_capacity(BATCH_LINES);
+    let mut last_flush = Instant::now();
+
+    loop {
+        let cfg_now = cfg.read().unwrap().clone();
+        if !cfg_now.enabled {
+            // 停用: 持续清空管道,不写库。
+            buf.clear();
+            while rx.try_recv().is_ok() {}
+        }
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(item) => {
+                let line = match &item {
+                    InfluxItem::Point { station_id, p, ts_ms } =>
+                        point_line(station_id, p, *ts_ms),
+                    InfluxItem::Soe { station_id, rec, ts_ms } =>
+                        soe_line(station_id, rec, *ts_ms),
+                };
+                if let Some(l) = line {
+                    buf.push(l);
+                }
+                if buf.len() >= BATCH_LINES || last_flush.elapsed() >= FLUSH_INTERVAL {
+                    flush(&agent, &cfg_now, &stats, &mut buf, &mut last_flush);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if !buf.is_empty() && last_flush.elapsed() >= FLUSH_INTERVAL {
+                    flush(&agent, &cfg_now, &stats, &mut buf, &mut last_flush);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    // 退出前最后一冲。
+    let cfg_now = cfg.read().unwrap().clone();
+    if !buf.is_empty() && cfg_now.enabled {
+        flush(&agent, &cfg_now, &stats, &mut buf, &mut last_flush);
+    }
+}
+
+fn flush(
+    agent: &ureq::Agent,
+    cfg: &InfluxConfig,
+    stats: &Arc<RwLock<InfluxStats>>,
+    buf: &mut Vec<String>,
+    last_flush: &mut Instant,
+) {
+    if buf.is_empty() {
+        return;
+    }
+    let body = buf.join("\n");
+    let result = (|| -> Result<(), String> {
+        let mut req = agent.post(&cfg.write_endpoint());
+        if let Some(auth) = cfg.auth_header() {
+            req = req.set("Authorization", &auth);
+        }
+        let resp = req
+            .set("Content-Type", "text/plain")
+            .send_string(&body)
+            .map_err(|e| format!("写入失败: {e}"))?;
+        let status = resp.status();
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            let detail = resp
+                .into_string()
+                .unwrap_or_default()
+                .chars()
+                .take(300)
+                .collect::<String>();
+            Err(format!("InfluxDB 返回 HTTP {status}: {detail}"))
+        }
+    })();
+
+    let n = buf.len();
+    buf.clear();
+    *last_flush = Instant::now();
+    let mut st = stats.write().unwrap();
+    match result {
+        Ok(()) => {
+            st.ok_batches += 1;
+            st.ok_lines += n as u64;
+            st.last_ok_at = Some(chrono::Utc::now().timestamp() as u64);
+            st.last_error.clear();
+        }
+        Err(e) => {
+            st.err_batches += 1;
+            st.last_error = e;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 行协议编码
+// ---------------------------------------------------------------------------
+
+/// 转义 measurement/tag key 与 tag value: 逗号、等号、空格。
+fn escape_tag(s: &str) -> String {
+    s.replace('\\', "\\\\").replace(',', "\\,").replace('=', "\\=").replace(' ', "\\ ")
+}
+
+/// 转义字符串字段值: 双引号、反斜杠与换行/回车(防拆行注入)。
+fn escape_field_str(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\\\n")
+        .replace('\r', "\\\\r")
+}
+
+/// 按测点分类选择 measurement 与 value 字段类型:
+/// InfluxDB 1.x 字段类型由首次写入固定,不同分类混写同一字段会冲突。
+/// YX/SOE 离散量 → 整型;YC 模拟量 → 浮点;KWH 累计量 → 整型。
+pub fn category_measurement(category: &str) -> &'static str {
+    match category {
+        "YX" | "SOE" => "scada_yx",
+        "KWH" => "scada_kwh",
+        _ => "scada_yc", // YC 及未知分类按浮点
+    }
+}
+
+fn point_line(station_id: &str, p: &EngineeredPoint, ts_ms: i64) -> Option<String> {
+    let v = p.value_num;
+    if !v.is_finite() {
+        return None; // NaN/Inf 不写入时序库
+    }
+    let measurement = category_measurement(&p.category);
+    let value_field = match measurement {
+        "scada_yx" | "scada_kwh" => format!("{}i", v.round() as i64),
+        _ => format!("{v}"),
+    };
+    Some(format!(
+        "{},station_id={},point_id={} value={},raw=\"{}\",quality=\"{}\",name=\"{}\",category=\"{}\" {}",
+        measurement,
+        escape_tag(station_id),
+        p.point_id,
+        value_field,
+        escape_field_str(&p.raw),
+        escape_field_str(&p.quality),
+        escape_field_str(&p.name),
+        escape_field_str(&p.category),
+        ts_ms,
+    ))
+}
+
+fn soe_line(station_id: &str, r: &SoeRecord, ts_ms: i64) -> Option<String> {
+    Some(format!(
+        "scada_soe,station_id={},point_id={},source_link={} old_value=\"{}\",new_value=\"{}\",quality=\"{}\",name=\"{}\" {}",
+        escape_tag(station_id),
+        r.point_id,
+        escape_tag(&r.source_link),
+        escape_field_str(&r.old_value),
+        escape_field_str(&r.new_value),
+        escape_field_str(&r.quality),
+        escape_field_str(&r.target_name),
+        ts_ms,
+    ))
+}
+
+/// RFC3339 → Unix 毫秒;解析失败回退 0(由调用方用当前时间)。
+pub fn rfc3339_to_ms(ts: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(ts)
+        .map(|t| t.timestamp_millis())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_point() -> EngineeredPoint {
+        EngineeredPoint {
+            point_id: 1,
+            name: "有功功率".into(),
+            category: "YC".into(),
+            asdu_type_id: 13,
+            value: "50".into(),
+            value_num: 50.0,
+            raw: "100.000".into(),
+            unit: "MW".into(),
+            quality: "OK".into(),
+            quality_bad: false,
+            timestamp: None,
+            link_id: "L1".into(),
+            transient: None,
+            counter_carry: None,
+            counter_sequence: None,
+            counter_adjusted: None,
+        }
+    }
+
+    #[test]
+    fn point_line_protocol_format() {
+        let l = point_line("RTU001", &sample_point(), 1752300000000).unwrap();
+        assert_eq!(
+            l,
+            "scada_yc,station_id=RTU001,point_id=1 value=50,raw=\"100.000\",quality=\"OK\",name=\"有功功率\",category=\"YC\" 1752300000000"
+        );
+    }
+
+    #[test]
+    fn point_line_float_value() {
+        let mut p = sample_point();
+        p.value_num = 50.123;
+        let l = point_line("RTU001", &p, 1).unwrap();
+        assert!(l.contains("value=50.123,"), "got {l}");
+        let l2 = point_line("RTU001", &sample_point(), 1).unwrap();
+        assert!(l2.contains("value=50,"), "整数值也写 float: got {l2}");
+    }
+
+    /// 分类分 measurement 且遥信/电度写整型字段。
+    #[test]
+    fn category_measurement_and_int_types() {
+        let mut p = sample_point();
+        p.category = "YX".into();
+        p.value_num = 1.0;
+        let l = point_line("RTU001", &p, 1).unwrap();
+        assert!(l.starts_with("scada_yx,station_id=RTU001"), "got {l}");
+        assert!(l.contains("value=1i,"), "遥信应写整型: got {l}");
+
+        p.category = "KWH".into();
+        let l = point_line("RTU001", &p, 1).unwrap();
+        assert!(l.starts_with("scada_kwh,station_id=RTU001"), "got {l}");
+        assert!(l.contains("value=1i,"), "电度应写整型: got {l}");
+
+        p.category = "SOE".into();
+        let l = point_line("RTU001", &p, 1).unwrap();
+        assert!(l.starts_with("scada_yx,station_id=RTU001"), "SOE 归遥信: got {l}");
+    }
+
+    #[test]
+    fn tag_escaping() {
+        assert_eq!(escape_tag("a,b=c d"), "a\\,b\\=c\\ d");
+        let mut p = sample_point();
+        p.point_id = 7;
+        let l = point_line("ST,1=2", &p, 1).unwrap();
+        assert!(l.starts_with("scada_yc,station_id=ST\\,1\\=2,point_id=7 "), "got {l}");
+    }
+
+    #[test]
+    fn field_string_escaping() {
+        let mut p = sample_point();
+        p.quality = "OV,\"IV\"".into();
+        let l = point_line("S", &p, 1).unwrap();
+        assert!(l.contains("quality=\"OV,\\\"IV\\\"\""), "got {l}");
+    }
+
+    #[test]
+    fn soe_line_format() {
+        let rec = SoeRecord {
+            id: 9,
+            station_id: "RTU001".into(),
+            ts: "2026-01-01T00:00:00Z".into(),
+            point_id: 1,
+            target_name: "断路器".into(),
+            old_value: "0".into(),
+            new_value: "1".into(),
+            quality: "OK".into(),
+            source_link: "L1".into(),
+        };
+        let l = soe_line("RTU001", &rec, 1752300000123).unwrap();
+        assert_eq!(
+            l,
+            "scada_soe,station_id=RTU001,point_id=1,source_link=L1 old_value=\"0\",new_value=\"1\",quality=\"OK\",name=\"断路器\" 1752300000123"
+        );
+    }
+
+    #[test]
+    fn nan_rejected() {
+        let mut p = sample_point();
+        p.value_num = f64::NAN;
+        assert!(point_line("S", &p, 1).is_none());
+    }
+
+    #[test]
+    fn rfc3339_parsing() {
+        assert_eq!(rfc3339_to_ms("1970-01-01T00:00:01.250Z"), 1250);
+        assert_eq!(rfc3339_to_ms("not-a-time"), 0);
+    }
+
+    #[test]
+    fn config_validation() {
+        assert!(InfluxConfig::default().validate().is_ok());
+        let mut c = InfluxConfig::default();
+        c.url = "127.0.0.1:8086".into();
+        assert!(c.validate().is_err());
+        c.url = "http://127.0.0.1:8086".into();
+        c.database = "".into();
+        assert!(c.validate().is_err());
+    }
+
+    /// 端到端: 本地起一个假 HTTP 服务,验证 sink 批量写入的行协议与
+    /// 鉴权头、路径参数正确。
+    #[test]
+    fn sink_writes_batched_line_protocol() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut buf: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 4096];
+            // 读完整请求头(直到空行),再按 Content-Length 读完 body。
+            let header_end = loop {
+                let n = conn.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let content_len = head
+                .lines()
+                .find_map(|l| {
+                    let lower = l.to_ascii_lowercase();
+                    lower.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().ok())
+                })
+                .flatten()
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = conn.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let req = format!("{head}\n{}", String::from_utf8_lossy(&buf[header_end..]));
+            // 简单响应
+            conn.write_all(b"HTTP/1.1 204 No Content\r\nX-Influxdb-Version: 1.8.10\r\nContent-Length: 0\r\n\r\n").unwrap();
+            req
+        });
+
+        let cfg = InfluxConfig {
+            storage_type: "influx".into(),
+            enabled: true,
+            url: format!("http://{addr}"),
+            query_url: None,
+            vm_cluster: false,
+            sync_storage: false,
+            database: "scada".into(),
+            username: "admin".into(),
+            password: "secret".into(),
+            snapshot_interval_s: 0,
+        };
+        let sink = InfluxSink::new(cfg);
+        sink.push_point("RTU001", sample_point(), 1752300000000);
+        // 等 sink 线程 1s 冲一批。
+        std::thread::sleep(Duration::from_millis(1500));
+        let req = server.join().unwrap();
+
+        assert!(req.starts_with("POST /write?db=scada&precision=ms HTTP/1.1"), "got {req}");
+        assert!(req.contains("Authorization: Basic YWRtaW46c2VjcmV0"), "got {req}");
+        assert!(req.contains("scada_yc,station_id=RTU001,point_id=1 value=50,"), "got {req}");
+
+        let stats = sink.stats();
+        assert_eq!(stats.ok_batches, 1);
+        assert_eq!(stats.ok_lines, 1);
+        assert!(stats.last_ok_at.is_some());
+    }
+}

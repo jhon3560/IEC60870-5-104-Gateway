@@ -1,0 +1,237 @@
+/* ============================================================
+   SCADA 网关设计系统 —— 深空蓝专业工业风
+   令牌挂在 :root,仅 SCADA 视图使用(不影响 104 调试模式)
+   ============================================================ */
+
+:root {
+  /* 背景层级(由深到浅) */
+  --sc-bg-0: #0a0d14;            /* 页面底色 */
+  --sc-bg-1: #0f131d;            /* 侧栏 */
+  --sc-bg-2: #131826;            /* 面板/表头 */
+  --sc-bg-3: #181f31;            /* 卡片/输入框 */
+  --sc-bg-4: #232c44;            /* hover/激活 */
+  --sc-line: #1d2434;            /* 发丝分隔线 */
+  --sc-border: #27314a;          /* 常规描边 */
+  --sc-border-strong: #35436a;   /* 强描边 */
+
+  /* 文字 */
+  --sc-text-1: #e9eef8;          /* 主文字 */
+  --sc-text-2: #9aa7c0;          /* 次级 */
+  --sc-text-3: #5f6c88;          /* 弱化 */
+  --sc-text-4: #46526d;          /* 禁用 */
+
+  /* 强调与状态 */
+  --sc-accent: #58a6ff;          /* 主强调(蓝) */
+  --sc-accent-soft: rgba(88, 166, 255, 0.13);
+  --sc-accent-line: rgba(88, 166, 255, 0.45);
+  --sc-ok: #34d399;              /* 在线 */
+  --sc-ok-soft: rgba(52, 211, 153, 0.14);
+  --sc-warn: #f5b640;            /* 降级 */
+  --sc-warn-soft: rgba(245, 182, 64, 0.14);
+  --sc-err: #ff6b6b;             /* 失败/异常 */
+  --sc-err-soft: rgba(255, 107, 107, 0.14);
+  --sc-info: #5bc0ff;            /* 连接中 */
+  --sc-info-soft: rgba(91, 192, 255, 0.14);
+  --sc-mute: #6b7894;            /* 停止/中性 */
+
+  /* 几何与效果 */
+  --sc-radius: 8px;
+  --sc-radius-sm: 5px;
+  --sc-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  --sc-shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.28);
+
+  /* 字体 */
+  --sc-font: 'Noto Sans CJK SC', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+  --sc-mono: 'JetBrains Mono', ui-monospace, 'SF Mono', Consolas, 'Cascadia Mono', monospace;
+}
+
+/* ---------- 按钮 ---------- */
+.sc-btn {
+  background: var(--sc-bg-3);
+  border: 1px solid var(--sc-border);
+  color: var(--sc-text-1);
+  border-radius: var(--sc-radius-sm);
+  padding: 5px 14px;
+  font-size: 12px;
+  font-family: var(--sc-font);
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, transform 0.05s;
+}
+.sc-btn:hover { background: var(--sc-bg-4); border-color: var(--sc-border-strong); }
+.sc-btn:active { transform: translateY(1px); }
+.sc-btn:disabled { opacity: 0.4; cursor: default; }
+.sc-btn.mini { padding: 2px 9px; font-size: 11px; }
+.sc-btn.primary { background: var(--sc-accent-soft); border-color: var(--sc-accent-line); color: #7cc0ff; }
+.sc-btn.primary:hover { background: rgba(88, 166, 255, 0.22); }
+.sc-btn.ok { background: var(--sc-ok-soft); border-color: rgba(52, 211, 153, 0.4); color: var(--sc-ok); }
+.sc-btn.ok:hover { background: rgba(52, 211, 153, 0.22); }
+.sc-btn.warn { background: var(--sc-warn-soft); border-color: rgba(245, 182, 64, 0.4); color: var(--sc-warn); }
+.sc-btn.warn:hover { background: rgba(245, 182, 64, 0.22); }
+.sc-btn.danger { background: var(--sc-err-soft); border-color: rgba(255, 107, 107, 0.4); color: var(--sc-err); }
+.sc-btn.danger:hover { background: rgba(255, 107, 107, 0.22); }
+.sc-btn.ghost { background: transparent; border-color: transparent; color: var(--sc-text-2); }
+.sc-btn.ghost:hover { background: var(--sc-bg-3); color: var(--sc-text-1); }
+
+/* ---------- 输入 ---------- */
+.sc-inp, .sc-sel {
+  background: var(--sc-bg-2);
+  color: var(--sc-text-1);
+  border: 1px solid var(--sc-border);
+  border-radius: var(--sc-radius-sm);
+  padding: 6px 9px;
+  font-size: 12px;
+  font-family: var(--sc-font);
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.sc-inp:focus, .sc-sel:focus {
+  outline: none;
+  border-color: var(--sc-accent-line);
+  box-shadow: 0 0 0 2px var(--sc-accent-soft);
+}
+.sc-inp.w100, .sc-sel.w100 { width: 100%; box-sizing: border-box; }
+/* WebKitGTK 原生下拉弹层不跟随页面配色,需显式指定 option 前景/背景 */
+.sc-sel option { background: var(--sc-bg-2); color: var(--sc-text-1); }
+textarea.sc-inp { width: 100%; font-family: var(--sc-mono); line-height: 1.5; }
+
+/* ---------- 开关 ---------- */
+.sc-switch { position: relative; display: inline-block; width: 40px; height: 21px; flex-shrink: 0; }
+.sc-switch input { opacity: 0; width: 0; height: 0; }
+.sc-switch .slider {
+  position: absolute; inset: 0; cursor: pointer;
+  background: var(--sc-bg-4); border: 1px solid var(--sc-border);
+  border-radius: 999px; transition: background 0.18s, border-color 0.18s;
+}
+.sc-switch .slider::before {
+  content: ''; position: absolute; left: 2px; top: 2px;
+  width: 15px; height: 15px; border-radius: 50%;
+  background: var(--sc-text-3); transition: transform 0.18s, background 0.18s;
+}
+.sc-switch input:checked + .slider { background: var(--sc-ok-soft); border-color: rgba(52, 211, 153, 0.55); }
+.sc-switch input:checked + .slider::before { transform: translateX(19px); background: var(--sc-ok); box-shadow: 0 0 6px var(--sc-ok); }
+
+/* ---------- 卡片 ---------- */
+.sc-card {
+  background: var(--sc-bg-3);
+  border: 1px solid var(--sc-border);
+  border-radius: var(--sc-radius);
+  box-shadow: var(--sc-shadow-sm);
+}
+
+/* ---------- 面板分区 ---------- */
+.sc-section {
+  background: var(--sc-bg-2);
+  border: 1px solid var(--sc-line);
+  border-radius: var(--sc-radius);
+  padding: 14px;
+  margin-bottom: 14px;
+}
+.sc-sec-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--sc-text-1);
+  margin-bottom: 10px;
+}
+.sc-sec-head::before {
+  content: '';
+  width: 3px;
+  height: 14px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, var(--sc-accent), var(--sc-accent-soft));
+}
+
+/* ---------- 表格 ---------- */
+.sc-table { width: 100%; border-collapse: collapse; }
+.sc-table th {
+  text-align: left;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--sc-text-3);
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--sc-border);
+  background: var(--sc-bg-2);
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+.sc-table td {
+  font-size: 12px;
+  color: var(--sc-text-1);
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--sc-line);
+}
+.sc-table tbody tr { transition: background 0.1s; }
+.sc-table tbody tr:hover td { background: var(--sc-bg-4); }
+
+/* ---------- 状态点 ---------- */
+.sc-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
+.sc-dot.sm { width: 7px; height: 7px; }
+.sc-dot.glow { box-shadow: 0 0 6px currentColor; }
+
+/* ---------- 标签/徽标 ---------- */
+.sc-tag {
+  display: inline-block;
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--sc-border);
+  color: var(--sc-text-2);
+  background: var(--sc-bg-2);
+}
+.sc-tag.ok { color: var(--sc-ok); border-color: rgba(52, 211, 153, 0.4); background: var(--sc-ok-soft); }
+.sc-tag.warn { color: var(--sc-warn); border-color: rgba(245, 182, 64, 0.4); background: var(--sc-warn-soft); }
+.sc-tag.err { color: var(--sc-err); border-color: rgba(255, 107, 107, 0.4); background: var(--sc-err-soft); }
+.sc-tag.info { color: var(--sc-info); border-color: rgba(91, 192, 255, 0.4); background: var(--sc-info-soft); }
+.sc-tag.mute { color: var(--sc-mute); }
+
+/* ---------- 杂项 ---------- */
+.sc-dim { color: var(--sc-text-3); }
+.sc-dim2 { color: var(--sc-text-2); }
+.sc-mono { font-family: var(--sc-mono); }
+.sc-small { font-size: 11px; }
+.sc-empty { padding: 56px; text-align: center; color: var(--sc-text-4); font-size: 13px; }
+.sc-spacer { flex: 1; }
+
+/* 细滚动条 */
+.sc-scroll::-webkit-scrollbar { width: 8px; height: 8px; }
+.sc-scroll::-webkit-scrollbar-track { background: transparent; }
+.sc-scroll::-webkit-scrollbar-thumb { background: var(--sc-border); border-radius: 4px; }
+.sc-scroll::-webkit-scrollbar-thumb:hover { background: var(--sc-border-strong); }
+
+/* ============================================================
+   104 协议调试模式配色统一: 旧 Catppuccin 变量映射到深空蓝
+   (tokens.css 先加载,本文件后加载同优先级覆盖)
+   ============================================================ */
+:root {
+  --c-crust: #0a0d14;
+  --c-mantle: #0f131d;
+  --c-base: #0a0d14;
+  --c-surface0: #181f31;
+  --c-surface1: #232c44;
+  --c-surface2: #27314a;
+  --c-overlay0: #5f6c88;
+  --c-overlay1: #9aa7c0;
+  --c-overlay2: #e9eef8;
+  --c-subtext0: #9aa7c0;
+  --c-subtext1: #5f6c88;
+  --c-text: #e9eef8;
+  --c-blue: #58a6ff;
+  --c-lavender: #9aa7c0;
+  --c-sapphire: #5bc0ff;
+  --c-sky: #5bc0ff;
+  --c-teal: #34d399;
+  --c-green: #34d399;
+  --c-yellow: #f5b640;
+  --c-peach: #ff8f6b;
+  --c-red: #ff6b6b;
+  --c-maroon: #ff6b6b;
+  --c-mauve: #b48cff;
+  --c-pink: #ff8fb3;
+  --c-flamingo: #ff8fb3;
+  --c-rosewater: #ffd9e0;
+  --c-font: 'Noto Sans CJK SC', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+}

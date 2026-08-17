@@ -1,0 +1,1691 @@
+//! SCADA 运行时引擎。
+//!
+//! 职责分层:
+//! - `RuntimeManager`: 全站注册表 + 配置热更新(reconcile)+ 事件分发;
+//! - `StationRuntime`: 单站 = 参数/点表/链路集合 + 活跃链路仲裁 + 实时快照 + SOE;
+//! - `LinkRuntime`: 单链路 = MasterConnection 督导(supervisor)任务,负责
+//!   连接/重连/状态机/数据转发;
+//! - SOE 归档走独立写线程(批量事务),不阻塞协议路径。
+//!
+//! 主备规则(需求 3.2):所有启用链路同时连接;活跃 = 健康链路中优先级最高者;
+//! 故障自动切换;高优先级恢复后需稳定 `PREEMPT_DELAY` 秒才抢占,防抖动。
+
+use crate::scada_db::{Database, Link, Point, SoeRecord, Station, StationParams};
+use iec104sim_core::data_point::{DataPoint, DataPointValue};
+use iec104sim_core::layout::AsduLayout;
+use iec104sim_core::log_collector::LogCollector;
+use iec104sim_core::master::{MasterConfig, MasterConnection, MasterState, TlsConfig, TlsVersionPolicy};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock, Weak};
+use tokio::sync::{mpsc, watch};
+
+/// 高优先级链路恢复后的抢占稳定期(秒)。
+pub const PREEMPT_DELAY_SECS: u64 = 3;
+/// 数据轮询间隔(链路 supervisor 从 core 增量拉取)。
+const DATA_POLL_MS: u64 = 500;
+/// 每站 SOE 内存环形缓冲容量。
+const SOE_RING_CAP: usize = 2000;
+
+// ---------------------------------------------------------------------------
+// 状态定义
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkState {
+    Stopped,
+    Failed,
+    Connecting,
+    Degraded,
+    Online,
+}
+
+impl LinkState {
+    /// 仲裁评分: 在线 > 降级 > 连接中 > 失败 > 停止。
+    pub fn score(self) -> u8 {
+        match self {
+            Self::Online => 4,
+            Self::Degraded => 3,
+            Self::Connecting => 2,
+            Self::Failed => 1,
+            Self::Stopped => 0,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::Failed => "failed",
+            Self::Connecting => "connecting",
+            Self::Degraded => "degraded",
+            Self::Online => "online",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkStats {
+    pub rx_points: u64,
+    pub reconnects: u64,
+    pub last_data_secs_ago: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineeredPoint {
+    pub point_id: i32,
+    pub name: String,
+    pub category: String,
+    pub asdu_type_id: u8,
+    pub value: String,
+    /// 工程值数值(时序库写入用)。
+    pub value_num: f64,
+    pub raw: String,
+    pub unit: String,
+    pub quality: String,
+    pub quality_bad: bool,
+    pub timestamp: Option<String>,
+    pub link_id: String,
+    // ---- 协议保真度元数据(仅对应类型存在,转发第三方用) ----
+    /// 步位置 transient 位(VTI bit7)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transient: Option<bool>,
+    /// 累计量 BCR:进位标志(CY)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub counter_carry: Option<bool>,
+    /// 累计量 BCR:序号(SQ,0-31)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub counter_sequence: Option<u8>,
+    /// 累计量 BCR:计数器被调整标志(CA)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub counter_adjusted: Option<bool>,
+}
+
+// ---------------------------------------------------------------------------
+// 事件(推送给前端)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScadaEvent {
+    #[serde(rename_all = "camelCase")]
+    LinkState {
+        station_id: String,
+        link_id: String,
+        state: String,
+        detail: String,
+        stats: LinkStats,
+    },
+    #[serde(rename_all = "camelCase")]
+    ActiveLink {
+        station_id: String,
+        link_id: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Data {
+        station_id: String,
+        points: Vec<EngineeredPoint>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Soe {
+        station_id: String,
+        record: SoeRecord,
+    },
+    #[serde(rename_all = "camelCase")]
+    ClusterEvent {
+        ev: crate::scada_cluster::ClusterEvent,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// 全局状态
+// ---------------------------------------------------------------------------
+
+/// 由 Tauri 管理的全局状态: 配置库 + 运行时。
+pub struct ScadaState {
+    pub db: Arc<Database>,
+    pub runtime: Arc<RuntimeManager>,
+    /// 用户认证(网关守护进程挂载;桌面壳控制台为 None)。
+    pub auth: Option<Arc<crate::scada_auth::AuthManager>>,
+    /// 机器通道令牌(守护进程注入;桌面壳为空)。
+    pub api_token: std::sync::RwLock<String>,
+}
+
+impl ScadaState {
+    pub fn new(db: Arc<Database>) -> Arc<Self> {
+        Self::with_auth(db, None)
+    }
+
+    pub fn with_auth(db: Arc<Database>, auth: Option<Arc<crate::scada_auth::AuthManager>>) -> Arc<Self> {
+        Arc::new(Self {
+            db: db.clone(),
+            runtime: RuntimeManager::new(db),
+            auth,
+            api_token: std::sync::RwLock::new(String::new()),
+        })
+    }
+
+    /// 读取机器通道令牌。
+    pub fn api_token(&self) -> String {
+        self.api_token.read().unwrap().clone()
+    }
+}
+
+pub struct RuntimeManager {
+    /// 事件总线: 守护进程(WS)或内嵌模式订阅此通道推送前端。
+    events: tokio::sync::broadcast::Sender<ScadaEvent>,
+    db: Arc<Database>,
+    pub stations: RwLock<HashMap<String, Arc<StationRuntime>>>,
+    /// SOE 归档写通道(独立线程批量落库)。
+    soe_tx: mpsc::UnboundedSender<SoeRecord>,
+    /// InfluxDB 1.x 时序存储 sink(可热开关)。
+    pub influx: Arc<crate::scada_influx::InfluxSink>,
+    /// 集群门控(可选): 启用后仅"本节点拥有"的子站允许拉起链路。
+    pub cluster: RwLock<Option<Arc<crate::scada_cluster::ClusterManager>>>,
+}
+
+/// 从 DB 设置读取 Influx 配置(缺省用默认值)。
+pub fn load_influx_config(db: &Database) -> crate::scada_influx::InfluxConfig {
+    db.get_setting("influx_config")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+impl RuntimeManager {
+    pub fn new(db: Arc<Database>) -> Arc<Self> {
+        // 归档写线程: 每 200ms 或积压 100 条落一批。
+        let (soe_tx, mut soe_rx) = mpsc::unbounded_channel::<SoeRecord>();
+        let db_thread = db.clone();
+        std::thread::Builder::new()
+            .name("scada-soe-archive".into())
+            .spawn(move || {
+                let db = db_thread;
+                let mut buf: Vec<SoeRecord> = Vec::with_capacity(256);
+                loop {
+                    match soe_rx.blocking_recv() {
+                        Some(r) => {
+                            buf.push(r);
+                            while buf.len() < 100 {
+                                match soe_rx.try_recv() {
+                                    Ok(r) => buf.push(r),
+                                    Err(_) => break,
+                                }
+                            }
+                            if !buf.is_empty() {
+                                let batch = std::mem::take(&mut buf);
+                                if let Err(e) = db.bulk_insert_soe(&batch) {
+                                    log::error!("SOE 归档失败: {e}");
+                                }
+                            }
+                        }
+                        None => break, // 通道关闭,退出
+                    }
+                }
+            })
+            .expect("failed to spawn SOE archive thread");
+        let influx_cfg = load_influx_config(&db);
+        let influx = crate::scada_influx::InfluxSink::new(influx_cfg);
+        let (events, _) = tokio::sync::broadcast::channel::<ScadaEvent>(2048);
+        Arc::new(Self {
+            events,
+            db,
+            stations: RwLock::new(HashMap::new()),
+            soe_tx,
+            influx,
+            cluster: RwLock::new(None),
+        })
+    }
+
+    /// 订阅运行时事件(守护进程 WS 广播 / 内嵌模式转发)。
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<ScadaEvent> {
+        self.events.subscribe()
+    }
+
+    fn emit(&self, ev: &ScadaEvent) {
+        let _ = self.events.send(ev.clone());
+    }
+
+    /// 外部模块(集群)推事件。
+    pub fn emit_event(&self, ev: &ScadaEvent) {
+        let _ = self.events.send(ev.clone());
+    }
+
+    pub fn station_ids(&self) -> Vec<String> {
+        self.stations.read().unwrap().keys().cloned().collect()
+    }
+
+    /// 获取(或注册)一个站运行时。不启动任何链路。
+    fn get_or_create(self: &Arc<Self>, station_id: &str) -> Arc<StationRuntime> {
+        let mut stations = self.stations.write().unwrap();
+        if let Some(s) = stations.get(station_id) {
+            return s.clone();
+        }
+        let st = Arc::new(StationRuntime::new(
+            station_id.to_string(),
+            self.db.clone(),
+            Arc::downgrade(self),
+        ));
+        stations.insert(station_id.to_string(), st.clone());
+        st
+    }
+
+    /// 配置热更新: 按 DB 配置对齐某站的运行时(启动/停止链路、更新参数与点表)。
+    /// 幂等,可被任意配置命令调用。
+    pub fn reconcile(self: &Arc<Self>, station_id: &str) {
+        let st = self.get_or_create(station_id);
+        st.reconcile();
+    }
+
+    /// 移除一个站(删除子站时调用): 停掉所有链路并从注册表移除。
+    pub fn remove_station(self: &Arc<Self>, station_id: &str) {
+        if let Some(st) = self.stations.write().unwrap().remove(station_id) {
+            st.stop_all_links();
+        }
+    }
+
+    /// 程序启动: 为所有子站注册运行时(enabled 的拉起链路,
+    /// 停用的仅注册以显示在总览中——需求 3.7 要求一览含未运行的子站)。
+    pub fn start_all(self: &Arc<Self>) {
+        let db = self.db();
+        let stations: Vec<Station> = match db.list_stations() {
+            Ok(v) => v,
+            Err(e) => {
+                log::error!("加载子站列表失败: {e}");
+                return;
+            }
+        };
+        for s in stations {
+            // 全部注册;reconcile 内部按 enabled 决定是否拉起链路。
+            let st = self.get_or_create(&s.station_id);
+            st.reconcile();
+        }
+    }
+
+    fn db(&self) -> Arc<Database> {
+        self.db.clone()
+    }
+
+    fn soe_tx(&self) -> mpsc::UnboundedSender<SoeRecord> {
+        self.soe_tx.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 站运行时
+// ---------------------------------------------------------------------------
+
+pub struct StationRuntime {
+    pub station_id: String,
+    /// 期望运行态(镜像 DB stations.enabled)。
+    desired: AtomicBool,
+    pub name: RwLock<String>,
+    pub params: RwLock<StationParams>,
+    /// 点表: point_id → Point(工程变换配置)。
+    pub point_table: RwLock<HashMap<i32, Point>>,
+    pub links: RwLock<HashMap<String, Arc<LinkRuntime>>>,
+    pub active_link: RwLock<Option<String>>,
+    /// 实时快照: point_id → 工程值。
+    pub snapshot: RwLock<HashMap<i32, EngineeredPoint>>,
+    pub soe_ring: RwLock<VecDeque<SoeRecord>>,
+    /// 串行化 reconcile,避免并发配置变更竞态。
+    reconcile_lock: tokio::sync::Mutex<()>,
+    db: Arc<Database>,
+    mgr: Weak<RuntimeManager>,
+    arbiter_stop: tokio::sync::Notify,
+    arbiter_handle: RwLock<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl StationRuntime {
+    fn new(station_id: String, db: Arc<Database>, mgr: Weak<RuntimeManager>) -> Self {
+        let params = StationParams::default_for(&station_id);
+        Self {
+            station_id,
+            desired: AtomicBool::new(false),
+            name: RwLock::new(String::new()),
+            params: RwLock::new(params),
+            point_table: RwLock::new(HashMap::new()),
+            links: RwLock::new(HashMap::new()),
+            active_link: RwLock::new(None),
+            snapshot: RwLock::new(HashMap::new()),
+            soe_ring: RwLock::new(VecDeque::with_capacity(SOE_RING_CAP)),
+            reconcile_lock: tokio::sync::Mutex::new(()),
+            db,
+            mgr,
+            arbiter_stop: tokio::sync::Notify::new(),
+            arbiter_handle: RwLock::new(None),
+        }
+    }
+
+    fn reconcile(self: &Arc<Self>) {
+        let st = self.clone();
+        spawn_task(async move {
+            let _guard = st.reconcile_lock.lock().await;
+            let db = st.db.clone();
+
+            // 子站已删除 → 整体停止。
+            let station_row = match db.get_station(&st.station_id) {
+                Ok(Some(s)) => s,
+                Ok(None) | Err(_) => {
+                    st.stop_all_links();
+                    return;
+                }
+            };
+            *st.name.write().unwrap() = station_row.name.clone();
+            st.desired.store(station_row.enabled, Ordering::SeqCst);
+
+            if let Ok(p) = db.get_params(&st.station_id) {
+                *st.params.write().unwrap() = p;
+            }
+            if let Ok(pts) = db.list_points(&st.station_id) {
+                let mut table = st.point_table.write().unwrap();
+                table.clear();
+                for p in pts {
+                    table.insert(p.point_id, p);
+                }
+            }
+
+            let links = db.list_links(&st.station_id).unwrap_or_default();
+            // 子站停用时仅注册条目不上线,界面仍可看到全部链路。
+            // 集群门控: 非本节点拥有的子站不拉起链路。
+            let cluster_allows = st
+                .mgr
+                .upgrade()
+                .and_then(|m| m.cluster.read().unwrap().clone())
+                .map(|c| c.owns(&st.station_id))
+                .unwrap_or(true);
+            let start_enabled = st.desired.load(Ordering::SeqCst) && cluster_allows;
+            st.sync_link_entries(&links, start_enabled);
+            st.reevaluate_active();
+        });
+    }
+
+    /// 对齐链路条目与配置(始终注册条目,界面可见停用/停站链路):
+    /// - 配置变化或曾停用 → 停旧运行时,启用且站启用时用新运行时重启;
+    /// - 停用链路 → 保留停止态条目并刷新 cfg;
+    /// - 配置中已删除的链路 → 移除条目。
+    fn sync_link_entries(self: &Arc<Self>, links: &[Link], start_enabled: bool) {
+        let mut config_ids: Vec<String> = Vec::new();
+        for lc in links {
+            config_ids.push(lc.link_id.clone());
+            let existing = { self.links.read().unwrap().get(&lc.link_id).cloned() };
+            match existing {
+                Some(lr) => {
+                    let changed = lr.config_fingerprint() != fingerprint(lc);
+                    let should_start = lc.enabled && start_enabled;
+                    if changed || lr.is_stopped() {
+                        self.stop_link(&lc.link_id);
+                        if should_start {
+                            self.start_link(lc.clone());
+                        } else if let Some(lr2) = self.links.read().unwrap().get(&lc.link_id) {
+                            *lr2.cfg.write().unwrap() = lc.clone();
+                        }
+                    } else if !should_start {
+                        self.stop_link(&lc.link_id);
+                        if let Some(lr2) = self.links.read().unwrap().get(&lc.link_id) {
+                            *lr2.cfg.write().unwrap() = lc.clone();
+                        }
+                    }
+                }
+                None => {
+                    if lc.enabled && start_enabled {
+                        self.start_link(lc.clone());
+                    } else {
+                        // 注册停止态占位条目(不 spawn 督导任务)。
+                        let lr = Arc::new(LinkRuntime::new(lc.clone()));
+                        self.links.write().unwrap().insert(lc.link_id.clone(), lr);
+                    }
+                }
+            }
+        }
+        let current: Vec<String> = self.links.read().unwrap().keys().cloned().collect();
+        for id in current {
+            if !config_ids.contains(&id) {
+                self.remove_link(&id);
+            }
+        }
+    }
+
+    fn start_link(self: &Arc<Self>, lc: Link) {
+        let lr = Arc::new(LinkRuntime::new(lc));
+        {
+            let mut links = self.links.write().unwrap();
+            links.insert(lr.link_id(), lr.clone());
+        }
+        let link = lr.clone();
+        let st = Arc::downgrade(self);
+        spawn_task(link_supervisor(link, st));
+        self.ensure_arbiter();
+    }
+
+    /// 确保站仲裁任务在跑(活跃链路仲裁 + 周期总召/对时/召唤)。
+    fn ensure_arbiter(self: &Arc<Self>) {
+        {
+            let h = self.arbiter_handle.read().unwrap();
+            if h.is_some() {
+                return;
+            }
+        }
+        let st = self.clone();
+        let handle = spawn_task(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut was_active: Option<String> = None;
+            let mut last_gi: Option<tokio::time::Instant> = None;
+            let mut last_counter: Option<tokio::time::Instant> = None;
+            let mut last_clock: Option<tokio::time::Instant> = None;
+            let mut last_snapshot: Option<tokio::time::Instant> = None;
+            // 首次总召门控:等从站 M_EI_NA_1(初始化结束)或 3s 超时兜底。
+            let mut gi_pending_since: Option<tokio::time::Instant> = None;
+            loop {
+                tokio::select! {
+                    _ = st.arbiter_stop.notified() => break,
+                    _ = tick.tick() => {
+                        st.reevaluate_active();
+                        let active = st.active_link.read().unwrap().clone();
+                        let active_runtime = active.as_ref().and_then(|id| {
+                            st.links.read().unwrap().get(id).cloned()
+                        });
+                        // 首次获得活跃链路 → 总召(先等 M_EI,3s 超时兜底)。
+                        if was_active != active {
+                            was_active = active.clone();
+                            if let Some(lr) = &active_runtime {
+                                if lr.is_initialized().await {
+                                    let _ = lr.send_gi().await;
+                                    gi_pending_since = None;
+                                } else {
+                                    gi_pending_since = Some(tokio::time::Instant::now());
+                                }
+                            }
+                        }
+                        // M_EI 到达或超时 → 补发首次总召。
+                        if let (Some(since), Some(lr)) = (gi_pending_since, &active_runtime) {
+                            if lr.is_initialized().await
+                                || since.elapsed() >= std::time::Duration::from_secs(3)
+                            {
+                                let _ = lr.send_gi().await;
+                                gi_pending_since = None;
+                            }
+                        }
+                        // 周期任务(仅活跃链路)。
+                        let p = st.params.read().unwrap().clone();
+                        if let Some(lr) = &active_runtime {
+                            let now = tokio::time::Instant::now();
+                            if p.gi_interval > 0 {
+                                let due = last_gi.map(|t| now.duration_since(t).as_secs() >= p.gi_interval as u64).unwrap_or(false);
+                                if due {
+                                    last_gi = Some(now);
+                                    let _ = lr.send_gi().await;
+                                }
+                            }
+                            if p.counter_interval > 0 {
+                                let due = last_counter.map(|t| now.duration_since(t).as_secs() >= p.counter_interval as u64).unwrap_or(false);
+                                if due {
+                                    last_counter = Some(now);
+                                    let _ = lr.send_counter_read().await;
+                                }
+                            }
+                            if p.clock_sync_interval > 0 {
+                                let due = last_clock.map(|t| now.duration_since(t).as_secs() >= p.clock_sync_interval as u64).unwrap_or(false);
+                                if due {
+                                    last_clock = Some(now);
+                                    let _ = lr.send_clock_sync().await;
+                                }
+                            }
+                        }
+                        // InfluxDB 周期快照(趋势曲线数据源)。
+                        if let Some(mgr) = st.mgr.upgrade() {
+                            let icfg = mgr.influx.config();
+                            if icfg.enabled && icfg.snapshot_interval_s > 0 {
+                                let due = last_snapshot
+                                    .map(|t| tokio::time::Instant::now().duration_since(t).as_secs() >= icfg.snapshot_interval_s as u64)
+                                    .unwrap_or(true);
+                                if due {
+                                    last_snapshot = Some(tokio::time::Instant::now());
+                                    let now_ms = chrono::Utc::now().timestamp_millis();
+                                    let snap: Vec<_> =
+                                        st.snapshot.read().unwrap().values().cloned().collect();
+                                    for pt in snap {
+                                        mgr.influx.push_point(&st.station_id, pt, now_ms);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        *self.arbiter_handle.write().unwrap() = handle;
+    }
+
+    /// 停用链路督导任务,但**保留**映射条目(界面仍可见,可重新启用)。
+    fn stop_link(&self, link_id: &str) {
+        let lr = { self.links.read().unwrap().get(link_id).cloned() };
+        if let Some(lr) = lr {
+            lr.stop();
+        }
+        // 若停的是活跃链路,仲裁切到次优链路。
+        self.reevaluate_active();
+    }
+
+    /// 彻底移除链路条目(仅当链路已从配置中删除)。
+    fn remove_link(&self, link_id: &str) {
+        let lr = { self.links.write().unwrap().remove(link_id) };
+        if let Some(lr) = lr {
+            lr.stop();
+        }
+        self.reevaluate_active();
+    }
+
+    fn stop_all_links(&self) {
+        // 保留映射条目: 子站停用后界面仍展示各链路(状态=已停止)。
+        let lrs: Vec<Arc<LinkRuntime>> =
+            self.links.read().unwrap().values().cloned().collect();
+        for lr in lrs {
+            lr.stop();
+        }
+        if let Some(h) = self.arbiter_handle.write().unwrap().take() {
+            h.abort();
+        }
+        self.arbiter_stop.notify_waiters();
+        if let Some(mgr) = self.mgr.upgrade() {
+            mgr.emit(&ScadaEvent::ActiveLink { station_id: self.station_id.clone(), link_id: None });
+        }
+    }
+
+    /// 活跃链路仲裁。评分优先、同分按 priority、再按 link_id 稳定序。
+    /// 只有健康链路(在线/降级)可成为候选;高优先级链路恢复后需稳定
+    /// PREEMPT_DELAY_SECS 才抢占当前健康链路。
+    fn reevaluate_active(&self) {
+        let mgr = self.mgr.upgrade();
+        let links = self.links.read().unwrap();
+        let current = self.active_link.read().unwrap().clone();
+
+        // 收集候选: (score, priority, link_id) — 仅健康链路。
+        let mut candidates: Vec<(u8, i32, String)> = Vec::new();
+        for (id, lr) in links.iter() {
+            let score = lr.state().score();
+            if score < 3 {
+                continue; // Connecting/Failed/Stopped 不作为候选
+            }
+            candidates.push((score, lr.cfg().priority, id.clone()));
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+
+        let best = candidates.first().map(|c| c.2.clone());
+        let current_score = current
+            .as_ref()
+            .and_then(|id| links.get(id))
+            .map(|lr| lr.state().score())
+            .unwrap_or(0);
+
+        let switch = match (&current, &best) {
+            (None, Some(b)) => Some(b.clone()),
+            (Some(c), Some(b)) if c != b => {
+                let best_score = links.get(b).map(|lr| lr.state().score()).unwrap_or(0);
+                if best_score > current_score {
+                    // 更健康 → 立即切。
+                    Some(b.clone())
+                } else if best_score == current_score && best_score >= 3 {
+                    // 同健康度、优先级更高 → 需要稳定期。
+                    let stable = links
+                        .get(b)
+                        .map(|lr| lr.healthy_for_secs() >= PREEMPT_DELAY_SECS)
+                        .unwrap_or(false);
+                    if stable { Some(b.clone()) } else { None }
+                } else {
+                    None
+                }
+            }
+            // 当前链路不再健康且无候选 → 清空活跃。
+            (Some(_), None) if current_score < 3 => {
+                *self.active_link.write().unwrap() = None;
+                if let Some(mgr) = &mgr {
+                    mgr.emit(&ScadaEvent::ActiveLink {
+                        station_id: self.station_id.clone(),
+                        link_id: None,
+                    });
+                }
+                return;
+            }
+            _ => None,
+        };
+
+        if let Some(b) = switch {
+            *self.active_link.write().unwrap() = Some(b.clone());
+            if let Some(mgr) = &mgr {
+                mgr.emit(&ScadaEvent::ActiveLink {
+                    station_id: self.station_id.clone(),
+                    link_id: Some(b),
+                });
+            }
+        }
+    }
+
+    /// 数据分发(仅活跃链路的数据进入快照/SOE)。
+    pub fn dispatch(&self, link_id: &str, points: &[(u16, DataPoint)]) {
+        let mgr = self.mgr.upgrade();
+        let active = self.active_link.read().unwrap().clone();
+        if active.as_deref() != Some(link_id) {
+            return; // 非活跃链路数据丢弃(健康计数由链路层负责)
+        }
+
+        // 同一测点的 NA/TB 两个变体映射到同一 point_id: 让带时标的变体
+        // 后处理(覆盖无时标版本),快照/SOE 始终保留时标。
+        let mut ordered: Vec<(u16, DataPoint)> = points.to_vec();
+        ordered.sort_by_key(|(_, dp)| dp.timestamp.is_some());
+
+        let table = self.point_table.read().unwrap().clone();
+        let mut snap = self.snapshot.write().unwrap();
+        let mut changed: Vec<EngineeredPoint> = Vec::new();
+        let mut soe_new: Vec<SoeRecord> = Vec::new();
+        let now_ts = chrono::Utc::now().to_rfc3339();
+
+        for (_ca, dp) in &ordered {
+            let point_id = dp.ioa as i32;
+            let Some(pt) = table.get(&point_id) else { continue };
+            let new = engineer(dp, pt, link_id);
+            let old = snap.get(&point_id).cloned();
+
+            // SOE 检测: YX/SOE 类点值变化。
+            let category = pt.category.as_str();
+            let is_soe_type = category == "YX" || category == "SOE";
+            if is_soe_type {
+                if let Some(o) = &old {
+                    if o.value != new.value {
+                        let rec = SoeRecord {
+                            id: 0,
+                            station_id: self.station_id.clone(),
+                            ts: new.timestamp.clone().unwrap_or_else(|| now_ts.clone()),
+                            point_id,
+                            target_name: new.name.clone(),
+                            old_value: o.value.clone(),
+                            new_value: new.value.clone(),
+                            quality: new.quality.clone(),
+                            source_link: link_id.to_string(),
+                        };
+                        soe_new.push(rec);
+                    }
+                } else {
+                    // 首次出现: 记录一次"上送"事件(old = 未知)。
+                    let rec = SoeRecord {
+                        id: 0,
+                        station_id: self.station_id.clone(),
+                        ts: new.timestamp.clone().unwrap_or_else(|| now_ts.clone()),
+                        point_id,
+                        target_name: new.name.clone(),
+                        old_value: "-".into(),
+                        new_value: new.value.clone(),
+                        quality: new.quality.clone(),
+                        source_link: link_id.to_string(),
+                    };
+                    soe_new.push(rec);
+                }
+            }
+
+            snap.insert(point_id, new.clone());
+            changed.push(new);
+        }
+        drop(snap);
+
+        // SOE 环形缓冲 + 归档(管理器存在时)。
+        {
+            let mut ring = self.soe_ring.write().unwrap();
+            for rec in &soe_new {
+                if ring.len() >= SOE_RING_CAP {
+                    ring.pop_front();
+                }
+                ring.push_back(rec.clone());
+                if let Some(mgr) = &mgr {
+                    let _ = mgr.soe_tx().send(rec.clone());
+                    mgr.influx.push_soe(
+                        &self.station_id,
+                        rec.clone(),
+                        crate::scada_influx::rfc3339_to_ms(&rec.ts),
+                    );
+                    mgr.emit(&ScadaEvent::Soe { station_id: self.station_id.clone(), record: rec.clone() });
+                }
+            }
+        }
+
+        // InfluxDB 时序写入(变位)。
+        if let Some(mgr) = &mgr {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            for p in &changed {
+                let ts_ms = p
+                    .timestamp
+                    .as_deref()
+                    .map(crate::scada_influx::rfc3339_to_ms)
+                    .filter(|&t| t > 0)
+                    .unwrap_or(now_ms);
+                mgr.influx.push_point(&self.station_id, p.clone(), ts_ms);
+            }
+        }
+
+        if !changed.is_empty() {
+            if let Some(mgr) = &mgr {
+                mgr.emit(&ScadaEvent::Data { station_id: self.station_id.clone(), points: changed });
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 链路运行时
+// ---------------------------------------------------------------------------
+
+pub struct LinkRuntime {
+    cfg: RwLock<Link>,
+    /// 连接句柄槽: supervisor 连接期间放这里,命令层取 &self 发送。
+    conn: Arc<tokio::sync::Mutex<Option<MasterConnection>>>,
+    state_tx: watch::Sender<LinkState>,
+    detail: RwLock<String>,
+    stats: RwLock<LinkStats>,
+    stop_flag: AtomicBool,
+    stop_notify: tokio::sync::Notify,
+    healthy_since: RwLock<Option<tokio::time::Instant>>,
+    pub log: Arc<LogCollector>,
+    /// 数据增量水位(跨重连保持,避免重连后重放旧数据)。
+    last_seq: AtomicU64,
+}
+
+/// 任务投递抽象: 生产环境(同步命令线程)走 Tauri 全局运行时;
+/// 测试环境(#[tokio::test])走当前 tokio 上下文。
+/// tokio 上下文存在时返回 JoinHandle(供仲裁任务 abort)。
+pub fn spawn_task<F>(fut: F) -> Option<tokio::task::JoinHandle<()>>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        Some(handle.spawn(fut))
+    } else {
+        tauri::async_runtime::spawn(fut);
+        None
+    }
+}
+
+fn fingerprint(l: &Link) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    l.link_id.hash(&mut h);
+    l.name.hash(&mut h);
+    l.ip.hash(&mut h);
+    l.port.hash(&mut h);
+    l.common_addr.hash(&mut h);
+    l.role.hash(&mut h);
+    l.priority.hash(&mut h);
+    l.use_tls.hash(&mut h);
+    l.ca_file.hash(&mut h);
+    l.cert_file.hash(&mut h);
+    l.key_file.hash(&mut h);
+    l.accept_invalid_certs.hash(&mut h);
+    l.tls_version.hash(&mut h);
+    h.finish()
+}
+
+impl LinkRuntime {
+    fn new(cfg: Link) -> Self {
+        let (state_tx, _) = watch::channel(LinkState::Stopped);
+        let log = Arc::new(LogCollector::new());
+        log.set_enabled(true);
+        Self {
+            cfg: RwLock::new(cfg),
+            conn: Arc::new(tokio::sync::Mutex::new(None)),
+            state_tx,
+            detail: RwLock::new(String::new()),
+            stats: RwLock::new(LinkStats { rx_points: 0, reconnects: 0, last_data_secs_ago: None }),
+            stop_flag: AtomicBool::new(false),
+            stop_notify: tokio::sync::Notify::new(),
+            healthy_since: RwLock::new(None),
+            log,
+            last_seq: AtomicU64::new(0),
+        }
+    }
+
+    pub fn link_id(&self) -> String {
+        self.cfg.read().unwrap().link_id.clone()
+    }
+
+    pub fn cfg(&self) -> Link {
+        self.cfg.read().unwrap().clone()
+    }
+
+    fn config_fingerprint(&self) -> u64 {
+        fingerprint(&self.cfg.read().unwrap())
+    }
+
+    pub fn state(&self) -> LinkState {
+        *self.state_tx.borrow()
+    }
+
+    pub fn stats(&self) -> LinkStats {
+        self.stats.read().unwrap().clone()
+    }
+
+    pub fn detail(&self) -> String {
+        self.detail.read().unwrap().clone()
+    }
+
+    /// 督导任务已退出(被停用或自然结束)。停用后的条目保留在站映射中,
+    /// 重新启用时由 reconcile 用新运行时替换。
+    pub fn is_stopped(&self) -> bool {
+        self.stop_flag.load(Ordering::SeqCst) || self.state() == LinkState::Stopped
+    }
+
+    pub fn healthy_for_secs(&self) -> u64 {
+        match *self.healthy_since.read().unwrap() {
+            Some(t) => t.elapsed().as_secs(),
+            None => 0,
+        }
+    }
+
+    fn set_state(&self, s: LinkState, detail: impl Into<String>) {
+        let detail = detail.into();
+        {
+            let mut d = self.detail.write().unwrap();
+            *d = detail;
+        }
+        // healthy_since 维护
+        let healthy = s.score() >= 3;
+        let mut hs = self.healthy_since.write().unwrap();
+        match (healthy, *hs) {
+            (true, None) => *hs = Some(tokio::time::Instant::now()),
+            (false, _) => *hs = None,
+            _ => {}
+        }
+        self.state_tx.send_replace(s);
+    }
+
+    fn stop(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        self.stop_notify.notify_waiters();
+    }
+
+    async fn stopped_signal(&self) {
+        let notified = self.stop_notify.notified();
+        tokio::pin!(notified);
+        if self.stop_flag.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+
+    /// 供命令层: 对在线连接执行异步发送操作。
+    pub async fn with_conn<F, T>(&self, f: F) -> Result<T, String>
+    where
+        F: for<'a> FnOnce(
+            &'a MasterConnection,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'a>,
+        >,
+    {
+        let guard = self.conn.try_lock().map_err(|_| "链路连接正在切换中".to_string())?;
+        let conn = guard.as_ref().ok_or("链路未连接")?;
+        f(conn).await
+    }
+
+    /// 对端是否已发送 M_EI_NA_1(初始化结束)。未连接时返回 false。
+    pub async fn is_initialized(&self) -> bool {
+        if let Ok(guard) = self.conn.try_lock() {
+            guard.as_ref().map(|c| c.is_initialized()).unwrap_or(false)
+        } else {
+            false
+        }
+    }
+
+    /// 发送总召(活跃链路)。
+    pub async fn send_gi(&self) -> Result<(), String> {
+        let ca = self.cfg().common_addr;
+        self.with_conn(|c| Box::pin(async move { c.send_interrogation(ca).await.map_err(|e| e.to_string()) })).await
+    }
+
+    /// 发送时钟同步(活跃链路)。
+    pub async fn send_clock_sync(&self) -> Result<(), String> {
+        let ca = self.cfg().common_addr;
+        self.with_conn(|c| Box::pin(async move { c.send_clock_sync(ca).await.map_err(|e| e.to_string()) })).await
+    }
+
+    /// 发送电度召唤(活跃链路)。
+    pub async fn send_counter_read(&self) -> Result<(), String> {
+        let ca = self.cfg().common_addr;
+        self.with_conn(|c| Box::pin(async move { c.send_counter_read(ca).await.map_err(|e| e.to_string()) })).await
+    }
+
+    /// 发送遥控命令(活跃链路)。
+    pub async fn send_control(
+        &self,
+        kind: &str,
+        ioa: u32,
+        value: f64,
+        select: bool,
+        qu: u8,
+    ) -> Result<(), String> {
+        let ca = self.cfg().common_addr;
+        let kind = kind.to_string();
+        self.with_conn(move |c| {
+            Box::pin(async move {
+                match kind.as_str() {
+                    "single" => c.send_single_command(ioa, value != 0.0, select, ca, qu, 6).await,
+                    "double" => c.send_double_command(ioa, value as u8, select, ca, qu, 6).await,
+                    "step" => c.send_step_command(ioa, value as u8, select, ca, qu, 6).await,
+                    "setpoint_float" => c.send_setpoint_float(ioa, value as f32, select, ca, qu, 6).await,
+                    "bitstring" => c.send_bitstring_command(ioa, value as u32, ca, 6).await,
+                    _ => return Err("未知命令类型".into()),
+                }
+                .map_err(|e| e.to_string())
+            })
+        })
+        .await
+    }
+}
+
+/// 从链路配置 + 站参数构建 MasterConfig。
+fn build_master_config(l: &Link, p: &StationParams) -> MasterConfig {
+    let layout = AsduLayout {
+        ca_len: p.asdu_addr_len as u8,
+        cot_len: p.cot_len as u8,
+        ioa_len: p.ioa_len as u8,
+    };
+    let layout = if layout.validate().is_ok() {
+        layout
+    } else {
+        log::warn!("子站 {} 的地址布局非法({:?}),回退默认 2/2/3", l.station_id, layout);
+        AsduLayout::default()
+    };
+    let mut config = MasterConfig {
+        target_address: l.ip.clone(),
+        port: l.port,
+        common_address: l.common_addr,
+        timeout_ms: 3000,
+        tls: TlsConfig {
+            enabled: l.use_tls,
+            ca_file: l.ca_file.clone(),
+            cert_file: l.cert_file.clone(),
+            key_file: l.key_file.clone(),
+            pkcs12_file: String::new(),
+            pkcs12_password: String::new(),
+            accept_invalid_certs: l.accept_invalid_certs,
+            accept_invalid_hostnames: l.accept_invalid_hostnames,
+            version: match l.tls_version.as_str() {
+                "tls12_only" => TlsVersionPolicy::Tls12Only,
+                "tls13_only" => TlsVersionPolicy::Tls13Only,
+                _ => TlsVersionPolicy::Auto,
+            },
+        },
+        t0: p.t0 as u32,
+        t1: p.t1 as u32,
+        t2: p.t2 as u32,
+        t3: p.t3 as u32,
+        k: p.k as u16,
+        w: p.w as u16,
+        default_qoi: 20,
+        default_qcc: 5,
+        // 自动轮询由站仲裁在活跃链路上统一驱动,连接内轮询关闭,
+        // 避免主备多条链路同时总召淹没 RTU。
+        interrogate_period_s: 0,
+        counter_interrogate_period_s: 0,
+        broadcast_address: 0xFFFF,
+        layout,
+        gi_with_ioa: p.gi_ioa != 0,
+    };
+    // 强制 IEC104 时序不变量 (t2<t1<t3, w≤⌊2k/3⌋)。
+    config.normalize_timing();
+    config
+}
+
+/// 链路督导任务: 连接 → 督导 → 掉线重连(T0 退避),直到被 stop。
+async fn link_supervisor(link: Arc<LinkRuntime>, station: Weak<StationRuntime>) {
+    loop {
+        if link.stop_flag.load(Ordering::SeqCst) {
+            break;
+        }
+
+        // ---- 构建 + 连接 ----
+        let cfg = link.cfg().clone();
+        let station_id = cfg.station_id.clone();
+        let params = match station.upgrade() {
+            Some(st) => st.params.read().unwrap().clone(),
+            None => break,
+        };
+        // 数据陈旧判定: max(3×t3, 15s)。
+        let degrade_timeout = std::time::Duration::from_secs((3 * params.t3.max(1)) as u64).max(std::time::Duration::from_secs(15));
+        let config = build_master_config(&cfg, &params);
+
+        link.set_state(LinkState::Connecting, "连接中");
+        emit_link_state(&link, &station, &station_id);
+
+        let conn = MasterConnection::new(config);
+        conn.set_configured_cas(vec![cfg.common_addr]);
+        let mut conn = conn.with_log_collector(link.log.clone());
+        let mut state_rx = conn.subscribe_state();
+
+        match conn.connect().await {
+            Ok(()) => {}
+            Err(e) => {
+                link.set_state(LinkState::Failed, format!("连接失败: {e}"));
+                emit_link_state(&link, &station, &station_id);
+                let t0 = params.t0.max(1) as u64;
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(t0)) => {}
+                    _ = link.stopped_signal() => break,
+                }
+                continue;
+            }
+        }
+
+        {
+            *link.conn.lock().await = Some(conn);
+        }
+        {
+            let mut st = link.stats.write().unwrap();
+            st.reconnects += 1;
+        }
+        link.set_state(LinkState::Online, "在线");
+        emit_link_state(&link, &station, &station_id);
+        if let Some(st) = station.upgrade() {
+            st.reevaluate_active();
+        }
+
+        // ---- 督导循环 ----
+        let mut data_tick = tokio::time::interval(std::time::Duration::from_millis(DATA_POLL_MS));
+        data_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut degraded = false;
+
+        'supervise: loop {
+            tokio::select! {
+                _ = link.stopped_signal() => {
+                    break 'supervise;
+                }
+                res = state_rx.changed() => {
+                    if res.is_err() {
+                        break 'supervise;
+                    }
+                    let s = *state_rx.borrow_and_update();
+                    if matches!(s, MasterState::Disconnected | MasterState::Error) {
+                        link.set_state(LinkState::Failed, "链路断开");
+                        emit_link_state(&link, &station, &station_id);
+                        break 'supervise;
+                    }
+                }
+                _ = data_tick.tick() => {
+                    // 增量拉取数据。
+                    let mut got = Vec::new();
+                    if let Ok(guard) = link.conn.try_lock() {
+                        if let Some(c) = guard.as_ref() {
+                            let rd = c.received_data.read().await;
+                            let last = link.last_seq.load(Ordering::SeqCst);
+                            if rd.current_seq() > last {
+                                got = rd.changed_since(last)
+                                    .into_iter()
+                                    .map(|(ca, p)| (ca, p.clone()))
+                                    .collect();
+                                link.last_seq.store(rd.current_seq(), Ordering::SeqCst);
+                            }
+                        }
+                    }
+                    if !got.is_empty() {
+                        {
+                            let mut st = link.stats.write().unwrap();
+                            st.rx_points += got.len() as u64;
+                            st.last_data_secs_ago = Some(0);
+                        }
+                        if let Some(st) = station.upgrade() {
+                            st.dispatch(&cfg.link_id, &got);
+                        }
+                    } else {
+                        let mut st = link.stats.write().unwrap();
+                        st.last_data_secs_ago = st.last_data_secs_ago.map(|v| v + 1);
+                    }
+
+                    // 数据陈旧 → 降级;恢复数据 → 回到在线。
+                    let last_data_ago = link.stats.read().unwrap().last_data_secs_ago;
+                    let stale = last_data_ago.map(|v| v >= degrade_timeout.as_secs()).unwrap_or(false);
+                    if stale && !degraded {
+                        degraded = true;
+                        link.set_state(LinkState::Degraded, "长时间无数据(心跳异常)");
+                        emit_link_state(&link, &station, &station_id);
+                        if let Some(st) = station.upgrade() { st.reevaluate_active(); }
+                    } else if !stale && degraded {
+                        degraded = false;
+                        link.set_state(LinkState::Online, "在线");
+                        emit_link_state(&link, &station, &station_id);
+                        if let Some(st) = station.upgrade() { st.reevaluate_active(); }
+                    }
+                }
+            }
+        }
+
+        // ---- 拆链 ----
+        if let Some(mut c) = link.conn.lock().await.take() {
+            let _ = c.disconnect().await;
+        }
+        if link.stop_flag.load(Ordering::SeqCst) {
+            break;
+        }
+        // 重连退避: t0。
+        let t0 = params.t0.max(1) as u64;
+        link.set_state(LinkState::Failed, format!("等待 {}s 后重连", t0));
+        emit_link_state(&link, &station, &station_id);
+        if let Some(st) = station.upgrade() { st.reevaluate_active(); }
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(t0)) => {}
+            _ = link.stopped_signal() => break,
+        }
+    }
+
+    // ---- 退出清理 ----
+    if let Some(mut c) = link.conn.lock().await.take() {
+        let _ = c.disconnect().await;
+    }
+    link.set_state(LinkState::Stopped, "已停止");
+    emit_link_state(&link, &station, &link.cfg().station_id.clone());
+    if let Some(st) = station.upgrade() {
+        st.reevaluate_active();
+    }
+}
+
+fn emit_link_state(link: &Arc<LinkRuntime>, station: &Weak<StationRuntime>, station_id: &str) {
+    if let Some(st) = station.upgrade() {
+        if let Some(mgr) = st.mgr.upgrade() {
+            mgr.emit(&ScadaEvent::LinkState {
+                station_id: station_id.to_string(),
+                link_id: link.link_id(),
+                state: link.state().as_str().to_string(),
+                detail: link.detail(),
+                stats: link.stats(),
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 工程变换
+// ---------------------------------------------------------------------------
+
+fn raw_value(dp: &DataPoint) -> (f64, String) {
+    match &dp.value {
+        DataPointValue::SinglePoint { value } => (*value as u8 as f64, if *value { "1".into() } else { "0".into() }),
+        DataPointValue::DoublePoint { value } => (*value as f64, value.to_string()),
+        DataPointValue::StepPosition { value, .. } => (*value as f64, value.to_string()),
+        DataPointValue::Bitstring { value } => (*value as f64, format!("0x{value:08X}")),
+        DataPointValue::Normalized { value } => (*value as f64, format!("{value:.4}")),
+        DataPointValue::Scaled { value } => (*value as f64, value.to_string()),
+        DataPointValue::ShortFloat { value } => (*value as f64, format!("{value:.3}")),
+        DataPointValue::IntegratedTotal { value, .. } => (*value as f64, value.to_string()),
+    }
+}
+
+fn quality_flags(dp: &DataPoint) -> (String, bool) {
+    let q = &dp.quality;
+    let mut flags = Vec::new();
+    if q.ov { flags.push("OV"); }
+    if q.bl { flags.push("BL"); }
+    if q.sb { flags.push("SB"); }
+    if q.nt { flags.push("NT"); }
+    if q.iv { flags.push("IV"); }
+    // COT test 位(bit7):测试模式数据显式标记,第三方可据此隔离。
+    if dp.test { flags.push("TEST"); }
+    if flags.is_empty() {
+        ("OK".into(), false)
+    } else {
+        (flags.join(","), true)
+    }
+}
+
+fn engineer(dp: &DataPoint, pt: &Point, link_id: &str) -> EngineeredPoint {
+    let (mut v, raw) = raw_value(dp);
+    if pt.invert && matches!(dp.value, DataPointValue::SinglePoint { .. }) {
+        v = if v > 0.0 { 0.0 } else { 1.0 };
+    }
+    if let Some(s) = pt.scale {
+        v *= s;
+    }
+    if let Some(o) = pt.offset {
+        v += o;
+    }
+    let (quality, quality_bad) = quality_flags(dp);
+    let ts = dp.timestamp.map(|t| t.to_rfc3339());
+    // 协议保真度元数据:步位 transient、累计量 BCR 三标志。
+    let (transient, counter_carry, counter_sequence, counter_adjusted) = match &dp.value {
+        DataPointValue::StepPosition { transient, .. } => (Some(*transient), None, None, None),
+        DataPointValue::IntegratedTotal { carry, sequence, adjusted, .. } => {
+            (None, Some(*carry), Some(*sequence), Some(*adjusted))
+        }
+        _ => (None, None, None, None),
+    };
+    // 值格式化: 浮点保留 3 位有效小数,整数不带小数。
+    let value = if (v - v.round()).abs() < 1e-9 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v:.3}")
+    };
+    EngineeredPoint {
+        point_id: pt.point_id,
+        name: pt.target_name.clone(),
+        category: pt.category.clone(),
+        asdu_type_id: dp.asdu_type.as_u8(),
+        value,
+        value_num: v,
+        raw,
+        unit: pt.unit.clone(),
+        quality,
+        quality_bad,
+        timestamp: ts,
+        link_id: link_id.to_string(),
+        transient,
+        counter_carry,
+        counter_sequence,
+        counter_adjusted,
+    }
+}
+
+impl StationParams {
+    fn default_for(station_id: &str) -> Self {
+        Self {
+            station_id: station_id.to_string(),
+            asdu_addr_len: 2,
+            cot_len: 2,
+            ioa_len: 3,
+            t0: 30,
+            t1: 15,
+            t2: 10,
+            t3: 20,
+            k: 12,
+            w: 8,
+            gi_ioa: 0,
+            gi_interval: 0,
+            counter_interval: 0,
+            clock_sync_interval: 0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 查询命令辅助
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkStatusDto {
+    pub link_id: String,
+    pub name: String,
+    pub role: String,
+    pub priority: i32,
+    pub enabled: bool,
+    pub state: String,
+    pub detail: String,
+    pub stats: LinkStats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StationStatusDto {
+    pub station_id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub active_link: Option<String>,
+    pub links: Vec<LinkStatusDto>,
+    pub point_count: usize,
+    /// 集群模式下该子站由哪个节点采集。
+    #[serde(default)]
+    pub owner_node: Option<String>,
+}
+
+impl RuntimeManager {
+    /// 全站状态摘要(Dashboard 用)。
+    pub fn all_status(&self) -> Vec<StationStatusDto> {
+        let mut out = Vec::new();
+        let stations = self.stations.read().unwrap();
+        for (sid, st) in stations.iter() {
+            let links_map = st.links.read().unwrap();
+            let mut links: Vec<LinkStatusDto> = Vec::new();
+            for (lid, lr) in links_map.iter() {
+                let cfg = lr.cfg();
+                links.push(LinkStatusDto {
+                    link_id: lid.clone(),
+                    name: cfg.name.clone(),
+                    role: cfg.role.clone(),
+                    priority: cfg.priority,
+                    enabled: cfg.enabled,
+                    state: lr.state().as_str().to_string(),
+                    detail: lr.detail(),
+                    stats: lr.stats(),
+                });
+            }
+            links.sort_by(|a, b| b.priority.cmp(&a.priority).then(a.link_id.cmp(&b.link_id)));
+            let owner = self
+                .cluster
+                .read()
+                .unwrap()
+                .as_ref()
+                .filter(|c| c.config().enabled)
+                .map(|c| c.config().node_id.clone());
+            out.push(StationStatusDto {
+                station_id: sid.clone(),
+                name: st.name.read().unwrap().clone(),
+                enabled: st.desired.load(Ordering::SeqCst),
+                active_link: st.active_link.read().unwrap().clone(),
+                links,
+                point_count: st.snapshot.read().unwrap().len(),
+                owner_node: owner,
+            });
+        }
+        out.sort_by(|a, b| a.station_id.cmp(&b.station_id));
+        out
+    }
+
+    /// 单站详情(实时数据 + 链路状态 + SOE 环形缓冲)。
+    pub fn station_detail(
+        &self,
+        station_id: &str,
+    ) -> Result<StationDetailDto, String> {
+        let st = {
+            let stations = self.stations.read().unwrap();
+            stations
+                .get(station_id)
+                .cloned()
+                .ok_or_else(|| format!("子站 {station_id} 未在运行"))?
+        };
+        let mut points: Vec<EngineeredPoint> =
+            st.snapshot.read().unwrap().values().cloned().collect();
+        points.sort_by_key(|p| p.point_id);
+        let soe: Vec<SoeRecord> = st.soe_ring.read().unwrap().iter().rev().cloned().collect();
+        let name = st.name.read().unwrap().clone();
+        let active_link = st.active_link.read().unwrap().clone();
+        let params = st.params.read().unwrap().clone();
+        Ok(StationDetailDto {
+            station_id: st.station_id.clone(),
+            name,
+            active_link,
+            params,
+            points,
+            soe,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StationDetailDto {
+    pub station_id: String,
+    pub name: String,
+    pub active_link: Option<String>,
+    pub params: StationParams,
+    pub points: Vec<EngineeredPoint>,
+    pub soe: Vec<SoeRecord>,
+}
+
+// ---------------------------------------------------------------------------
+// 测试
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iec104sim_core::slave::{SlaveServer, SlaveTransportConfig, Station};
+
+    fn free_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    fn test_link(station_id: &str, link_id: &str, port: u16, priority: i32) -> Link {
+        Link {
+            id: 0,
+            station_id: station_id.to_string(),
+            link_id: link_id.to_string(),
+            name: link_id.to_string(),
+            ip: "127.0.0.1".into(),
+            port,
+            common_addr: 1,
+            role: "primary".into(),
+            priority,
+            enabled: true,
+            use_tls: false,
+            ca_file: String::new(),
+            cert_file: String::new(),
+            key_file: String::new(),
+            accept_invalid_certs: false,
+            accept_invalid_hostnames: false,
+            tls_version: "auto".into(),
+        }
+    }
+
+    fn test_db() -> (Arc<Database>, String) {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let g = db.create_group("测试组", None).unwrap();
+        let s = db.create_station(g.id, "RTU001", "测试站").unwrap();
+        (db, s.station_id)
+    }
+
+    #[test]
+    fn link_state_scoring_order() {
+        assert!(LinkState::Online.score() > LinkState::Degraded.score());
+        assert!(LinkState::Degraded.score() > LinkState::Connecting.score());
+        assert!(LinkState::Connecting.score() > LinkState::Failed.score());
+        assert!(LinkState::Failed.score() > LinkState::Stopped.score());
+    }
+
+    #[test]
+    fn engineer_applies_scale_offset_invert() {
+        let pt = Point {
+            id: 0,
+            station_id: "RTU001".into(),
+            point_id: 7,
+            target_name: "有功".into(),
+            category: "YC".into(),
+            asdu_type_id: 13,
+            unit: "MW".into(),
+            scale: Some(0.5),
+            offset: Some(10.0),
+            invert: false,
+            range_lo: None,
+            range_hi: None,
+        };
+        let dp = DataPoint {
+            ioa: 7,
+            asdu_type: iec104sim_core::types::AsduTypeId::MMeNc1,
+            value: DataPointValue::ShortFloat { value: 100.0 },
+            quality: Default::default(),
+            timestamp: None,
+            update_seq: 0,
+            test: false,
+        };
+        let e = engineer(&dp, &pt, "L1");
+        assert_eq!(e.value, "60"); // 100*0.5+10
+        assert_eq!(e.quality, "OK");
+        assert!(!e.quality_bad);
+
+        // invert: YX 点 1→0
+        let pt_yx = Point {
+            id: 0,
+            station_id: "RTU001".into(),
+            point_id: 1,
+            target_name: "开关".into(),
+            category: "YX".into(),
+            asdu_type_id: 1,
+            unit: String::new(),
+            scale: None,
+            offset: None,
+            invert: true,
+            range_lo: None,
+            range_hi: None,
+        };
+        let dp_yx = DataPoint {
+            ioa: 1,
+            asdu_type: iec104sim_core::types::AsduTypeId::MSpNa1,
+            value: DataPointValue::SinglePoint { value: true },
+            quality: Default::default(),
+            timestamp: None,
+            update_seq: 0,
+            test: false,
+        };
+        let e = engineer(&dp_yx, &pt_yx, "L1");
+        assert_eq!(e.value, "0");
+        assert_eq!(e.raw, "1");
+    }
+
+    /// 端到端: 双链路站连接真实核心从站,GI 数据进入快照;
+    /// 主链路停 → 备链路接管;主链路恢复 → 稳定期后抢占。
+    #[tokio::test]
+    async fn e2e_dual_link_data_flow_and_arbitration() {
+        let port = free_port();
+        let mut slave = SlaveServer::new(SlaveTransportConfig {
+            bind_address: "127.0.0.1".into(),
+            port,
+            ..Default::default()
+        });
+        slave.add_station(Station::with_default_points(1, "rtu", 3)).await.unwrap();
+        slave.start().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let (db, station_id) = test_db();
+        // 点表: SP 建两条(IOA 1/2)。
+        let mut p_sp = Point {
+            id: 0,
+            station_id: station_id.clone(),
+            point_id: 1,
+            target_name: "开关".into(),
+            category: "YX".into(),
+            asdu_type_id: 1,
+            unit: String::new(),
+            scale: None,
+            offset: None,
+            invert: false,
+            range_lo: None,
+            range_hi: None,
+        };
+        db.create_point(&p_sp).unwrap();
+        p_sp.point_id = 2;
+        db.create_point(&p_sp).unwrap();
+
+        let st = Arc::new(StationRuntime::new(
+            station_id.clone(),
+            db.clone(),
+            Weak::new(),
+        ));
+        {
+            // 直接灌入点表(等价于 reconcile 加载 DB)。
+            let mut table = st.point_table.write().unwrap();
+            for p in db.list_points(&station_id).unwrap() {
+                table.insert(p.point_id, p);
+            }
+        }
+        {
+            let mut pr = st.params.write().unwrap();
+            pr.t0 = 1; // 快速重连
+            pr.t3 = 20;
+        }
+
+        let l1 = test_link(&station_id, "L1", port, 100);
+        let l2 = test_link(&station_id, "L2", port, 50);
+
+        st.start_link(l1.clone());
+        st.start_link(l2.clone());
+
+        // 等待链路在线 + 活跃链路确定。
+        let active = wait_active_online(&st, "L1", 10).await;
+        assert_eq!(active.as_deref(), Some("L1"), "高优先级主链路应成为活跃链路");
+
+        // 活跃链路上总召 → 数据入快照。
+        let links = st.links.read().unwrap();
+        let l1_rt = links.get("L1").unwrap().clone();
+        drop(links);
+        l1_rt.send_gi().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let snap_len = st.snapshot.read().unwrap().len();
+        assert!(snap_len > 0, "GI 后快照应有数据,实际 {snap_len}");
+
+        // 停主链路 → 备链路接管(失败链路的评分低于在线链路,立即切换)。
+        st.stop_link("L1");
+        let active = wait_active_online(&st, "L2", 10).await;
+        assert_eq!(active.as_deref(), Some("L2"), "主链路停止后应切到备链路");
+
+        // 备链路上总召也能进数据(新活跃链路)。
+        let links = st.links.read().unwrap();
+        let l2_rt = links.get("L2").unwrap().clone();
+        drop(links);
+        l2_rt.send_gi().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert!(st.snapshot.read().unwrap().len() > 0);
+
+        // 主链路恢复 → 稳定期(PREEMPT_DELAY_SECS)后抢占。
+        st.start_link(l1.clone());
+        // 恢复后立刻不应抢占(稳定期未到)。
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let active_now = st.active_link.read().unwrap().clone();
+        assert_eq!(active_now.as_deref(), Some("L2"), "稳定期内不应抢占");
+        // 等过稳定期。
+        tokio::time::sleep(std::time::Duration::from_secs(PREEMPT_DELAY_SECS + 1)).await;
+        let active = wait_active_online(&st, "L1", 5).await;
+        assert_eq!(active.as_deref(), Some("L1"), "高优先级链路稳定后应抢占");
+
+        st.stop_all_links();
+    }
+
+    /// 等待指定链路进入 Online 且成为活跃链路。
+    async fn wait_active_online(
+        st: &Arc<StationRuntime>,
+        link_id: &str,
+        max_iters: u32,
+    ) -> Option<String> {
+        for _ in 0..max_iters {
+            let online = {
+                let links = st.links.read().unwrap();
+                links.get(link_id).map(|lr| lr.state() == LinkState::Online).unwrap_or(false)
+            };
+            if online {
+                if let Some(a) = st.active_link.read().unwrap().clone() {
+                    if a == link_id {
+                        return Some(a);
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        st.active_link.read().unwrap().clone()
+    }
+
+    /// 非活跃链路的数据不进快照。
+    #[tokio::test(start_paused = true)]
+    async fn dispatch_drops_non_active_link_data() {
+        let (db, station_id) = test_db();
+        let st = Arc::new(StationRuntime::new(station_id.clone(), db, Weak::new()));
+        let pt = Point {
+            id: 0,
+            station_id: station_id.clone(),
+            point_id: 9,
+            target_name: "P9".into(),
+            category: "YX".into(),
+            asdu_type_id: 1,
+            unit: String::new(),
+            scale: None,
+            offset: None,
+            invert: false,
+            range_lo: None,
+            range_hi: None,
+        };
+        *st.point_table.write().unwrap() = std::collections::HashMap::from([(9, pt)]);
+        *st.active_link.write().unwrap() = Some("L1".into());
+
+        let dp = DataPoint {
+            ioa: 9,
+            asdu_type: iec104sim_core::types::AsduTypeId::MSpNa1,
+            value: DataPointValue::SinglePoint { value: true },
+            quality: Default::default(),
+            timestamp: None,
+            update_seq: 0,
+            test: false,
+        };
+        // L2 的数据(非活跃)→ 丢弃。
+        st.dispatch("L2", &[(1, dp.clone())]);
+        assert!(st.snapshot.read().unwrap().is_empty());
+        // L1 的数据(活跃)→ 进入快照。
+        st.dispatch("L1", &[(1, dp)]);
+        assert_eq!(st.snapshot.read().unwrap().len(), 1);
+    }
+}

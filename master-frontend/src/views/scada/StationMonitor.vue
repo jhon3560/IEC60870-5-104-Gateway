@@ -1,0 +1,197 @@
+<template>
+<div class="monitor">
+  <div class="bar">
+    <ScSelect v-model="stationId" class="station-sel" :options="stationOptions" />
+    <div class="tabs">
+      <button v-for="c in categories" :key="c.key" class="tab" :class="{ active: cat === c.key }" @click="cat = c.key">
+        {{ c.label }} <span class="cnt">{{ countOf(c.key) }}</span>
+      </button>
+    </div>
+    <span class="sc-spacer" />
+    <span class="dim">活跃链路 <b class="hl sc-mono">{{ detail?.activeLink ?? '—' }}</b></span>
+    <button class="sc-btn ghost" @click="reload">刷新</button>
+  </div>
+
+  <div v-if="!stationId" class="sc-empty">请先在左侧选择一个子站</div>
+  <div v-else-if="filtered.length === 0" class="sc-empty">该分类暂无数据(等待总召/自发上送)</div>
+  <div v-else class="table-wrap sc-scroll" ref="wrapRef" @scroll.passive="onScroll">
+    <div class="table" :style="{ height: totalH + 'px' }">
+      <table class="sc-table">
+        <thead>
+          <tr>
+            <th class="c-ioa">点号</th>
+            <th>名称</th>
+            <th>类型</th>
+            <th class="c-val">值</th>
+            <th>单位</th>
+            <th>品质</th>
+            <th>时标</th>
+          </tr>
+        </thead>
+        <tbody :style="{ transform: `translateY(${offsetY}px)` }">
+          <tr v-for="p in visible" :key="p.pointId" :class="{ bad: p.qualityBad }">
+            <td class="c-ioa sc-mono">{{ p.pointId }}</td>
+            <td>{{ p.name || `测点${p.pointId}` }}</td>
+            <td class="sc-mono dim">{{ typeName(p.asduTypeId) }}</td>
+            <td class="c-val sc-mono" :class="{ chg: changed.has(p.pointId) }">{{ p.value }} <span class="dim unit">{{ p.unit }}</span></td>
+            <td class="dim">{{ p.unit || '—' }}</td>
+            <td>
+              <span class="q" :class="{ qbad: p.qualityBad }">{{ p.quality }}</span>
+            </td>
+            <td class="dim sc-mono small">{{ fmtTs(p.timestamp) }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+</template>
+
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { api, CATEGORY_LABEL, fmtLocal, type EngineeredPoint, type StationDetail } from '../../api/scada'
+import { onEvent, useScada } from '../../composables/useScada'
+import ScSelect from './ScSelect.vue'
+
+const ROW_H = 30
+const props = defineProps<{ initialStation?: string }>()
+const { statusMap } = useScada()
+const stations = computed(() => Object.values(statusMap))
+const stationOptions = computed(() =>
+  stations.value.map((s) => ({ value: s.stationId, label: `${s.name || s.stationId} (${s.stationId})` })),
+)
+
+const stationId = ref('')
+const cat = ref('YX')
+const points = ref<Map<number, EngineeredPoint>>(new Map())
+const detail = ref<StationDetail | null>(null)
+const changed = ref<Set<number>>(new Set())
+let changeTimer: number | undefined
+
+const categories = [
+  { key: 'YX', label: CATEGORY_LABEL.YX },
+  { key: 'YC', label: CATEGORY_LABEL.YC },
+  { key: 'SOE', label: CATEGORY_LABEL.SOE },
+  { key: 'KWH', label: CATEGORY_LABEL.KWH },
+]
+
+// 虚拟滚动
+const wrapRef = ref<HTMLElement | null>(null)
+const scrollTop = ref(0)
+const viewH = ref(600)
+const filtered = computed(() => {
+  const list = [...points.value.values()].filter((p) => p.category === cat.value)
+  return list.sort((a, b) => a.pointId - b.pointId)
+})
+const totalH = computed(() => filtered.value.length * ROW_H)
+const startIdx = computed(() => Math.max(0, Math.floor(scrollTop.value / ROW_H) - 5))
+const endIdx = computed(() => Math.min(filtered.value.length, Math.ceil((scrollTop.value + viewH.value) / ROW_H) + 5))
+const visible = computed(() => filtered.value.slice(startIdx.value, endIdx.value))
+const offsetY = computed(() => startIdx.value * ROW_H)
+
+function onScroll() {
+  scrollTop.value = wrapRef.value?.scrollTop ?? 0
+  viewH.value = wrapRef.value?.clientHeight ?? 600
+}
+
+function countOf(key: string) {
+  let n = 0
+  for (const p of points.value.values()) if (p.category === key) n++
+  return n
+}
+
+function typeName(id: number) {
+  const names: Record<number, string> = {
+    1: 'M_SP_NA', 2: 'M_SP_TA', 3: 'M_DP_NA', 4: 'M_DP_TA', 5: 'M_ST_NA', 7: 'M_BO_NA',
+    8: 'M_BO_TA', 9: 'M_ME_NA', 10: 'M_ME_TA', 11: 'M_ME_NB', 13: 'M_ME_NC', 15: 'M_IT_NA',
+    21: 'M_ME_ND', 30: 'M_SP_TB', 31: 'M_DP_TB', 32: 'M_ST_TB', 33: 'M_BO_TB',
+    34: 'M_ME_TD', 35: 'M_ME_TE', 36: 'M_ME_TF', 37: 'M_IT_TB',
+    38: 'M_EP_TD', 39: 'M_EP_TE', 40: 'M_EP_TF', 70: 'M_EI_NA',
+  }
+  return names[id] ?? `T${id}`
+}
+
+function fmtTs(ts: string | null) {
+  return fmtLocal(ts, true)
+}
+
+async function reload() {
+  if (!stationId.value) return
+  try {
+    const d = await api.getStationDetail(stationId.value)
+    detail.value = d
+    points.value = new Map(d.points.map((p) => [p.pointId, p]))
+  } catch (e) {
+    console.warn('加载子站详情失败', e)
+  }
+}
+
+const offEvent = onEvent((ev) => {
+  if (ev.kind === 'data' && ev.stationId === stationId.value) {
+    const m = new Map(points.value)
+    const ids = new Set(changed.value)
+    for (const p of ev.points) {
+      m.set(p.pointId, p)
+      ids.add(p.pointId)
+    }
+    points.value = m
+    changed.value = ids
+    if (changeTimer) window.clearTimeout(changeTimer)
+    changeTimer = window.setTimeout(() => (changed.value = new Set()), 1200)
+  }
+})
+
+watch(stationId, () => {
+  points.value = new Map()
+  detail.value = null
+  void reload()
+})
+
+onMounted(() => {
+  if (props.initialStation) stationId.value = props.initialStation
+  else if (!stationId.value && stations.value.length > 0) stationId.value = stations.value[0].stationId
+})
+
+watch(() => props.initialStation, (id) => {
+  if (id && id !== stationId.value) stationId.value = id
+})
+
+onUnmounted(() => offEvent())
+</script>
+
+<style scoped>
+.monitor { display: flex; flex-direction: column; height: 100%; }
+.bar {
+  display: flex; align-items: center; gap: 12px;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--sc-line);
+  background: linear-gradient(180deg, var(--sc-bg-1), var(--sc-bg-0));
+  flex-shrink: 0;
+}
+.station-sel { min-width: 240px; }
+.tabs { display: flex; gap: 2px; background: var(--sc-bg-2); border: 1px solid var(--sc-line); border-radius: var(--sc-radius-sm); padding: 2px; }
+.tab {
+  background: none; border: none; color: var(--sc-text-3);
+  padding: 4px 12px; border-radius: 4px; cursor: pointer; font-size: 12px; font-family: var(--sc-font);
+  transition: background 0.12s, color 0.12s;
+}
+.tab:hover { color: var(--sc-text-1); }
+.tab.active { background: var(--sc-accent-soft); color: #7cc0ff; font-weight: 600; }
+.cnt { color: var(--sc-text-4); font-size: 11px; margin-left: 2px; }
+.dim { color: var(--sc-text-3); }
+.hl { color: var(--sc-ok); }
+
+.table-wrap { flex: 1; overflow: auto; padding: 10px 20px 20px; }
+.table { position: relative; }
+tbody tr { height: 30px; }
+tbody tr:hover td { background: var(--sc-bg-4) !important; }
+tbody tr.bad td { color: var(--sc-err); }
+.small { font-size: 11px; }
+.c-ioa { width: 70px; }
+.c-val { font-weight: 600; color: #7cc0ff !important; font-size: 13px; }
+tr.bad .c-val { color: var(--sc-err) !important; }
+.chg { background: var(--sc-accent-soft) !important; }
+.unit { font-size: 11px; }
+.q { font-size: 11px; padding: 1px 8px; border-radius: 999px; background: var(--sc-ok-soft); color: var(--sc-ok); border: 1px solid rgba(52, 211, 153, 0.35); }
+.q.qbad { background: var(--sc-err-soft); color: var(--sc-err); border-color: rgba(255, 107, 107, 0.35); }
+</style>

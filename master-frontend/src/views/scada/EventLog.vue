@@ -1,0 +1,130 @@
+<template>
+<div class="soe">
+  <div class="bar">
+    <div>
+      <h2>事件记录 (SOE)</h2>
+      <div class="sub">带时标的遥信变位,按时间倒序</div>
+    </div>
+    <ScSelect v-model="stationFilter" class="sel-w" :options="filterOptions" />
+    <span class="sc-spacer" />
+    <span class="dim">共 {{ records.length }} 条(本页)</span>
+    <button class="sc-btn ghost" @click="reload">刷新</button>
+    <button class="sc-btn" :disabled="!hasMore" @click="loadMore">加载更多</button>
+  </div>
+
+  <div v-if="records.length === 0" class="sc-empty">暂无事件。遥信变位(带时标)会自动记录于此。</div>
+  <div v-else class="table-wrap sc-scroll">
+    <table class="sc-table">
+      <thead>
+        <tr>
+          <th>时间</th>
+          <th>子站</th>
+          <th class="c-ioa">点号</th>
+          <th>名称</th>
+          <th>变化</th>
+          <th>品质</th>
+          <th>链路</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr v-for="r in records" :key="r.id" :class="{ new: r.id > latestSeen && latestSeen > 0 }">
+          <td class="sc-mono">{{ fmtTs(r.ts) }}</td>
+          <td>{{ stationName(r.stationId) }}</td>
+          <td class="c-ioa sc-mono">{{ r.pointId }}</td>
+          <td>{{ r.targetName || `测点${r.pointId}` }}</td>
+          <td class="sc-mono">
+            <span class="old">{{ r.oldValue }}</span>
+            <span class="arrow">→</span>
+            <span class="nv">{{ r.newValue }}</span>
+          </td>
+          <td>
+            <span class="q" :class="{ qbad: r.quality !== 'OK' }">{{ r.quality }}</span>
+          </td>
+          <td class="dim sc-mono">{{ r.sourceLink }}</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+</template>
+
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { api, fmtLocal, type SoeRecord } from '../../api/scada'
+import { onEvent, useScada } from '../../composables/useScada'
+import ScSelect from './ScSelect.vue'
+
+const PAGE = 200
+const { statusMap } = useScada()
+const stations = computed(() => Object.values(statusMap))
+const filterOptions = computed(() => [
+  { value: '', label: '全部子站' },
+  ...stations.value.map((s) => ({ value: s.stationId, label: `${s.name || s.stationId} (${s.stationId})` })),
+])
+
+const stationFilter = ref('')
+const records = ref<SoeRecord[]>([])
+const hasMore = ref(false)
+const latestSeen = ref(0)
+
+function fmtTs(ts: string) {
+  return fmtLocal(ts, true)
+}
+
+function stationName(id: string) {
+  return statusMap[id]?.name || id
+}
+
+async function reload() {
+  try {
+    const list = await api.querySoe(stationFilter.value || null, null, PAGE)
+    records.value = list
+    hasMore.value = list.length === PAGE
+    if (list.length > 0) latestSeen.value = list[0].id
+  } catch (e) {
+    console.warn('查询 SOE 失败', e)
+  }
+}
+
+async function loadMore() {
+  const last = records.value[records.value.length - 1]
+  if (!last) return
+  try {
+    const more = await api.querySoe(stationFilter.value || null, last.id, PAGE)
+    records.value.push(...more)
+    hasMore.value = more.length === PAGE
+  } catch (e) {
+    console.warn('加载更多 SOE 失败', e)
+  }
+}
+
+const offEvent = onEvent((ev) => {
+  if (ev.kind !== 'soe') return
+  if (stationFilter.value && ev.stationId !== stationFilter.value) return
+  records.value = [ev.record, ...records.value].slice(0, 500)
+})
+
+watch(stationFilter, () => {
+  void reload()
+})
+
+onMounted(() => void reload())
+onUnmounted(() => offEvent())
+</script>
+
+<style scoped>
+.soe { padding: 22px 24px; }
+.bar { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+.bar h2 { margin: 0; font-size: 17px; font-weight: 700; color: var(--sc-text-1); }
+.sub { font-size: 12px; color: var(--sc-text-3); margin-top: 3px; }
+.sel-w { min-width: 220px; }
+.dim { color: var(--sc-text-3); }
+.table-wrap { overflow: auto; border: 1px solid var(--sc-line); border-radius: var(--sc-radius); background: var(--sc-bg-2); }
+tbody tr.new td { background: var(--sc-ok-soft); }
+.c-ioa { width: 70px; }
+.old { color: var(--sc-text-3); }
+.arrow { color: var(--sc-text-2); margin: 0 6px; }
+.nv { color: #7cc0ff; font-weight: 600; }
+.q { font-size: 11px; padding: 1px 8px; border-radius: 999px; background: var(--sc-ok-soft); color: var(--sc-ok); border: 1px solid rgba(52, 211, 153, 0.35); }
+.q.qbad { background: var(--sc-err-soft); color: var(--sc-err); border-color: rgba(255, 107, 107, 0.35); }
+</style>
