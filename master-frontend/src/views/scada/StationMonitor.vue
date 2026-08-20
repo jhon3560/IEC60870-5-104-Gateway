@@ -8,6 +8,7 @@
         {{ c.label }} <span class="cnt">{{ countOf(c.key) }}</span>
       </button>
     </div>
+    <input v-model="keyword" class="sc-inp search-inp" placeholder="搜索点号/名称" />
     <span class="sc-spacer" />
     <span class="dim">活跃链路 <b class="hl sc-mono">{{ detail?.activeLink ?? '—' }}</b></span>
     <button class="sc-btn ghost" @click="reload">刷新</button>
@@ -19,7 +20,9 @@
   </div>
 
   <div v-if="!stationId" class="sc-empty">请先在左侧选择一个子站</div>
-  <div v-else-if="filtered.length === 0" class="sc-empty" :class="{ err: loadErr }">{{ loadErr ? '加载失败: ' + loadErr : '该分类暂无数据(等待总召/自发上送)' }}</div>
+  <div v-else-if="filtered.length === 0" class="sc-empty" :class="{ err: loadErr }">
+    {{ loadErr ? '加载失败: ' + loadErr : keyword.trim() ? '无匹配测点' : '该分类暂无数据(等待总召/自发上送)' }}
+  </div>
   <div v-else class="table-wrap sc-scroll" ref="wrapRef" @scroll.passive="onScroll">
     <div class="table" :style="{ height: totalH + 'px' }">
       <table class="sc-table">
@@ -72,6 +75,8 @@ const stationOptions = computed(() =>
 
 const stationId = ref('')
 const cat = ref('YX')
+/// 测点搜索关键字(R6-1): 按 点号/名称 过滤,大小写不敏感;为空则不过滤。
+const keyword = ref('')
 /// 加载失败原因(R4-1): 非空时空态显示「加载失败」而非误导性的「暂无数据」。
 const loadErr = ref('')
 // 支持 YX/YC 同号: 键 = pointId + 分类,避免同 IOA 不同类互相覆盖。
@@ -93,7 +98,13 @@ const wrapRef = ref<HTMLElement | null>(null)
 const scrollTop = ref(0)
 const viewH = ref(600)
 const filtered = computed(() => {
-  const list = [...points.value.values()].filter((p) => p.category === cat.value)
+  const kw = keyword.value.trim().toLowerCase()
+  const list = [...points.value.values()].filter((p) => {
+    if (p.category !== cat.value) return false
+    if (!kw) return true
+    // R6-1: 点号或名称命中即保留,大小写不敏感。
+    return String(p.pointId).toLowerCase().includes(kw) || (p.name ?? '').toLowerCase().includes(kw)
+  })
   return list.sort((a, b) => a.pointId - b.pointId)
 })
 const totalH = computed(() => filtered.value.length * ROW_H)
@@ -202,6 +213,7 @@ onUnmounted(() => offEvent())
 .tab:hover { color: var(--sc-text-1); }
 .tab.active { background: var(--sc-accent-soft); color: #7cc0ff; font-weight: 600; }
 .cnt { color: var(--sc-text-4); font-size: 11px; margin-left: 2px; }
+.search-inp { width: 170px; }
 .dim { color: var(--sc-text-3); }
 .hl { color: var(--sc-ok); }
 
