@@ -850,6 +850,9 @@ pub struct LinkRuntime {
     last_seq: AtomicU64,
     /// 最近一次收到数据的时刻(用于精确计算 last_data_secs_ago,按秒而非轮询 tick)。
     last_data_at: RwLock<Option<std::time::Instant>>,
+    /// 最近一次连接成功的时刻。数据陈旧判定基准: 有数据→最近数据时刻;
+    /// 从未收到数据→连接时刻(避免「连接正常但子站无上送」永不被发现)。
+    connected_at: RwLock<Option<std::time::Instant>>,
 }
 
 /// 任务投递抽象: 生产环境(同步命令线程)走 Tauri 全局运行时;
@@ -903,6 +906,7 @@ impl LinkRuntime {
             log,
             last_seq: AtomicU64::new(0),
             last_data_at: RwLock::new(None),
+            connected_at: RwLock::new(None),
         }
     }
 
@@ -1149,6 +1153,9 @@ async fn link_supervisor(link: Arc<LinkRuntime>, station: Weak<StationRuntime>) 
         // 新连接 = 全新的 received_data 序列,数据增量水位必须归零,否则新数据
         // 在序列号追上前会被误判为「无数据」→ 长期不消费 → 误报 Degraded。
         link.last_seq.store(0, Ordering::SeqCst);
+        *link.connected_at.write().unwrap() = Some(std::time::Instant::now());
+        // 新连接起点即陈旧判定基准: 从未收到数据时按连接时刻起算超时。
+        *link.last_data_at.write().unwrap() = None;
         {
             let mut st = link.stats.write().unwrap();
             st.reconnects += 1;
@@ -1205,12 +1212,13 @@ async fn link_supervisor(link: Arc<LinkRuntime>, station: Weak<StationRuntime>) 
                     }
 
                     // 数据陈旧判定: 按真实流逝秒数(此前用 500ms 轮询 tick 计数,
-                    // 导致阈值提前一半触发)。数据陈旧仅作健康指标,链路层是否断开
-                    // 由 state_rx(TCP/TESTFR)决定。
-                    let stale = link
-                        .last_data_at
-                        .read()
-                        .unwrap()
+                    // 导致阈值提前一半触发)。基准取「最近数据时刻」,从未收到数据
+                    // 则回退到「连接时刻」—— 连接成功但子站无任何上送同样应提示。
+                    // 数据陈旧仅作健康指标,链路层是否断开由 state_rx(TCP/TESTFR)决定。
+                    let last_data = link.last_data_at.read().unwrap().as_ref().copied();
+                    let connected = link.connected_at.read().unwrap().as_ref().copied();
+                    let stale = last_data
+                        .or(connected)
                         .map(|t| t.elapsed() >= degrade_timeout)
                         .unwrap_or(false);
                     if stale && !degraded {
@@ -1232,6 +1240,8 @@ async fn link_supervisor(link: Arc<LinkRuntime>, station: Weak<StationRuntime>) 
         if let Some(mut c) = link.conn.lock().await.take() {
             let _ = c.disconnect().await;
         }
+        *link.connected_at.write().unwrap() = None;
+        *link.last_data_at.write().unwrap() = None;
         if link.stop_flag.load(Ordering::SeqCst) {
             break;
         }
@@ -1250,6 +1260,8 @@ async fn link_supervisor(link: Arc<LinkRuntime>, station: Weak<StationRuntime>) 
     if let Some(mut c) = link.conn.lock().await.take() {
         let _ = c.disconnect().await;
     }
+    *link.connected_at.write().unwrap() = None;
+    *link.last_data_at.write().unwrap() = None;
     link.set_state(LinkState::Stopped, "已停止");
     emit_link_state(&link, &station, &link.cfg().station_id.clone());
     if let Some(st) = station.upgrade() {
