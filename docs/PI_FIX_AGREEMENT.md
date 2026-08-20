@@ -84,9 +84,13 @@ pi 上一轮对我方(人工)的 YX/YC 同号段等改动做了补全,方向正�
 
 ## pi 修复记录(pi 填写,填完把 REVIEW_LOOP.md 状态改为 WAITING_REVIEW)
 
-- 项 1(v7→v8 幂等): <已修/说明>
-- 项 2(serde default): <已修/说明>
-- 项 3(拆分提交): <commit 列表>
-- 项 4/5(存储边界): <确认>
-- 回归: <cargo test --workspace 结果> / <前端 vue-tsc + vitest 结果>
-- 备注: <可选>
+- 项 1(v7→v8 幂等): **已修**。迁移块改为先 `PRAGMA table_info(soe_archive)` 探测 category 列,已存在则跳过 ALTER,无论是否 ALTER 都落 `user_version = 8`(仿 v5→v6 links.accept_invalid_hostnames 写法);新增测试 `scada_db::tests::migrate_v7_to_v8_is_idempotent`(模拟 ALTER 成功但 user_version 未落盘后重跑,断言不报错、版本升至 8、category 列可读写)。
+- 项 2(serde default): **已修**。`SoeRecord.category` 已加 `#[serde(default)]`。
+- 项 3(拆分提交): **已完成**,4 个逻辑提交(均在 main):
+  - `b859ff3` fix(soe): SOE 记录补 category 字段(同号段 YX/YC 变位事件区分)—— scada_db + scada_influx + scada_runtime + 前端 api.ts/EventLog.vue
+  - `ec45206` fix(runtime): 点表重载时清空未匹配 IOA 记录
+  - `0b22459` fix(link): 数据陈旧判定补 connected_at 基准(连接后零上送也降级) + OPS.md 判定说明
+  - `762da27` docs: 补充点表映射/问题总结等文档 + 索引
+- 项 4/5(存储边界): **确认挂起**。InfluxDB scada_soe 的 category 字段保持现状(向后兼容);未触碰任何时序库 measurement/字段布局。
+- 回归: `cargo test --workspace` 12 套件全部 ok、0 失败(含新增幂等性测试);前端 `npx vue-tsc -b` 通过、`npm test` 7 文件 41 用例全绿。
+- 备注: 工作树已清空,4 个提交已合入 main;等待 R2 审计。

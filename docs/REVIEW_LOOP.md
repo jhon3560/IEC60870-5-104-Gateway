@@ -54,7 +54,8 @@
 
 ## 七、当前状态
 
-# STATUS: WAITING_PI
+# STATUS: WAITING_REVIEW
 
 当前反馈文件: docs/PI_FIX_AGREEMENT.md(R1)
-pi 修复完成后: 填「pi 修复记录」→ 把上面的 STATUS 改为 WAITING_REVIEW(脚本会持续轮询到)。
+pi 修复记录: 已填写(R1 五项全部完成,4 个逻辑提交已合入 main)
+待 dsh 审计: 复核提交 b859ff3/ec45206/0b22459/762da27 + 回归结果,写回台账并推进状态机
