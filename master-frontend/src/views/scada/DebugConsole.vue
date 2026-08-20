@@ -59,13 +59,14 @@
             <td class="dim small detail-cell">{{ l.detail }}</td>
             <td class="ops">
               <button class="sc-btn mini" @click="toggleLogs(l.linkId)">{{ logLink === l.linkId ? '收起日志' : '日志' }}</button>
-              <button class="sc-btn mini warn" v-if="l.enabled && station.enabled" @click="api.stopLink(linkRowId(l.linkId))">停</button>
-              <button class="sc-btn mini ok" v-else-if="!l.enabled && station.enabled" @click="api.startLink(linkRowId(l.linkId))">启</button>
+              <button class="sc-btn mini warn" v-if="l.enabled && station.enabled" :disabled="!linkConfigs[l.linkId]" @click="doStopLink(l)">停</button>
+              <button class="sc-btn mini ok" v-else-if="!l.enabled && station.enabled" :disabled="!linkConfigs[l.linkId]" @click="doStartLink(l)">启</button>
             </td>
           </tr>
           <tr v-if="station.links.length === 0"><td colspan="10" class="empty">未配置链路</td></tr>
         </tbody>
       </table>
+      <div v-if="linkCfgErr" class="link-cfg-err">⚠ 链路配置加载失败: {{ linkCfgErr }};链路启/停已禁用,请刷新后重试。</div>
     </div>
 
     <div v-if="logLink" class="log-panel">
@@ -164,19 +165,63 @@ function linkAddr(l: LinkStatus) {
 }
 
 const linkConfigs = ref<Record<string, { ip: string; port: number; rowId: number }>>({})
+/// 链路配置加载失败原因(R5-1): 非空时显示错误条,并禁用链路启/停,避免
+/// linkRowId 退化为 0 误请求 /api/links/0/stop。
+const linkCfgErr = ref('')
 watch(stationId, async (id) => {
   linkConfigs.value = {}
+  linkCfgErr.value = ''
   if (!id) return
   try {
     const links = await api.getLinks(id)
     for (const l of links) linkConfigs.value[l.linkId] = { ip: l.ip, port: l.port, rowId: l.id }
-  } catch (e) {
-    console.warn(e)
+  } catch (e: any) {
+    // R5-1: 链路配置读取失败给出可见反馈,不再静默留空。
+    const text = e instanceof Error ? e.message : String(e)
+    linkCfgErr.value = text
+    showToast(`加载链路配置失败: ${text}`, 'err')
   }
 }, { immediate: true })
 
 function linkRowId(linkId: string) {
   return linkConfigs.value[linkId]?.rowId ?? 0
+}
+
+/// 停止链路(R5-1): 危险操作二次确认 + 结果反馈 + 错误处理,成功后刷新状态。
+async function doStopLink(l: LinkStatus) {
+  const rowId = linkRowId(l.linkId)
+  if (!rowId) {
+    showToast('链路配置未加载,请刷新后重试', 'err')
+    return
+  }
+  const cfg = linkConfigs.value[l.linkId]
+  const addr = cfg ? `${cfg.ip}:${cfg.port}` : '地址未知'
+  if (!window.confirm(`确认停止链路 ${l.linkId}(${l.name || '未命名'})? ${addr}\n\n停止后该链路采集中断,需手动启动恢复。`)) return
+  try {
+    await api.stopLink(rowId)
+    showToast(`链路 ${l.linkId} 已停止`, 'ok')
+    void refresh()
+  } catch (e: any) {
+    const text = e instanceof Error ? e.message : String(e)
+    showToast(`停止链路失败: ${text}`, 'err')
+  }
+}
+
+/// 启动链路(R5-1): 非危险操作无需确认,其余同停止。
+async function doStartLink(l: LinkStatus) {
+  const rowId = linkRowId(l.linkId)
+  if (!rowId) {
+    showToast('链路配置未加载,请刷新后重试', 'err')
+    return
+  }
+  try {
+    await api.startLink(rowId)
+    showToast(`链路 ${l.linkId} 已启动`, 'ok')
+    void refresh()
+  } catch (e: any) {
+    const text = e instanceof Error ? e.message : String(e)
+    showToast(`启动链路失败: ${text}`, 'err')
+  }
 }
 
 async function toggleLogs(linkId: string) {
@@ -341,6 +386,10 @@ onUnmounted(() => {
 
 .sec-title { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--sc-text-3); margin: 18px 0 8px; }
 .links-panel { border: 1px solid var(--sc-line); border-radius: var(--sc-radius); background: var(--sc-bg-2); overflow: hidden; }
+.link-cfg-err {
+  padding: 8px 14px; font-size: 12px; color: var(--sc-err);
+  background: var(--sc-err-soft); border-top: 1px solid rgba(255, 107, 107, 0.35);
+}
 .l-id { color: #7cc0ff; font-weight: 600; }
 .empty { color: var(--sc-text-4); padding: 18px; text-align: center; }
 

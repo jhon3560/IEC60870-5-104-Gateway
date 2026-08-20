@@ -1,5 +1,6 @@
-// debugConsole.spec.ts —— R3-1 回归测试: 遥控成功反馈保留
-// 「已发送 · 经活跃链路 X(返校结果见通信日志)」,不被 run() 的「成功」覆盖。
+// debugConsole.spec.ts —— R3-1 / R5 回归测试:
+// R3-1: 遥控成功反馈保留「已发送 · 经活跃链路 X」,不被 run() 的「成功」覆盖;
+// R5: 链路停/启二次确认 + Toast 反馈 + getLinks 失败可见反馈(避免 rowId=0 误操作)。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import DebugConsole from '../src/views/scada/DebugConsole.vue'
@@ -8,9 +9,13 @@ import DebugConsole from '../src/views/scada/DebugConsole.vue'
 const mocks = vi.hoisted(() => ({
   sendControl: vi.fn().mockResolvedValue({ ok: true }),
   getLinks: vi.fn().mockResolvedValue([]),
+  stopLink: vi.fn().mockResolvedValue({ ok: true }),
+  startLink: vi.fn().mockResolvedValue({ ok: true }),
+  getLinkLogs: vi.fn().mockResolvedValue([]),
+  refresh: vi.fn(),
 }))
 
-// 打桩全局 SCADA 状态: 预置子站 S1(活跃链路 L1),组织路径直接可用。
+// 打桩全局 SCADA 状态: 预置子站 S1(活跃链路 L1,链路已启用),组织路径直接可用。
 vi.mock('../src/composables/useScada', async () => {
   const { reactive, ref } = await import('vue')
   const statusMap = reactive<Record<string, any>>({
@@ -20,14 +25,14 @@ vi.mock('../src/composables/useScada', async () => {
       enabled: true,
       activeLink: 'L1',
       links: [
-        { linkId: 'L1', name: '主链路', state: 'up', detail: '', stats: { rxPoints: 10, reconnects: 0 } },
+        { linkId: 'L1', name: '主链路', enabled: true, state: 'up', detail: '', stats: { rxPoints: 10, reconnects: 0 } },
       ],
     },
   })
   return {
     useScada: () => ({
       statusMap,
-      refresh: vi.fn(),
+      refresh: mocks.refresh,
       stationPath: (id: string, fallback = '') => (id === 'S1' ? '华北区域 / 风陵渡电厂' : fallback),
       tree: ref([]),
     }),
@@ -43,6 +48,9 @@ vi.mock('../src/api/scada', async (importOriginal) => {
       ...actual.api,
       getLinks: mocks.getLinks,
       sendControl: mocks.sendControl,
+      stopLink: mocks.stopLink,
+      startLink: mocks.startLink,
+      getLinkLogs: mocks.getLinkLogs,
       getAllStatus: vi.fn().mockResolvedValue([]),
       me: vi.fn().mockResolvedValue({ username: 'admin' }),
       getTree: vi.fn().mockResolvedValue([]),
@@ -56,15 +64,38 @@ vi.mock('../src/api/scada', async (importOriginal) => {
 
 let confirmSpy: ReturnType<typeof vi.spyOn>
 
-beforeEach(() => {
+beforeEach(async () => {
   confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
   mocks.sendControl.mockClear()
   mocks.getLinks.mockClear()
+  mocks.stopLink.mockClear()
+  mocks.startLink.mockClear()
+  mocks.getLinkLogs.mockClear()
+  mocks.refresh.mockClear()
+  // 恢复共享 statusMap 中链路启用态(启链路用例会临时置为禁用)。
+  const { useScada } = await import('../src/composables/useScada')
+  const st = useScada().statusMap['S1']
+  if (st?.links?.[0]) st.links[0].enabled = true
 })
 afterEach(() => {
   confirmSpy.mockRestore()
   document.body.innerHTML = ''
 })
+
+/** 链路配置打桩: getLinks 返回含 rowId 的配置,保证 linkRowId 非 0。 */
+function stubLinkConfig() {
+  mocks.getLinks.mockResolvedValue([
+    { id: 55, linkId: 'L1', name: '主链路', ip: '10.0.0.1', port: 2404, enabled: true, role: 'primary', priority: 1 },
+  ])
+}
+
+function toastTexts(): string[] {
+  return [...document.querySelectorAll('[style*="sc-toast-in"]')].map((t) => t.textContent ?? '')
+}
+
+function buttonByText(wrapper: ReturnType<typeof mount>, text: string) {
+  return wrapper.findAll('button').find((b) => b.text() === text)
+}
 
 describe('DebugConsole 遥控结果反馈 (R3-1)', () => {
   it('遥控成功: ctrl-msg 显示「已发送 · 经活跃链路 L1(返校结果见通信日志)」而非「成功」', async () => {
@@ -104,5 +135,64 @@ describe('DebugConsole 遥控结果反馈 (R3-1)', () => {
     const msg = wrapper.find('.ctrl-msg')
     expect(msg.text()).toBe('链路 L1 未连接')
     expect(msg.classes()).toContain('err')
+  })
+})
+
+describe('DebugConsole 链路停/启安全与反馈 (R5)', () => {
+  it('停链路: 二次确认展示链路信息与「停止后该链路采集中断」,确认后调用 stopLink 并刷新', async () => {
+    stubLinkConfig()
+    const wrapper = mount(DebugConsole, { props: { initialStation: 'S1' } })
+    await flushPromises()
+    await buttonByText(wrapper, '停')!.trigger('click')
+    await flushPromises()
+
+    // 二次确认: 链路 ID/名称/IP:端口 + 危险说明。
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    const msg = String(confirmSpy.mock.calls[0][0])
+    expect(msg).toContain('L1')
+    expect(msg).toContain('主链路')
+    expect(msg).toContain('10.0.0.1:2404')
+    expect(msg).toContain('停止后该链路采集中断')
+    // 用 rowId 而非 0,成功后有 Toast 并刷新当前状态。
+    expect(mocks.stopLink).toHaveBeenCalledTimes(1)
+    expect(mocks.stopLink).toHaveBeenCalledWith(55)
+    expect(toastTexts().some((t) => t.includes('链路 L1 已停止'))).toBe(true)
+    expect(mocks.refresh).toHaveBeenCalled()
+  })
+
+  it('停链路取消确认则不调用 stopLink', async () => {
+    stubLinkConfig()
+    confirmSpy.mockReturnValue(false)
+    const wrapper = mount(DebugConsole, { props: { initialStation: 'S1' } })
+    await flushPromises()
+    await buttonByText(wrapper, '停')!.trigger('click')
+    await flushPromises()
+    expect(mocks.stopLink).not.toHaveBeenCalled()
+  })
+
+  it('启链路无需确认,直接调用 startLink', async () => {
+    stubLinkConfig()
+    // 链路 disabled 时显示「启」;把 statusMap 的 L1 置为未启用以渲染启按钮。
+    const { useScada } = await import('../src/composables/useScada')
+    useScada().statusMap['S1'].links[0].enabled = false
+    const wrapper = mount(DebugConsole, { props: { initialStation: 'S1' } })
+    await flushPromises()
+    await buttonByText(wrapper, '启')!.trigger('click')
+    await flushPromises()
+    expect(confirmSpy).not.toHaveBeenCalled()
+    expect(mocks.startLink).toHaveBeenCalledWith(55)
+    expect(toastTexts().some((t) => t.includes('链路 L1 已启动'))).toBe(true)
+    expect(mocks.refresh).toHaveBeenCalled()
+  })
+
+  it('getLinks 失败: 显示可见错误条,启/停按钮禁用,不产生 rowId=0 误操作', async () => {
+    mocks.getLinks.mockRejectedValueOnce('守护进程离线')
+    const wrapper = mount(DebugConsole, { props: { initialStation: 'S1' } })
+    await flushPromises()
+    expect(wrapper.find('.link-cfg-err').exists()).toBe(true)
+    expect(wrapper.find('.link-cfg-err').text()).toContain('守护进程离线')
+    const stopBtn = buttonByText(wrapper, '停')
+    expect(stopBtn?.attributes('disabled')).toBeDefined()
+    expect(toastTexts().some((t) => t.includes('加载链路配置失败'))).toBe(true)
   })
 })
