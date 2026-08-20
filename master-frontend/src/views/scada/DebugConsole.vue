@@ -95,6 +95,7 @@
       <button class="sc-btn primary" @click="doControl">发送</button>
       <span v-if="ctrlMsg" class="ctrl-msg" :class="{ err: ctrlErr }">{{ ctrlMsg }}</span>
     </div>
+    <div class="ctrl-hint dim">遥控结果=发送结果(经活跃链路下发);子站返校/否定确认请查看该链路通信日志。</div>
   </div>
   <div class="right sc-empty" v-else>请选择子站</div>
 </div>
@@ -210,17 +211,75 @@ function doGi() { void run('总召中…', () => api.sendGi(stationId.value)) }
 function doClock() { void run('对时中…', () => api.sendClockSync(stationId.value)) }
 function doCounter() { void run('累计量召唤中…', () => api.sendCounterRead(stationId.value)) }
 
+/// 遥控参数校验(P1-2): IOA/QU/值类型在发送前拦截,非法不发送。
+function validateControl(): string | null {
+  const ioa = ctrlIoa.value
+  if (!Number.isInteger(ioa) || ioa < 0 || ioa > 0xffffff) {
+    return 'IOA 必须为 0..0xFFFFFF 的整数'
+  }
+  if (ctrlKind.value !== 'bitstring') {
+    const qu = ctrlQu.value
+    if (!Number.isInteger(qu) || qu < 0 || qu > 31) {
+      return 'QU(限定词)必须为 0..31 的整数'
+    }
+  }
+  const v = ctrlValue.value
+  switch (ctrlKind.value) {
+    case 'single':
+      if (v !== 0 && v !== 1) return '单点命令值只能为 0/1'
+      break
+    case 'double':
+      if (!Number.isInteger(v) || v < 0 || v > 3) return '双点命令值必须为 0..3 的整数'
+      break
+    case 'step':
+      if (!Number.isInteger(v) || v < 0 || v > 3) return '步调节命令值必须为 0..3 的整数'
+      break
+    case 'setpoint_float':
+      if (!Number.isFinite(v)) return '浮点设值必须为有限数值'
+      break
+    case 'bitstring':
+      if (!Number.isInteger(v) || v < 0 || v > 0xffffffff) return '位串命令值必须为 0..0xFFFFFFFF 的整数'
+      break
+    default:
+      return '未知命令类型'
+  }
+  return null
+}
+
 async function doControl() {
-  await run('发送中…', () =>
-    api.sendControl({
+  if (!stationId.value) {
+    showToast('请先选择子站', 'err')
+    return
+  }
+  const bad = validateControl()
+  if (bad) {
+    ctrlMsg.value = bad
+    ctrlErr.value = true
+    showToast(bad, 'err')
+    return
+  }
+  const kindLabel = ctrlKinds.find((k) => k.value === ctrlKind.value)?.label ?? ctrlKind.value
+  const detail = [
+    `类型: ${kindLabel}`,
+    `IOA: ${ctrlIoa.value}`,
+    `值: ${ctrlValue.value}`,
+    ctrlSelect.value ? '预选: 是(SbO)' : '预选: 否',
+    `QU: ${ctrlQu.value}`,
+    `经活跃链路: ${station.value?.activeLink ?? '—'}`,
+  ].join('\n')
+  if (!window.confirm(`确认向子站 ${stationId.value} 下发遥控?\n\n${detail}\n\n此操作将向现场设备发送控制命令。`)) return
+  await run('遥控发送中…', async () => {
+    await api.sendControl({
       stationId: stationId.value,
       kind: ctrlKind.value,
       ioa: ctrlIoa.value,
       value: ctrlValue.value,
       select: ctrlSelect.value,
       qu: ctrlQu.value,
-    }),
-  )
+    })
+    // 发送结果 + 上下文(P2-4): 显示经哪条链路下发;返校确认见链路日志。
+    ctrlMsg.value = `已发送 · 经活跃链路 ${station.value?.activeLink ?? '—'}(返校结果见通信日志)`
+  })
 }
 
 async function doStartStation() {
@@ -229,6 +288,9 @@ async function doStartStation() {
 }
 
 async function doStopStation() {
+  if (!stationId.value) return
+  const name = station.value?.name || stationId.value
+  if (!window.confirm(`确认停止子站 ${name}(${stationId.value})?\n\n停止后该子站采集中断,需手动启动恢复。`)) return
   await run('正在停止子站…', () => api.setStationEnabled(stationId.value, false))
   void refresh()
 }
@@ -281,4 +343,5 @@ onUnmounted(() => {
 .chk { font-size: 12px; color: var(--sc-text-2); display: flex; align-items: center; gap: 5px; }
 .ctrl-msg { font-size: 12px; color: var(--sc-ok); }
 .ctrl-msg.err { color: var(--sc-err); }
+.ctrl-hint { font-size: 11px; margin-top: 8px; }
 </style>
