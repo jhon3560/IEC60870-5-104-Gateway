@@ -104,6 +104,11 @@ async function authenticate(url: string, token: string, username: string, passwo
     refresh().catch((e) => {
       console.warn('登录后首次刷新失败(将自动重试):', e instanceof Error ? e.message : e)
     })
+    // 启动时未登录(树加载会 401 失败)的场景,登录成功后补齐组织树,
+    // 保证页头上下文(stationPath)不依赖先访问配置管理页(R3-2)。
+    void loadTree().catch((e) => {
+      console.warn('登录后组织树加载失败(可在配置管理页重试):', e instanceof Error ? e.message : e)
+    })
     return { ok: true }
   } catch (e) {
     setSessionToken('')
@@ -131,6 +136,11 @@ export function useScada() {
   if (!started) {
     started = true
     void refresh()
+    // 应用启动即加载组织树(R3-2): 页头上下文(stationPath)直接可用,
+    // 无需先进配置管理页;配置变更后仍由 ConfigManager.reloadTree() 刷新。
+    void loadTree().catch((e) => {
+      console.warn('启动时组织树加载失败(登录后将自动重试):', e instanceof Error ? e.message : e)
+    })
     window.setInterval(() => void refresh(), 5000)
     onScadaEvent((ev) => {
       applyEvent(ev)
