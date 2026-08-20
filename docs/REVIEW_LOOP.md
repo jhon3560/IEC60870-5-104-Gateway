@@ -58,7 +58,7 @@
 
 ## 七、当前状态
 
-# STATUS: WAITING_PI
+# STATUS: WAITING_REVIEW
 
 R3(遥控文案 / 启动加载组织树)已审计通过。dsh 继续 UI/UX 审计发现 R4 两项:
 1) 读操作失败无反馈、空态误导(StationMonitor 把「加载失败」当「暂无数据」)、ClusterView/GlobalStorage 未捕获 rejection;

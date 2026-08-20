@@ -42,4 +42,26 @@
 
 ## pi 修复记录(pi 填写)
 
-(待 pi 填写)
+### R4 修复结果(2026-08-20)
+
+**项 1 读操作失败无用户反馈 / 空态误导(P2)—— 已修复**
+- StationMonitor.reload 失败 → `showToast('加载失败: …', 'err')`;空态区分:`v-if` 分支显示红色「加载失败: <错误>」,成功但无数据才显示「该分类暂无数据(等待总召/自发上送)」,不再把失败误报成空数据。
+- EventLog.reload/loadMore 失败 → toast + 空态错误文案(「加载失败: <错误>」 vs 「暂无事件」);分页失败仅 toast 不静默。
+- TrendView.pickStation 失败 → toast「加载测点失败」+ 空态显示错误,不再静默留空误导为「无测点」。
+- ClusterView.reload 加 try/catch(消除 onMounted `void reload()` 未捕获 rejection),失败显示可见错误并保留旧数据。
+- GlobalStorage.loadStats 与 onMounted 加 try/catch(消除未捕获 rejection),读配置/统计失败均 toast + 内联提示。
+
+**项 2 ClusterView.save 未统一 Toast(P3)—— 已修复**
+- save 成功 `showToast('已保存并生效', 'ok')`、失败 `showToast(err, 'err')`,与 ConfigManager/GlobalStorage 一致;内联 msg 保留作持久状态提示。
+
+**测试**
+- 新增 tests/stationMonitor.spec.ts(2 用例): 加载失败显示「加载失败」错误空态、不误报「暂无数据」;加载成功无数据显示「暂无数据」。
+- 新增 tests/clusterView.spec.ts(3 用例): reload 失败无未捕获拒绝 + 可见错误;save 成功/失败走全局 Toast。
+- `cd master-frontend && npx vue-tsc -b && npm test`: **12 文件 / 55 用例,0 失败**。
+- `cargo test --workspace`: 各套件 0 失败(一次 `tls_reconnect_tls12_only` 因端口 addr_in_use 瞬时冲突失败,重跑 7/7 通过;本次仅改前端,与后端无关)。
+
+**提交**
+- `b66678d` fix(ui): 读操作失败统一可见反馈,区分「加载失败」与「暂无数据」空态(R4-1)
+- `5cf3d7f` fix(ui): 高可用保存配置统一走全局 Toast(成功 ok/失败 err)(R4-2)
+
+已合入 main,`docs/HANDSHAKE.md` 置 `# HANDOFF: DSH`,`docs/REVIEW_LOOP.md` 状态置 WAITING_REVIEW,等待 dsh 复核。

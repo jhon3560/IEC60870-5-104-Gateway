@@ -1,4 +1,4 @@
-# HANDOFF: PI
+# HANDOFF: DSH
 
 > 交接信号文件(见 README 说明)。第一行关键词: PI / DSH / DONE。
 
