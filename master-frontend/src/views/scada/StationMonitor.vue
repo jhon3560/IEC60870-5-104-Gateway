@@ -29,11 +29,11 @@
           </tr>
         </thead>
         <tbody :style="{ transform: `translateY(${offsetY}px)` }">
-          <tr v-for="p in visible" :key="p.pointId" :class="{ bad: p.qualityBad }">
+          <tr v-for="p in visible" :key="pointKey(p)" :class="{ bad: p.qualityBad }">
             <td class="c-ioa sc-mono">{{ p.pointId }}</td>
             <td>{{ p.name || `测点${p.pointId}` }}</td>
             <td class="sc-mono dim">{{ typeName(p.asduTypeId) }}</td>
-            <td class="c-val sc-mono" :class="{ chg: changed.has(p.pointId) }">{{ p.value }} <span class="dim unit">{{ p.unit }}</span></td>
+            <td class="c-val sc-mono" :class="{ chg: changed.has(pointKey(p)) }">{{ p.value }} <span class="dim unit">{{ p.unit }}</span></td>
             <td class="dim">{{ p.unit || '—' }}</td>
             <td>
               <span class="q" :class="{ qbad: p.qualityBad }">{{ p.quality }}</span>
@@ -63,9 +63,11 @@ const stationOptions = computed(() =>
 
 const stationId = ref('')
 const cat = ref('YX')
-const points = ref<Map<number, EngineeredPoint>>(new Map())
+// 支持 YX/YC 同号: 键 = pointId + 分类,避免同 IOA 不同类互相覆盖。
+const pointKey = (p: EngineeredPoint) => `${p.pointId}:${p.category}`
+const points = ref<Map<string, EngineeredPoint>>(new Map())
 const detail = ref<StationDetail | null>(null)
-const changed = ref<Set<number>>(new Set())
+const changed = ref<Set<string>>(new Set())
 let changeTimer: number | undefined
 
 const categories = [
@@ -120,7 +122,7 @@ async function reload() {
   try {
     const d = await api.getStationDetail(stationId.value)
     detail.value = d
-    points.value = new Map(d.points.map((p) => [p.pointId, p]))
+    points.value = new Map(d.points.map((p) => [pointKey(p), p]))
   } catch (e) {
     console.warn('加载子站详情失败', e)
   }
@@ -131,8 +133,8 @@ const offEvent = onEvent((ev) => {
     const m = new Map(points.value)
     const ids = new Set(changed.value)
     for (const p of ev.points) {
-      m.set(p.pointId, p)
-      ids.add(p.pointId)
+      m.set(pointKey(p), p)
+      ids.add(pointKey(p))
     }
     points.value = m
     changed.value = ids

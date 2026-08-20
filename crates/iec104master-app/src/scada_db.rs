@@ -139,7 +139,7 @@ pub struct SoeRecord {
 // 数据库
 // ---------------------------------------------------------------------------
 
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 7;
 
 pub struct Database {
     pub conn: Mutex<Connection>,
@@ -231,7 +231,7 @@ impl Database {
                     invert INTEGER NOT NULL DEFAULT 0,
                     range_lo REAL,
                     range_hi REAL,
-                    UNIQUE(station_id, point_id),
+                    UNIQUE(station_id, point_id, category),
                     FOREIGN KEY (station_id) REFERENCES stations(station_id) ON DELETE CASCADE
                 );
                 CREATE TABLE station_params (
@@ -299,6 +299,39 @@ impl Database {
                 )?;
             }
             conn.execute_batch("PRAGMA user_version = 6;")?;
+        }
+        // v6 → v7: 点表唯一约束由 (station_id, point_id) 放宽为
+        // (station_id, point_id, category),支持 YX/YC 同号段(牟平现场)。
+        // SQLite 无法 ALTER 唯一约束,需重建 points 表。
+        {
+            conn.execute_batch(
+                r#"
+                DROP TABLE IF EXISTS points_new;
+                CREATE TABLE points_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    station_id TEXT NOT NULL,
+                    point_id INTEGER NOT NULL,
+                    target_name TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL DEFAULT 'YC',
+                    asdu_type_id INTEGER NOT NULL DEFAULT 0,
+                    unit TEXT NOT NULL DEFAULT '',
+                    scale REAL,
+                    offset REAL,
+                    invert INTEGER NOT NULL DEFAULT 0,
+                    range_lo REAL,
+                    range_hi REAL,
+                    UNIQUE(station_id, point_id, category),
+                    FOREIGN KEY (station_id) REFERENCES stations(station_id) ON DELETE CASCADE
+                );
+                INSERT INTO points_new
+                    SELECT id, station_id, point_id, target_name, category, asdu_type_id,
+                           unit, scale, offset, invert, range_lo, range_hi FROM points;
+                DROP TABLE points;
+                ALTER TABLE points_new RENAME TO points;
+                CREATE INDEX IF NOT EXISTS idx_points_station ON points(station_id);
+                PRAGMA user_version = 7;
+                "#,
+            )?;
         }
         Ok(())
     }
@@ -653,7 +686,7 @@ impl Database {
         Ok(())
     }
 
-    /// 批量导入测点:同一子站内 (station_id, point_id) 冲突时跳过。
+    /// 批量导入测点:同一子站内 (station_id, point_id, category) 冲突时跳过。
     /// 返回 (新增数, 跳过数)。
     pub fn bulk_create_points(&self, points: &[Point]) -> Result<(usize, usize)> {
         let mut conn = self.conn.lock()?;
@@ -936,8 +969,15 @@ mod tests {
         db.update_point(&p2).unwrap();
         assert_eq!(db.list_points(&s.station_id).unwrap()[0].scale, Some(0.5));
 
-        // unique (station, point_id)
+        // unique (station, point_id, category)
         assert!(db.create_point(&sample_point(&s.station_id, 1)).is_err());
+        // 同 point_id 不同分类(YX vs YC)允许共存(P1-1)。
+        let mut yc = sample_point(&s.station_id, 1);
+        yc.category = "YC".into();
+        yc.asdu_type_id = 13;
+        let yc_point = db.create_point(&yc).unwrap();
+        assert_eq!(db.list_points(&s.station_id).unwrap().len(), 2);
+        db.delete_point(yc_point.id).unwrap();
 
         db.delete_point(p.id).unwrap();
         assert!(db.list_points(&s.station_id).unwrap().is_empty());

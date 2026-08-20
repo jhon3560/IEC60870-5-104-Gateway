@@ -12,6 +12,7 @@
 
 use crate::scada_db::{Database, Link, Point, SoeRecord, Station, StationParams};
 use iec104sim_core::data_point::{DataPoint, DataPointValue};
+use iec104sim_core::types::{AsduTypeId, DataCategory};
 use iec104sim_core::layout::AsduLayout;
 use iec104sim_core::log_collector::LogCollector;
 use iec104sim_core::master::{MasterConfig, MasterConnection, MasterState, TlsConfig, TlsVersionPolicy};
@@ -27,6 +28,29 @@ pub const PREEMPT_DELAY_SECS: u64 = 3;
 const DATA_POLL_MS: u64 = 500;
 /// 每站 SOE 内存环形缓冲容量。
 const SOE_RING_CAP: usize = 2000;
+
+/// 测点「信号族」:用于点表/快照键,支持 YX/YC 同号段。
+/// 离散量(单/双点/步位/位串/打包事件)归 YX,模拟量归 YC,累计量归 KWH;
+/// 配置里的 SOE 归入 YX 族(同一离散信号族)。
+fn family_of_category(category: &str) -> &'static str {
+    match category {
+        "YX" | "SOE" => "YX",
+        "KWH" => "KWH",
+        _ => "YC",
+    }
+}
+
+/// 由 ASDU 类型推断信号族(与 `family_of_category` 对应)。
+fn family_of_asdu(t: AsduTypeId) -> &'static str {
+    match t.category() {
+        DataCategory::IntegratedTotals => "KWH",
+        DataCategory::SinglePoint
+        | DataCategory::DoublePoint
+        | DataCategory::StepPosition
+        | DataCategory::Bitstring => "YX",
+        _ => "YC",
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 状态定义
@@ -325,12 +349,12 @@ pub struct StationRuntime {
     desired: AtomicBool,
     pub name: RwLock<String>,
     pub params: RwLock<StationParams>,
-    /// 点表: point_id → Point(工程变换配置)。
-    pub point_table: RwLock<HashMap<i32, Point>>,
+    /// 点表: (point_id, 信号族) → Point(工程变换配置)。
+    pub point_table: RwLock<HashMap<(i32, &'static str), Point>>,
     pub links: RwLock<HashMap<String, Arc<LinkRuntime>>>,
     pub active_link: RwLock<Option<String>>,
-    /// 实时快照: point_id → 工程值。
-    pub snapshot: RwLock<HashMap<i32, EngineeredPoint>>,
+    /// 实时快照: (point_id, 信号族) → 工程值。
+    pub snapshot: RwLock<HashMap<(i32, &'static str), EngineeredPoint>>,
     pub soe_ring: RwLock<VecDeque<SoeRecord>>,
     /// 串行化 reconcile,避免并发配置变更竞态。
     reconcile_lock: tokio::sync::Mutex<()>,
@@ -385,7 +409,8 @@ impl StationRuntime {
                 let mut table = st.point_table.write().unwrap();
                 table.clear();
                 for p in pts {
-                    table.insert(p.point_id, p);
+                    let key = (p.point_id, family_of_category(&p.category));
+                    table.insert(key, p);
                 }
             }
 
@@ -687,9 +712,11 @@ impl StationRuntime {
 
         for (_ca, dp) in &ordered {
             let point_id = dp.ioa as i32;
-            let Some(pt) = table.get(&point_id) else { continue };
+            let family = family_of_asdu(dp.asdu_type);
+            let key = (point_id, family);
+            let Some(pt) = table.get(&key) else { continue };
             let new = engineer(dp, pt, link_id);
-            let old = snap.get(&point_id).cloned();
+            let old = snap.get(&key).cloned();
 
             // SOE 检测: YX/SOE 类点值变化。
             let category = pt.category.as_str();
@@ -727,7 +754,7 @@ impl StationRuntime {
                 }
             }
 
-            snap.insert(point_id, new.clone());
+            snap.insert(key, new.clone());
             changed.push(new);
         }
         drop(snap);
@@ -1572,7 +1599,7 @@ mod tests {
             // 直接灌入点表(等价于 reconcile 加载 DB)。
             let mut table = st.point_table.write().unwrap();
             for p in db.list_points(&station_id).unwrap() {
-                table.insert(p.point_id, p);
+                table.insert((p.point_id, family_of_category(&p.category)), p);
             }
         }
         {
@@ -1669,7 +1696,7 @@ mod tests {
             range_lo: None,
             range_hi: None,
         };
-        *st.point_table.write().unwrap() = std::collections::HashMap::from([(9, pt)]);
+        *st.point_table.write().unwrap() = std::collections::HashMap::from([((9, "YX"), pt)]);
         *st.active_link.write().unwrap() = Some("L1".into());
 
         let dp = DataPoint {
@@ -1687,5 +1714,56 @@ mod tests {
         // L1 的数据(活跃)→ 进入快照。
         st.dispatch("L1", &[(1, dp)]);
         assert_eq!(st.snapshot.read().unwrap().len(), 1);
+    }
+
+    /// P1-1: YX/YC 同号段 —— 同一 IOA 不同分类的点共存,不互相覆盖。
+    #[test]
+    fn dispatch_supports_same_ioa_different_category() {
+        let (db, station_id) = test_db();
+        let st = Arc::new(StationRuntime::new(station_id.clone(), db, Weak::new()));
+        let base = Point {
+            id: 0,
+            station_id: station_id.clone(),
+            point_id: 5,
+            target_name: "开关".into(),
+            category: "YX".into(),
+            asdu_type_id: 1,
+            unit: String::new(),
+            scale: None,
+            offset: None,
+            invert: false,
+            range_lo: None,
+            range_hi: None,
+        };
+        let mut pt_yc = base.clone();
+        pt_yc.target_name = "电压".into();
+        pt_yc.category = "YC".into();
+        pt_yc.asdu_type_id = 13;
+        *st.point_table.write().unwrap() = std::collections::HashMap::from([
+            ((5, "YX"), base),
+            ((5, "YC"), pt_yc),
+        ]);
+        *st.active_link.write().unwrap() = Some("L1".into());
+
+        let mk = |asdu_type: AsduTypeId, value: DataPointValue| DataPoint {
+            ioa: 5,
+            asdu_type,
+            value,
+            quality: Default::default(),
+            timestamp: None,
+            update_seq: 0,
+            test: false,
+        };
+        let dp_yx = mk(AsduTypeId::MSpNa1, DataPointValue::SinglePoint { value: true });
+        let dp_yc = mk(AsduTypeId::MMeNc1, DataPointValue::ShortFloat { value: 220.0 });
+        st.dispatch("L1", &[(1, dp_yx), (1, dp_yc)]);
+
+        let snap = st.snapshot.read().unwrap();
+        assert_eq!(snap.len(), 2, "同号 YX/YC 应各自入快照");
+        assert!(snap.contains_key(&(5, "YX")));
+        assert!(snap.contains_key(&(5, "YC")));
+        assert_eq!(snap.get(&(5, "YX")).unwrap().category, "YX");
+        assert_eq!(snap.get(&(5, "YC")).unwrap().category, "YC");
+        assert_eq!(snap.get(&(5, "YC")).unwrap().value_num, 220.0);
     }
 }
