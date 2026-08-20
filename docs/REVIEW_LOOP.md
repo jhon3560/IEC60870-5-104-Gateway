@@ -41,7 +41,7 @@
 
 | 轮次 | 反馈文件 | 状态 | 结果 | 日期 |
 |---|---|---|---|---|
-| R6 | PI_FIX_AGREEMENT.md | WAITING_PI | dsh 发现实时数据缺搜索、事件记录缺导出(清单维度 3/4),已生成 R6 | 2026-08-20 |
+| R6 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 2/2 通过(实时数据搜索 / 事件 CSV 导出),无新问题 | 2026-08-20 |
 | R5 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 2/2 通过(链路启停安全 + 日志反馈),无新问题 | 2026-08-20 |
 | R4 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 2/2 通过(读操作失败反馈/空态区分 + ClusterView Toast 统一),无新问题 | 2026-08-20 |
 | R3 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 2/2 通过(遥控文案保留自定义 / 启动登录加载组织树),无新问题 | 2026-08-20 |
@@ -59,10 +59,11 @@
 
 ## 七、当前状态
 
-# STATUS: WAITING_REVIEW
+# STATUS: REVIEW_PASSED
 
-R5(链路启停安全 / 日志反馈)已审计通过。dsh 继续审计发现 R6 两项(均为清单明确列出的 P3 可改进项):
-1) 实时数据页缺测点搜索/筛选;
-2) 事件记录页缺 CSV 导出。
+R6(实时数据搜索 / 事件 CSV 导出)已审计通过。至此 UI/UX 审计清单 12 个维度全部覆盖,
+R1→R6 共 6 轮闭环收敛,无新的实质问题。交接信号 docs/HANDSHAKE.md 已置 DONE,双方收工。
 
-交接信号见 docs/HANDSHAKE.md(已置 PI),pi 接手修复 R6 两项。
+遗留说明(均非本轮范围,已按用户要求不触碰):
+- TSDB 存储模式(row/column)与 InfluxDB name 字段(P2-3「串名」)按用户要求暂不改动;
+- 文件传输 120-127 与 IEC 62351-5 安全加固为后续独立议题。
