@@ -9,6 +9,7 @@
     <span class="sc-spacer" />
     <span class="dim">共 {{ records.length }} 条(本页)</span>
     <button class="sc-btn ghost" @click="reload">刷新</button>
+    <button class="sc-btn ghost" :disabled="records.length === 0" @click="exportCsv">导出 CSV</button>
     <button class="sc-btn" :disabled="!hasMore" @click="loadMore">加载更多</button>
   </div>
 
@@ -76,6 +77,37 @@ function fmtTs(ts: string) {
 
 function stationName(id: string) {
   return statusMap[id]?.name || id
+}
+
+/// CSV 字段转义(R6-2): 含逗号/引号/换行的字段加引号包裹,内部引号翻倍。
+function csvEscape(v: unknown): string {
+  const s = v === null || v === undefined ? '' : String(v)
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+}
+
+/// 导出当前已加载记录为 CSV(R6-2): 前端 Blob + a.download,加 BOM 便于 Excel 中文。
+function exportCsv() {
+  if (records.value.length === 0) return
+  const header = ['时间', '子站', '点号', '名称', '旧值', '新值', '品质', '链路']
+  const rows = records.value.map((r) => [
+    r.ts,
+    stationName(r.stationId),
+    r.pointId,
+    r.targetName || `测点${r.pointId}`,
+    r.oldValue,
+    r.newValue,
+    r.quality,
+    r.sourceLink,
+  ])
+  const csv = '\uFEFF' + [header, ...rows].map((row) => row.map(csvEscape).join(',')).join('\r\n')
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `soe-${new Date().toISOString().slice(0, 10)}.csv`
+  a.click()
+  URL.revokeObjectURL(url)
+  showToast(`已导出 ${records.value.length} 条事件`, 'ok')
 }
 
 async function reload() {
