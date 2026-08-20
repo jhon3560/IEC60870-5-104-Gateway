@@ -24,6 +24,7 @@
       <div>
         <span class="title">{{ station.name || station.stationId }}</span>
         <span class="dim sc-mono st-id">{{ station.stationId }}</span>
+        <span v-if="path" class="ctx-path" :title="path">{{ path }}</span>
       </div>
       <span class="sc-tag ok" v-if="station.activeLink">活跃链路 <b class="sc-mono">{{ station.activeLink }}</b></span>
       <span class="sc-spacer" />
@@ -250,6 +251,7 @@ onUnmounted(() => {
 .head { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; }
 .title { font-size: 17px; font-weight: 700; color: var(--sc-text-1); margin-right: 8px; }
 .st-id { font-size: 11px; margin-left: 8px; }
+.ctx-path { font-size: 11px; color: var(--sc-text-4); margin-left: 10px; }
 .dim { color: var(--sc-text-3); }
 .small { font-size: 11px; }
 .detail-cell { max-width: 200px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

@@ -150,6 +150,7 @@ export function useScada() {
     refresh,
     authenticate,
     logout,
+    stationPath,
     daemonUrl: daemonBaseUrl(),
     daemonToken: daemonToken(),
   }
@@ -165,4 +166,19 @@ export function onEvent(fn: (ev: ScadaEvent) => void): () => void {
 export async function loadTree() {
   tree.value = await api.getTree()
   return tree.value
+}
+
+/** 子站组织路径(如 华北区域 / 风陵渡电厂),供页头上下文展示;树未加载时返回站名。 */
+export function stationPath(stationId: string, fallback = ''): string {
+  const walk = (nodes: TreeNode[], prefix: string[]): string | null => {
+    for (const n of nodes) {
+      for (const st of n.stations) {
+        if (st.stationId === stationId) return [...prefix, n.name].join(' / ')
+      }
+      const hit = walk(n.children, [...prefix, n.name])
+      if (hit) return hit
+    }
+    return null
+  }
+  return walk(tree.value, []) ?? fallback
 }

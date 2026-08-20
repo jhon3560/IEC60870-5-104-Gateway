@@ -2,6 +2,7 @@
 <div class="monitor">
   <div class="bar">
     <ScSelect v-model="stationId" class="station-sel" :options="stationOptions" />
+    <span v-if="stationId && path" class="ctx-path" :title="path">{{ path }}</span>
     <div class="tabs">
       <button v-for="c in categories" :key="c.key" class="tab" :class="{ active: cat === c.key }" @click="cat = c.key">
         {{ c.label }} <span class="cnt">{{ countOf(c.key) }}</span>
@@ -60,8 +61,10 @@ import ScSelect from './ScSelect.vue'
 
 const ROW_H = 30
 const props = defineProps<{ initialStation?: string }>()
-const { statusMap } = useScada()
+const { statusMap, stationPath } = useScada()
 const stations = computed(() => Object.values(statusMap))
+/** 组织路径上下文(如 华北区域 / 风陵渡电厂)。 */
+const path = computed(() => (stationId.value ? stationPath(stationId.value, '') : ''))
 const stationOptions = computed(() =>
   stations.value.map((s) => ({ value: s.stationId, label: `${s.name || s.stationId} (${s.stationId})` })),
 )
@@ -182,6 +185,7 @@ onUnmounted(() => offEvent())
   flex-shrink: 0;
 }
 .station-sel { min-width: 240px; }
+.ctx-path { font-size: 11px; color: var(--sc-text-4); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 320px; }
 .tabs { display: flex; gap: 2px; background: var(--sc-bg-2); border: 1px solid var(--sc-line); border-radius: var(--sc-radius-sm); padding: 2px; }
 .tab {
   background: none; border: none; color: var(--sc-text-3);

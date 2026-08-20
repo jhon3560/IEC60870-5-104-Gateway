@@ -28,6 +28,7 @@
       <div class="head">
         <span class="title">{{ currentStation?.name || '' }}</span>
         <span class="dim mono">{{ selectedStationId }}</span>
+        <span v-if="selPath" class="ctx-path" :title="selPath">{{ selPath }}</span>
         <span class="spacer" />
         <button class="btn ok" v-if="!currentStation?.enabled" @click="toggleStation(true)">启动</button>
         <button class="btn warn" v-else @click="toggleStation(false)">停止</button>
@@ -204,10 +205,14 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { api, CATEGORY_LABEL, LINK_STATE_COLOR, LINK_STATE_LABEL, ROLE_LABEL, type LinkConfig, type PointConfig, type StationParams, type TreeNode } from '../../api/scada'
 import { useScada } from '../../composables/useScada'
+import { showToast } from '../../composables/useToast'
 import GroupTreeItem from './GroupTreeItem.vue'
 import ScSelect from './ScSelect.vue'
 
-const { statusMap, refresh, tree } = useScada()
+const { statusMap, refresh, tree, stationPath } = useScada()
+
+/** 组织路径上下文(如 华北区域 / 风陵渡电厂)。 */
+const selPath = computed(() => (selectedStationId.value ? stationPath(selectedStationId.value, '') : ''))
 
 const selectedStationId = ref('')
 const links = ref<LinkConfig[]>([])
@@ -532,6 +537,7 @@ onMounted(async () => {
 .right { flex: 1; padding: 18px 22px; overflow: auto; min-width: 0; }
 .head { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
 .title { font-size: 17px; font-weight: 700; color: var(--sc-text-1); }
+.ctx-path { font-size: 11px; color: var(--sc-text-4); margin-left: 6px; }
 .section { background: var(--sc-bg-2); border: 1px solid var(--sc-line); border-radius: var(--sc-radius); padding: 14px; margin-bottom: 14px; }
 .sec-head { display: flex; align-items: center; gap: 10px; font-size: 13px; font-weight: 600; color: var(--sc-text-1); margin-bottom: 10px; }
 .sec-head::before { content: ''; width: 3px; height: 14px; border-radius: 2px; background: linear-gradient(180deg, var(--sc-accent), var(--sc-accent-soft)); }
