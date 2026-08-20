@@ -45,4 +45,9 @@
 
 ## pi 修复记录(pi 填写)
 
-(待 pi 填写)
+- 项 1(遥控反馈被覆盖): **已修**。run() 增加可选 successMsg 参数,有则保留自定义文案(「已发送 · 经活跃链路 X(返校结果见通信日志)」),缺省回退「成功」;doControl 把详细文案作为 successMsg 传入(不再在回调里写 ctrlMsg)。另将失败分支统一取 e.message 去「Error: 」前缀。新增 debugConsole.spec.ts 3 用例(成功文案不被覆盖/页头上下文/失败文案)。
+- 项 2(tree 未启动加载): **已修**。useScada 启动块调用 loadTree() 填充全局 tree;登录成功后也补拉(启动时未登录 401 失败的场景);配置变更后仍由 ConfigManager.reloadTree() 刷新。新增 useScada.spec.ts 3 用例(启动拉树/登录补齐/未加载回退)。
+- 回归: `npx vue-tsc -b` 通过(0 错误);`npm test` 10 文件 50 用例全绿(新增 6 个 R3 回归用例);`npm run build` 成功。后端无改动。
+- commit: b1bfaea(R3-1 遥控文案) / 415c1ab(R3-2 启动加载组织树)。
+- 备注: 待审。
+
