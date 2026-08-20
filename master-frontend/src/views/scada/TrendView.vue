@@ -35,7 +35,7 @@
       <div class="p-filter">
         <input v-model="filter" class="sc-inp w100" placeholder="搜索测点名称/点号" />
       </div>
-      <div v-if="points.length === 0 && !loading" class="sc-empty">该子站无遥测/电度测点</div>
+      <div v-if="points.length === 0 && !loading" class="sc-empty" :class="{ err: !!pickErr }">{{ pickErr ? '加载失败: ' + pickErr : '该子站无遥测/电度测点' }}</div>
       <div v-for="p in filteredPoints" :key="p.id" class="p-row">
         <span class="p-cat sc-tag" :class="p.category === 'YC' ? 'info' : p.category === 'KWH' ? 'warn' : 'ok'">{{ CATEGORY_LABEL[p.category] ?? p.category }}</span>
         <span class="p-name">{{ p.targetName || `测点${p.pointId}` }}</span>
@@ -84,6 +84,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import * as echarts from 'echarts'
 import { api, CATEGORY_LABEL, type PointConfig, type TreeNode } from '../../api/scada'
 import { useScada } from '../../composables/useScada'
+import { showToast } from '../../composables/useToast'
 import ScSelect from './ScSelect.vue'
 
 const { statusMap, tree } = useScada()
@@ -132,6 +133,8 @@ defineEmits<{ (e: 'goto-storage'): void }>()
 const stationKey = ref('')
 const points = ref<PointConfig[]>([])
 const loading = ref(false)
+/// 测点列表加载失败原因(R4-1): 非空时空态显示「加载失败」而非误导性的「无测点」。
+const pickErr = ref('')
 const selected = ref<SelPoint[]>([])
 const filter = ref('')
 const msg = ref('')
@@ -157,6 +160,7 @@ function isSelected(stationId: string, pointId: number) {
 async function pickStation(id: string) {
   if (!id) return
   filter.value = ''
+  pickErr.value = ''
   if (pointCache.has(id)) {
     points.value = pointCache.get(id)!
     return
@@ -167,8 +171,12 @@ async function pickStation(id: string) {
     const list = pts.filter((p) => p.category === 'YC' || p.category === 'KWH' || p.category === 'YX')
     pointCache.set(id, list)
     if (stationKey.value === id) points.value = list
-  } catch (e) {
-    console.warn(e)
+  } catch (e: any) {
+    // R4-1: 测点列表加载失败给出可见反馈,不再静默留空。
+    const text = String(e)
+    pickErr.value = text
+    points.value = []
+    showToast(`加载测点失败: ${text}`, 'err')
   } finally {
     loading.value = false
   }
@@ -407,6 +415,7 @@ onUnmounted(() => {
   padding: 10px;
 }
 .p-head { display: flex; justify-content: space-between; align-items: center; font-size: 13px; font-weight: 600; color: var(--sc-text-1); margin-bottom: 8px; }
+.err { color: var(--sc-err); }
 .station-sel { margin-bottom: 8px; }
 .p-filter { margin-bottom: 8px; }
 .p-row {

@@ -121,6 +121,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { api, type ClusterConfig, type ClusterReport, type ClusterEvent } from '../../api/scada'
 import { onEvent } from '../../composables/useScada'
+import { showToast } from '../../composables/useToast'
 import ScSelect from './ScSelect.vue'
 
 const report = ref<ClusterReport>({
@@ -164,9 +165,18 @@ function kindLabel(kind: string) {
 }
 
 async function reload() {
-  report.value = await api.getClusterStatus()
-  cfg.value = await api.getClusterConfig()
-  peersText.value = cfg.value.peers.join('\n')
+  try {
+    report.value = await api.getClusterStatus()
+    cfg.value = await api.getClusterConfig()
+    peersText.value = cfg.value.peers.join('\n')
+  } catch (e: any) {
+    // R4-1: onMounted 里 void reload() 失败曾产生未捕获 rejection,页面停在默认空报告;
+    // 现在给出可见反馈并保留旧数据。
+    const text = String(e)
+    msg.value = `加载失败: ${text}`
+    msgErr.value = true
+    showToast(`加载失败: ${text}`, 'err')
+  }
 }
 
 const extraEvents = ref<ClusterEvent[]>([])

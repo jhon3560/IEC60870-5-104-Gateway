@@ -12,7 +12,7 @@
     <button class="sc-btn" :disabled="!hasMore" @click="loadMore">加载更多</button>
   </div>
 
-  <div v-if="records.length === 0" class="sc-empty">暂无事件。遥信变位(带时标)会自动记录于此。</div>
+  <div v-if="records.length === 0" class="sc-empty" :class="{ err: loadErr }">{{ loadErr ? '加载失败: ' + loadErr : '暂无事件。遥信变位(带时标)会自动记录于此。' }}</div>
   <div v-else class="table-wrap sc-scroll">
     <table class="sc-table">
       <thead>
@@ -52,6 +52,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, fmtLocal, type SoeRecord } from '../../api/scada'
 import { onEvent, useScada } from '../../composables/useScada'
+import { showToast } from '../../composables/useToast'
 import ScSelect from './ScSelect.vue'
 
 const PAGE = 200
@@ -66,6 +67,8 @@ const stationFilter = ref('')
 const records = ref<SoeRecord[]>([])
 const hasMore = ref(false)
 const latestSeen = ref(0)
+/// 加载失败原因(R4-1): 非空时空态显示「加载失败」而非误导性的「暂无事件」。
+const loadErr = ref('')
 
 function fmtTs(ts: string) {
   return fmtLocal(ts, true)
@@ -76,13 +79,17 @@ function stationName(id: string) {
 }
 
 async function reload() {
+  loadErr.value = ''
   try {
     const list = await api.querySoe(stationFilter.value || null, null, PAGE)
     records.value = list
     hasMore.value = list.length === PAGE
     if (list.length > 0) latestSeen.value = list[0].id
-  } catch (e) {
-    console.warn('查询 SOE 失败', e)
+  } catch (e: any) {
+    // R4-1: 读操作失败给出可见反馈,不静默。
+    const text = String(e)
+    loadErr.value = text
+    showToast(`加载失败: ${text}`, 'err')
   }
 }
 
@@ -93,8 +100,9 @@ async function loadMore() {
     const more = await api.querySoe(stationFilter.value || null, last.id, PAGE)
     records.value.push(...more)
     hasMore.value = more.length === PAGE
-  } catch (e) {
-    console.warn('加载更多 SOE 失败', e)
+  } catch (e: any) {
+    // R4-1: 分页加载失败至少 toast,不静默。
+    showToast(`加载更多失败: ${String(e)}`, 'err')
   }
 }
 
@@ -119,6 +127,7 @@ onUnmounted(() => offEvent())
 .sub { font-size: 12px; color: var(--sc-text-3); margin-top: 3px; }
 .sel-w { min-width: 220px; }
 .dim { color: var(--sc-text-3); }
+.err { color: var(--sc-err); }
 .table-wrap { overflow: auto; border: 1px solid var(--sc-line); border-radius: var(--sc-radius); background: var(--sc-bg-2); }
 tbody tr.new td { background: var(--sc-ok-soft); }
 .c-ioa { width: 70px; }

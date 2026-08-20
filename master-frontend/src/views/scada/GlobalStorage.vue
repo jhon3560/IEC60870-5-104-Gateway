@@ -171,7 +171,15 @@ const influxMsgErr = ref(false)
 
 // 配置密码修改
 async function loadStats() {
-  influxStats.value = await api.getInfluxStats()
+  try {
+    influxStats.value = await api.getInfluxStats()
+  } catch (e: any) {
+    // R4-1: 统计读取失败给出可见反馈,不静默。
+    const text = String(e)
+    influxMsg.value = `加载统计失败: ${text}`
+    influxMsgErr.value = true
+    showToast(`加载统计失败: ${text}`, 'err')
+  }
 }
 
 async function testInflux() {
@@ -203,8 +211,16 @@ async function saveInflux() {
 }
 
 onMounted(async () => {
-  influxCfg.value = await api.getInfluxConfig()
-  await loadStats()
+  try {
+    influxCfg.value = await api.getInfluxConfig()
+    await loadStats()
+  } catch (e: any) {
+    // R4-1: onMounted 读配置失败曾产生未捕获 rejection;现在给出可见反馈。
+    const text = String(e)
+    influxMsg.value = `加载配置失败: ${text}`
+    influxMsgErr.value = true
+    showToast(`加载配置失败: ${text}`, 'err')
+  }
 })
 </script>
 

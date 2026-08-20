@@ -19,7 +19,7 @@
   </div>
 
   <div v-if="!stationId" class="sc-empty">请先在左侧选择一个子站</div>
-  <div v-else-if="filtered.length === 0" class="sc-empty">该分类暂无数据(等待总召/自发上送)</div>
+  <div v-else-if="filtered.length === 0" class="sc-empty" :class="{ err: loadErr }">{{ loadErr ? '加载失败: ' + loadErr : '该分类暂无数据(等待总召/自发上送)' }}</div>
   <div v-else class="table-wrap sc-scroll" ref="wrapRef" @scroll.passive="onScroll">
     <div class="table" :style="{ height: totalH + 'px' }">
       <table class="sc-table">
@@ -57,6 +57,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, CATEGORY_LABEL, fmtLocal, type EngineeredPoint, type StationDetail } from '../../api/scada'
 import { onEvent, useScada } from '../../composables/useScada'
+import { showToast } from '../../composables/useToast'
 import ScSelect from './ScSelect.vue'
 
 const ROW_H = 30
@@ -71,6 +72,8 @@ const stationOptions = computed(() =>
 
 const stationId = ref('')
 const cat = ref('YX')
+/// 加载失败原因(R4-1): 非空时空态显示「加载失败」而非误导性的「暂无数据」。
+const loadErr = ref('')
 // 支持 YX/YC 同号: 键 = pointId + 分类,避免同 IOA 不同类互相覆盖。
 const pointKey = (p: EngineeredPoint) => `${p.pointId}:${p.category}`
 const points = ref<Map<string, EngineeredPoint>>(new Map())
@@ -127,12 +130,16 @@ function fmtTs(ts: string | null) {
 
 async function reload() {
   if (!stationId.value) return
+  loadErr.value = ''
   try {
     const d = await api.getStationDetail(stationId.value)
     detail.value = d
     points.value = new Map(d.points.map((p) => [pointKey(p), p]))
-  } catch (e) {
-    console.warn('加载子站详情失败', e)
+  } catch (e: any) {
+    // R4-1: 读操作失败给出可见反馈,并区分「加载失败」与「暂无数据」空态。
+    const text = String(e)
+    loadErr.value = text
+    showToast(`加载失败: ${text}`, 'err')
   }
 }
 
@@ -204,6 +211,7 @@ tbody tr { height: 30px; }
 tbody tr:hover td { background: var(--sc-bg-4) !important; }
 tbody tr.bad td { color: var(--sc-err); }
 .small { font-size: 11px; }
+.err { color: var(--sc-err); }
 .c-ioa { width: 70px; }
 .c-val { font-weight: 600; color: #7cc0ff !important; font-size: 13px; }
 tr.bad .c-val { color: var(--sc-err) !important; }
