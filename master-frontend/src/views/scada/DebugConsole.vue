@@ -241,8 +241,10 @@ async function loadLogs() {
   try {
     const list = await api.getLinkLogs(stationId.value, logLink.value)
     logs.value = list.slice(-200)
-  } catch (e) {
-    console.warn(e)
+  } catch (e: any) {
+    // R5-2: 日志加载失败给出反馈,不静默。
+    const text = e instanceof Error ? e.message : String(e)
+    showToast(`加载日志失败: ${text}`, 'err')
   }
 }
 
