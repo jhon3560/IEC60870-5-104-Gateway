@@ -205,15 +205,18 @@ function clearLog() {
   logs.value = []
 }
 
-async function run(msg: string, fn: () => Promise<unknown>) {
+async function run(msg: string, fn: () => Promise<unknown>, successMsg?: string) {
   ctrlMsg.value = msg
   ctrlErr.value = false
   try {
     await fn()
-    ctrlMsg.value = '成功'
+    // 保留自定义成功文案(如遥控「已发送 · 经活跃链路 X」),缺省回退「成功」
+    // (R3-1): 之前无条件覆盖导致 doControl 的链路上下文反馈丢失。
+    ctrlMsg.value = successMsg ?? '成功'
     showToast(msg.replace('中…', '完成'), 'ok')
   } catch (e: any) {
-    const text = String(e)
+    // 统一取干净文案: Error 对象用 message(去「Error: 」前缀),字符串原样。
+    const text = e instanceof Error ? e.message : String(e)
     ctrlMsg.value = text
     ctrlErr.value = true
     showToast(text, 'err')
@@ -281,18 +284,19 @@ async function doControl() {
     `经活跃链路: ${station.value?.activeLink ?? '—'}`,
   ].join('\n')
   if (!window.confirm(`确认向子站 ${stationId.value} 下发遥控?\n\n${detail}\n\n此操作将向现场设备发送控制命令。`)) return
-  await run('遥控发送中…', async () => {
-    await api.sendControl({
+  await run(
+    '遥控发送中…',
+    () => api.sendControl({
       stationId: stationId.value,
       kind: ctrlKind.value,
       ioa: ctrlIoa.value,
       value: ctrlValue.value,
       select: ctrlSelect.value,
       qu: ctrlQu.value,
-    })
+    }),
     // 发送结果 + 上下文(P2-4): 显示经哪条链路下发;返校确认见链路日志。
-    ctrlMsg.value = `已发送 · 经活跃链路 ${station.value?.activeLink ?? '—'}(返校结果见通信日志)`
-  })
+    `已发送 · 经活跃链路 ${station.value?.activeLink ?? '—'}(返校结果见通信日志)`,
+  )
 }
 
 async function doStartStation() {
