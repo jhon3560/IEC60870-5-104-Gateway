@@ -41,7 +41,7 @@
 
 | 轮次 | 反馈文件 | 状态 | 结果 | 日期 |
 |---|---|---|---|---|
-| R7 | PI_FIX_AGREEMENT.md | WAITING_PI | 视觉审计发现子站调试页侧栏直达不自动选站,已生成 R7 | 2026-08-20 |
+| R7 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 1/1 通过(子站调试页侧栏直达自动选站),视觉级审计确认生效,无新问题 | 2026-08-20 |
 | R6 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 2/2 通过(实时数据搜索 / 事件 CSV 导出),无新问题 | 2026-08-20 |
 | R5 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 2/2 通过(链路启停安全 + 日志反馈),无新问题 | 2026-08-20 |
 | R4 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 2/2 通过(读操作失败反馈/空态区分 + ClusterView Toast 统一),无新问题 | 2026-08-20 |
@@ -60,9 +60,11 @@
 
 ## 七、当前状态
 
-# STATUS: WAITING_REVIEW
+# STATUS: REVIEW_PASSED
 
-R6(实时数据搜索 / 事件 CSV 导出)已审计通过。dsh 引入视觉级审计(headless Chromium 渲染后 DOM + 交互模拟),
-确认图表挑点搜索、实时数据搜索均「既匹配 IOA 也匹配点名」,但发现子站调试页从侧栏直达不自动选第一个子站(操作繁琐)。
+R7(子站调试页侧栏直达自动选站)已审计通过,视觉级审计确认修复生效、无新问题。
+至此 R1→R7 共 7 轮闭环收敛: 功能正确性(R1) + UI/UX 清单 12 维度(R2-R6) + 渲染后视觉级审计(R7)。
 
-交接信号见 docs/HANDSHAKE.md(已置 PI),pi 接手修复 R7 一项。
+遗留说明(均按用户要求不触碰):
+- TSDB 存储模式(row/column)与 InfluxDB name 字段(P2-3「串名」);
+- 文件传输 120-127 与 IEC 62351-5 安全加固。
