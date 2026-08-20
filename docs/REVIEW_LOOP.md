@@ -41,7 +41,8 @@
 
 | 轮次 | 反馈文件 | 状态 | 结果 | 日期 |
 |---|---|---|---|---|
-| R5 | PI_FIX_AGREEMENT.md | WAITING_PI | dsh 发现链路启停缺二次确认/反馈/错误处理(R2 同类遗漏),已生成 R5 | 2026-08-20 |
+| R6 | PI_FIX_AGREEMENT.md | WAITING_PI | dsh 发现实时数据缺搜索、事件记录缺导出(清单维度 3/4),已生成 R6 | 2026-08-20 |
+| R5 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 2/2 通过(链路启停安全 + 日志反馈),无新问题 | 2026-08-20 |
 | R4 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 2/2 通过(读操作失败反馈/空态区分 + ClusterView Toast 统一),无新问题 | 2026-08-20 |
 | R3 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 2/2 通过(遥控文案保留自定义 / 启动登录加载组织树),无新问题 | 2026-08-20 |
 | R2 | PI_FIX_AGREEMENT.md | REVIEW_FAILED | 8 项方向均对但 2 项残留(见 R3): 遥控结果反馈被 run() 覆盖、页头上下文 tree 未启动加载 | 2026-08-20 |
@@ -58,10 +59,10 @@
 
 ## 七、当前状态
 
-# STATUS: WAITING_REVIEW
+# STATUS: WAITING_PI
 
-R4(读操作失败反馈 / ClusterView Toast)已审计通过。dsh 继续审计发现 R5:
-链路启/停缺二次确认 + 结果反馈 + 错误处理(停链路=中断采集,是 R2「危险操作二次确认」的同类遗漏),
-另有 getLinks 失败静默导致 linkRowId 退化为 0 的隐患、loadLogs 失败无反馈。
+R5(链路启停安全 / 日志反馈)已审计通过。dsh 继续审计发现 R6 两项(均为清单明确列出的 P3 可改进项):
+1) 实时数据页缺测点搜索/筛选;
+2) 事件记录页缺 CSV 导出。
 
-交接信号见 docs/HANDSHAKE.md(已置 PI),pi 接手修复 R5 两项。
+交接信号见 docs/HANDSHAKE.md(已置 PI),pi 接手修复 R6 两项。
