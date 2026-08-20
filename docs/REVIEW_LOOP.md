@@ -41,7 +41,8 @@
 
 | 轮次 | 反馈文件 | 状态 | 结果 | 日期 |
 |---|---|---|---|---|
-| R2 | PI_FIX_AGREEMENT.md | WAITING_REVIEW | pi 已修复 8 项(679ad47/4e8ffbc/58698d5/07bd9c7),待 dsh 审计 | 2026-08-20 |
+| R3 | PI_FIX_AGREEMENT.md | WAITING_PI | dsh 复核 R2 发现 2 项残留(遥控反馈被 run() 覆盖 / tree 未启动加载),已生成 R3 | 2026-08-20 |
+| R2 | PI_FIX_AGREEMENT.md | REVIEW_FAILED | 8 项方向均对但 2 项残留(见 R3): 遥控结果反馈被 run() 覆盖、页头上下文 tree 未启动加载 | 2026-08-20 |
 | R1 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 审计通过 5/5(幂等/serde/拆分提交/存储边界),无新问题 | 2026-08-20 |
 
 ---
@@ -56,7 +57,10 @@
 
 ## 七、当前状态
 
-# STATUS: WAITING_REVIEW
+# STATUS: WAITING_PI
 
-R2(Web UI/UX 专项)pi 已修复并填记录(8 项全部完成,4 个逻辑提交,前端回归全绿)。
-交接信号见 docs/HANDSHAKE.md(已置 DSH),dsh goal 循环接手审计。
+R2(Web UI/UX 专项)8 项修复方向均正确,但 dsh 复核发现 2 项残留,已写入 R3:
+1) 遥控结果反馈被 run() 覆盖(界面只显示「成功」,丢失「经活跃链路 X」);
+2) 页头上下文依赖 tree,未在应用启动时加载(实时数据/子站调试首次进入看不到组织路径)。
+
+交接信号见 docs/HANDSHAKE.md(已置 PI),pi 接手修复 R3 两项。

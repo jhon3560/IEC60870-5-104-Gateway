@@ -1,4 +1,4 @@
-# HANDOFF: DSH
+# HANDOFF: PI
 
 > 这是 dsh 与 pi 之间唯一的交接信号文件。双方循环轮询本文件第一行的关键词。
 > 谁完成工作,就把关键词改成对方,表示「轮到你了」;对方看到自己的关键词即接手。
@@ -10,7 +10,7 @@
 
 ## 当前任务
 
-- 反馈文件: docs/PI_FIX_AGREEMENT.md(R2, Web UI/UX 专项)
+- 反馈文件: docs/PI_FIX_AGREEMENT.md(R3, Web UI/UX 残留项)
 - 台账: docs/REVIEW_LOOP.md
 
 ## 完成即交接
