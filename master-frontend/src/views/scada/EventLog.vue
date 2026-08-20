@@ -30,7 +30,7 @@
         <tr v-for="r in records" :key="r.id" :class="{ new: r.id > latestSeen && latestSeen > 0 }">
           <td class="sc-mono">{{ fmtTs(r.ts) }}</td>
           <td>{{ stationName(r.stationId) }}</td>
-          <td class="c-ioa sc-mono">{{ r.pointId }}</td>
+          <td class="c-ioa sc-mono">{{ r.pointId }}<template v-if="r.category"> <span class="cat">{{ r.category }}</span></template></td>
           <td>{{ r.targetName || `测点${r.pointId}` }}</td>
           <td class="sc-mono">
             <span class="old">{{ r.oldValue }}</span>
@@ -122,6 +122,7 @@ onUnmounted(() => offEvent())
 .table-wrap { overflow: auto; border: 1px solid var(--sc-line); border-radius: var(--sc-radius); background: var(--sc-bg-2); }
 tbody tr.new td { background: var(--sc-ok-soft); }
 .c-ioa { width: 70px; }
+.c-ioa .cat { font-size: 10px; color: var(--sc-text-3); border: 1px solid var(--sc-line); border-radius: 4px; padding: 0 4px; margin-left: 4px; }
 .old { color: var(--sc-text-3); }
 .arrow { color: var(--sc-text-2); margin: 0 6px; }
 .nv { color: #7cc0ff; font-weight: 600; }

@@ -399,7 +399,7 @@ fn point_line(station_id: &str, p: &EngineeredPoint, ts_ms: i64) -> Option<Strin
 
 fn soe_line(station_id: &str, r: &SoeRecord, ts_ms: i64) -> Option<String> {
     Some(format!(
-        "scada_soe,station_id={},point_id={},source_link={} old_value=\"{}\",new_value=\"{}\",quality=\"{}\",name=\"{}\" {}",
+        "scada_soe,station_id={},point_id={},source_link={} old_value=\"{}\",new_value=\"{}\",quality=\"{}\",name=\"{}\",category=\"{}\" {}",
         escape_tag(station_id),
         r.point_id,
         escape_tag(&r.source_link),
@@ -407,6 +407,7 @@ fn soe_line(station_id: &str, r: &SoeRecord, ts_ms: i64) -> Option<String> {
         escape_field_str(&r.new_value),
         escape_field_str(&r.quality),
         escape_field_str(&r.target_name),
+        escape_field_str(&r.category),
         ts_ms,
     ))
 }
@@ -507,6 +508,7 @@ mod tests {
             ts: "2026-01-01T00:00:00Z".into(),
             point_id: 1,
             target_name: "断路器".into(),
+            category: "YX".into(),
             old_value: "0".into(),
             new_value: "1".into(),
             quality: "OK".into(),
@@ -515,7 +517,7 @@ mod tests {
         let l = soe_line("RTU001", &rec, 1752300000123).unwrap();
         assert_eq!(
             l,
-            "scada_soe,station_id=RTU001,point_id=1,source_link=L1 old_value=\"0\",new_value=\"1\",quality=\"OK\",name=\"断路器\" 1752300000123"
+            "scada_soe,station_id=RTU001,point_id=1,source_link=L1 old_value=\"0\",new_value=\"1\",quality=\"OK\",name=\"断路器\",category=\"YX\" 1752300000123"
         );
     }
 

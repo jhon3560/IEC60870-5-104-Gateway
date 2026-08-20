@@ -304,6 +304,8 @@ export interface SoeRecord {
   ts: string
   pointId: number
   targetName: string
+  /** 信号分类(YX/SOE/KWH/YC),同号段 YX/YC 变位事件据此区分。 */
+  category?: string
   oldValue: string
   newValue: string
   quality: string

@@ -129,6 +129,9 @@ pub struct SoeRecord {
     pub ts: String,
     pub point_id: i32,
     pub target_name: String,
+    /// 信号分类(YX/SOE/KWH/YC),同号段 YX/YC 变位事件据此区分。
+    #[serde(default)]
+    pub category: String,
     pub old_value: String,
     pub new_value: String,
     pub quality: String,
@@ -139,7 +142,7 @@ pub struct SoeRecord {
 // 数据库
 // ---------------------------------------------------------------------------
 
-const SCHEMA_VERSION: i32 = 7;
+const SCHEMA_VERSION: i32 = 8;
 
 pub struct Database {
     pub conn: Mutex<Connection>,
@@ -332,6 +335,26 @@ impl Database {
                 PRAGMA user_version = 7;
                 "#,
             )?;
+        }
+        // v7 → v8: soe_archive 增加 category 列 —— 同号段 YX/YC 变位事件按
+        // point_id 无法区分信号族,归档/查询时带上分类避免歧义。
+        // 幂等: 若迁移中途崩溃(ALTER 成功但 user_version 未落盘),重跑时
+        // 先探测列是否存在,已存在则跳过 ALTER,避免 duplicate column 报错。
+        {
+            let mut has_col = false;
+            let mut stmt = conn.prepare("PRAGMA table_info(soe_archive)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for name in rows.flatten() {
+                if name == "category" {
+                    has_col = true;
+                }
+            }
+            if !has_col {
+                conn.execute_batch(
+                    "ALTER TABLE soe_archive ADD COLUMN category TEXT NOT NULL DEFAULT '';",
+                )?;
+            }
+            conn.execute_batch("PRAGMA user_version = 8;")?;
         }
         Ok(())
     }
@@ -804,11 +827,11 @@ impl Database {
     pub fn insert_soe(&self, r: &SoeRecord) -> Result<i64> {
         let conn = self.conn.lock()?;
         conn.execute(
-            "INSERT INTO soe_archive (station_id, ts, point_id, target_name, old_value, new_value, \
-             quality, source_link) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            "INSERT INTO soe_archive (station_id, ts, point_id, target_name, category, old_value, \
+             new_value, quality, source_link) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![
-                r.station_id, r.ts, r.point_id, r.target_name, r.old_value, r.new_value,
-                r.quality, r.source_link,
+                r.station_id, r.ts, r.point_id, r.target_name, r.category, r.old_value,
+                r.new_value, r.quality, r.source_link,
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -820,11 +843,11 @@ impl Database {
         let tx = conn.transaction()?;
         for r in rs {
             tx.execute(
-                "INSERT INTO soe_archive (station_id, ts, point_id, target_name, old_value, \
-                 new_value, quality, source_link) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                "INSERT INTO soe_archive (station_id, ts, point_id, target_name, category, \
+                 old_value, new_value, quality, source_link) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![
-                    r.station_id, r.ts, r.point_id, r.target_name, r.old_value, r.new_value,
-                    r.quality, r.source_link,
+                    r.station_id, r.ts, r.point_id, r.target_name, r.category, r.old_value,
+                    r.new_value, r.quality, r.source_link,
                 ],
             )?;
         }
@@ -844,8 +867,8 @@ impl Database {
         let rows = match (station_id, before_id) {
             (Some(s), Some(b)) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, station_id, ts, point_id, target_name, old_value, new_value, \
-                     quality, source_link FROM soe_archive WHERE station_id=?1 AND id<?2 \
+                    "SELECT id, station_id, ts, point_id, target_name, category, old_value, \
+                     new_value, quality, source_link FROM soe_archive WHERE station_id=?1 AND id<?2 \
                      ORDER BY id DESC LIMIT ?3",
                 )?;
                 let rows = stmt.query_map(params![s, b, limit], |row| soe_from_row(row))?;
@@ -853,8 +876,8 @@ impl Database {
             }
             (Some(s), None) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, station_id, ts, point_id, target_name, old_value, new_value, \
-                     quality, source_link FROM soe_archive WHERE station_id=?1 \
+                    "SELECT id, station_id, ts, point_id, target_name, category, old_value, \
+                     new_value, quality, source_link FROM soe_archive WHERE station_id=?1 \
                      ORDER BY id DESC LIMIT ?2",
                 )?;
                 let rows = stmt.query_map(params![s, limit], |row| soe_from_row(row))?;
@@ -862,8 +885,8 @@ impl Database {
             }
             (None, Some(b)) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, station_id, ts, point_id, target_name, old_value, new_value, \
-                     quality, source_link FROM soe_archive WHERE id<?1 \
+                    "SELECT id, station_id, ts, point_id, target_name, category, old_value, \
+                     new_value, quality, source_link FROM soe_archive WHERE id<?1 \
                      ORDER BY id DESC LIMIT ?2",
                 )?;
                 let rows = stmt.query_map(params![b, limit], |row| soe_from_row(row))?;
@@ -871,8 +894,8 @@ impl Database {
             }
             (None, None) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, station_id, ts, point_id, target_name, old_value, new_value, \
-                     quality, source_link FROM soe_archive ORDER BY id DESC LIMIT ?1",
+                    "SELECT id, station_id, ts, point_id, target_name, category, old_value, \
+                     new_value, quality, source_link FROM soe_archive ORDER BY id DESC LIMIT ?1",
                 )?;
                 let rows = stmt.query_map(params![limit], |row| soe_from_row(row))?;
                 rows.collect::<std::result::Result<Vec<_>, _>>()?
@@ -889,10 +912,11 @@ fn soe_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SoeRecord> {
         ts: row.get(2)?,
         point_id: row.get(3)?,
         target_name: row.get(4)?,
-        old_value: row.get(5)?,
-        new_value: row.get(6)?,
-        quality: row.get(7)?,
-        source_link: row.get(8)?,
+        category: row.get(5)?,
+        old_value: row.get(6)?,
+        new_value: row.get(7)?,
+        quality: row.get(8)?,
+        source_link: row.get(9)?,
     })
 }
 
@@ -1052,6 +1076,46 @@ mod tests {
         assert!(groups.iter().all(|g| g.id != child.id));
     }
 
+    /// v7→v8 迁移幂等性: 模拟「ALTER 已成功但 user_version 未落盘」后重跑
+    /// migrate(),不应因 duplicate column 报错,且 category 列正常读写。
+    #[test]
+    fn migrate_v7_to_v8_is_idempotent() {
+        let db = Database::open_in_memory().unwrap();
+        // 模拟迁移中途崩溃: 库已是 v8 结构(category 列已存在),但 user_version 回退到 7。
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch("PRAGMA user_version = 7;").unwrap();
+        }
+        // 重跑迁移不应报错。
+        db.migrate().unwrap();
+        let ver: i32 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 8, "重跑迁移后 user_version 应为 8");
+        // category 列仍可正常写入/查询。
+        let g = db.create_group("g", None).unwrap();
+        let s = db.create_station(g.id, "RTU001", "a").unwrap();
+        let rec = SoeRecord {
+            id: 0,
+            station_id: s.station_id.clone(),
+            ts: "2026-01-01T00:00:00Z".into(),
+            point_id: 1,
+            target_name: "开关".into(),
+            category: "YX".into(),
+            old_value: "0".into(),
+            new_value: "1".into(),
+            quality: "OK".into(),
+            source_link: "L1".into(),
+        };
+        db.insert_soe(&rec).unwrap();
+        let q = db.query_soe(Some(&s.station_id), None, 10).unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].category, "YX");
+    }
+
     #[test]
     fn soe_archive_roundtrip() {
         let db = Database::open_in_memory().unwrap();
@@ -1064,6 +1128,7 @@ mod tests {
                 ts: format!("2026-01-01T00:00:{i:02}.000Z"),
                 point_id: i,
                 target_name: format!("P{i}"),
+                category: "YX".into(),
                 old_value: "0".into(),
                 new_value: "1".into(),
                 quality: "OK".into(),
