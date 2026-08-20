@@ -103,7 +103,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, fmtLocal, LINK_STATE_COLOR, ROLE_LABEL, type LinkStatus, type StationStatus } from '../../api/scada'
 import { useScada } from '../../composables/useScada'
 import { showToast } from '../../composables/useToast'
@@ -158,6 +158,14 @@ watch(() => props.initialStation, (id) => {
   }
 })
 if (props.initialStation) stationId.value = props.initialStation
+
+// R7-1: 侧栏直达(无 initialStation)时自动选中第一个子站,与 StationMonitor 一致,
+// 不再出现「请选择子站」空态;有 initialStation(Dashboard 下钻)仍精确定位。
+onMounted(() => {
+  if (!props.initialStation && !stationId.value && stations.value.length > 0) {
+    stationId.value = stations.value[0].stationId
+  }
+})
 
 function linkAddr(l: LinkStatus) {
   const cfg = linkConfigs.value[l.linkId]

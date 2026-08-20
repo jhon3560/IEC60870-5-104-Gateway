@@ -138,8 +138,7 @@ describe('DebugConsole 遥控结果反馈 (R3-1)', () => {
   })
 })
 
-describe('DebugConsole 链路停/启安全与反馈 (R5)', () => {
-  it('停链路: 二次确认展示链路信息与「停止后该链路采集中断」,确认后调用 stopLink 并刷新', async () => {
+describe('DebugConsole 链路停/启安全与反馈 (R5)', () => {it('停链路: 二次确认展示链路信息与「停止后该链路采集中断」,确认后调用 stopLink 并刷新', async () => {
     stubLinkConfig()
     const wrapper = mount(DebugConsole, { props: { initialStation: 'S1' } })
     await flushPromises()
@@ -194,5 +193,24 @@ describe('DebugConsole 链路停/启安全与反馈 (R5)', () => {
     const stopBtn = buttonByText(wrapper, '停')
     expect(stopBtn?.attributes('disabled')).toBeDefined()
     expect(toastTexts().some((t) => t.includes('加载链路配置失败'))).toBe(true)
+  })
+})
+
+describe('DebugConsole 侧栏直达自动选站 (R7-1)', () => {
+  it('无 initialStation 且子站非空时,onMounted 自动选中第一个子站,不出现「请选择子站」', async () => {
+    stubLinkConfig()
+    const wrapper = mount(DebugConsole) // 模拟从侧栏菜单进入,无定位参数
+    await flushPromises()
+    expect(wrapper.find('.right').exists()).toBe(true)
+    expect(wrapper.find('.right').text()).not.toContain('请选择子站')
+    expect(wrapper.find('.title').text()).toContain('风陵渡电厂')
+  })
+
+  it('有 initialStation(Dashboard 下钻)仍精确定位到指定子站', async () => {
+    stubLinkConfig()
+    const wrapper = mount(DebugConsole, { props: { initialStation: 'S1' } })
+    await flushPromises()
+    expect(wrapper.find('.title').text()).toContain('风陵渡电厂')
+    expect(wrapper.find('.right').text()).not.toContain('请选择子站')
   })
 })
