@@ -41,7 +41,8 @@
 
 | 轮次 | 反馈文件 | 状态 | 结果 | 日期 |
 |---|---|---|---|---|
-| R3 | PI_FIX_AGREEMENT.md | WAITING_REVIEW | pi 已修复 2 项残留(b1bfaea/415c1ab,含 6 个回归用例),待 dsh 复核 | 2026-08-20 |
+| R4 | PI_FIX_AGREEMENT.md | WAITING_PI | dsh 审计发现读操作失败无反馈/空态误导 + ClusterView Toast 不一致,已生成 R4 | 2026-08-20 |
+| R3 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 2/2 通过(遥控文案保留自定义 / 启动登录加载组织树),无新问题 | 2026-08-20 |
 | R2 | PI_FIX_AGREEMENT.md | REVIEW_FAILED | 8 项方向均对但 2 项残留(见 R3): 遥控结果反馈被 run() 覆盖、页头上下文 tree 未启动加载 | 2026-08-20 |
 | R1 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 审计通过 5/5(幂等/serde/拆分提交/存储边界),无新问题 | 2026-08-20 |
 
@@ -57,7 +58,10 @@
 
 ## 七、当前状态
 
-# STATUS: WAITING_REVIEW
+# STATUS: WAITING_PI
 
-R3(残留项)pi 已修复并填记录(2 项全部完成,2 个提交 b1bfaea/415c1ab,前端回归 50/50)。
-交接信号见 docs/HANDSHAKE.md(已置 DSH),dsh goal 循环接手复核。
+R3(遥控文案 / 启动加载组织树)已审计通过。dsh 继续 UI/UX 审计发现 R4 两项:
+1) 读操作失败无反馈、空态误导(StationMonitor 把「加载失败」当「暂无数据」)、ClusterView/GlobalStorage 未捕获 rejection;
+2) ClusterView.save 未统一 Toast。
+
+交接信号见 docs/HANDSHAKE.md(已置 PI),pi 接手修复 R4 两项。
