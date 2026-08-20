@@ -40,7 +40,7 @@
 
 | 轮次 | 反馈文件 | 状态 | 结果 | 日期 |
 |---|---|---|---|---|
-| R1 | PI_FIX_AGREEMENT.md | WAITING_PI | 待 pi 修复 | 2026-08-20 |
+| R1 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 审计通过 5/5(幂等/serde/拆分提交/存储边界),无新问题 | 2026-08-20 |
 
 ---
 
@@ -54,8 +54,14 @@
 
 ## 七、当前状态
 
-# STATUS: WAITING_REVIEW
+# STATUS: REVIEW_PASSED
 
-当前反馈文件: docs/PI_FIX_AGREEMENT.md(R1)
-pi 修复记录: 已填写(R1 五项全部完成,4 个逻辑提交已合入 main)
-待 dsh 审计: 复核提交 b859ff3/ec45206/0b22459/762da27 + 回归结果,写回台账并推进状态机
+R1 审计结论(dsh): 5/5 全部通过,无新问题。
+- 项 1 幂等: 迁移块 PRAGMA table_info 守卫 + migrate_v7_to_v8_is_idempotent 测试到位 ✅
+- 项 2 serde: SoeRecord.category 已加 #[serde(default)] ✅
+- 项 3 拆分: 4 个逻辑提交(b859ff3/ec45206/0b22459/762da27)+ 1 个移交提交(6a96246)✅
+- 项 4/5 存储边界: InfluxDB soe category 保持、未触碰存储布局 ✅
+- 回归(dsh 实测): cargo test --workspace 37 个 test-result-ok、0 失败;前端 vue-tsc 通过、vitest 41/41 ✅
+- 备注(非阻塞): pi 记录里写的「12 套件」与我实测的 37 个 test-result-ok 计数口径不一致,建议统一为 test-result-ok 计数,避免误读。
+
+闭环已收敛: R1 无新问题,项目本轮打磨完成。后续如需新需求再起新一轮反馈。
