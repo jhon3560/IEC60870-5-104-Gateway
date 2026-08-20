@@ -41,6 +41,7 @@
 
 | 轮次 | 反馈文件 | 状态 | 结果 | 日期 |
 |---|---|---|---|---|
+| R2 | PI_FIX_AGREEMENT.md | WAITING_PI | UI/UX 专项审计: 3 高 3 中 3 低(危险操作确认/遥控校验/反馈统一/上下文/易用性),待 pi 修复 | 2026-08-20 |
 | R1 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 审计通过 5/5(幂等/serde/拆分提交/存储边界),无新问题 | 2026-08-20 |
 
 ---
@@ -55,14 +56,11 @@
 
 ## 七、当前状态
 
-# STATUS: REVIEW_PASSED
+# STATUS: WAITING_PI
 
-R1 审计结论(dsh): 5/5 全部通过,无新问题。
-- 项 1 幂等: 迁移块 PRAGMA table_info 守卫 + migrate_v7_to_v8_is_idempotent 测试到位 ✅
-- 项 2 serde: SoeRecord.category 已加 #[serde(default)] ✅
-- 项 3 拆分: 4 个逻辑提交(b859ff3/ec45206/0b22459/762da27)+ 1 个移交提交(6a96246)✅
-- 项 4/5 存储边界: InfluxDB soe category 保持、未触碰存储布局 ✅
-- 回归(dsh 实测): cargo test --workspace 37 个 test-result-ok、0 失败;前端 vue-tsc 通过、vitest 41/41 ✅
-- 备注(非阻塞): pi 记录里写的「12 套件」与我实测的 37 个 test-result-ok 计数口径不一致,建议统一为 test-result-ok 计数,避免误读。
+R2 = Web UI/UX 专项审计(dsh 主动发起,不是等 pi 产出)。审计结论已写入 docs/PI_FIX_AGREEMENT.md(R2),要点:
+- P1: ① 遥控/停止子站等危险操作加二次确认;② 遥控参数前端校验(IOA/QU/值)。
+- P2: ③ 操作结果/错误反馈统一为 Toast;④ 遥控加结果/返校反馈;⑤ 页头加当前子站/单位上下文。
+- P3: ⑥ Dashboard 卡片下钻;⑦ 趋势曲线未启用时序库时引导跳转;⑧ 状态颜色语义复查。
 
-闭环已收敛: R1 无新问题,项目本轮打磨完成。后续如需新需求再起新一轮反馈。
+pi 修复完成后: 填 PI_FIX_AGREEMENT.md 末尾「pi 修复记录」→ 把上面的 STATUS 改为 WAITING_REVIEW。
