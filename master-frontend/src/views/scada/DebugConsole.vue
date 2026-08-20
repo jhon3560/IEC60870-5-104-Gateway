@@ -197,9 +197,12 @@ async function run(msg: string, fn: () => Promise<unknown>) {
   try {
     await fn()
     ctrlMsg.value = '成功'
+    showToast(msg.replace('中…', '完成'), 'ok')
   } catch (e: any) {
-    ctrlMsg.value = String(e)
+    const text = String(e)
+    ctrlMsg.value = text
     ctrlErr.value = true
+    showToast(text, 'err')
   }
 }
 

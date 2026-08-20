@@ -301,18 +301,29 @@ function addStationUnder(g: TreeNode) {
 async function toggleStation(start: boolean) {
   const st = currentStation.value
   if (!st) return
-  if (start) await api.startStation(st.id)
-  else await api.stopStation(st.id)
-  await reloadTree()
-  void refresh()
+  if (!start && !window.confirm(`确认停止子站 ${st.name || st.stationId}?\n\n停止后该子站采集中断。`)) return
+  try {
+    if (start) await api.startStation(st.id)
+    else await api.stopStation(st.id)
+    showToast(`子站 ${st.name || st.stationId} 已${start ? '启动' : '停止'}`, 'ok')
+    await reloadTree()
+    void refresh()
+  } catch (e: any) {
+    showToast(String(e), 'err')
+  }
 }
 async function deleteStation() {
   const st = currentStation.value
   if (!st) return
   if (!confirm(`删除子站「${st.name || st.stationId}」及其链路/测点/参数?`)) return
-  await api.deleteStation(st.id)
-  selectedStationId.value = ''
-  await reloadTree()
+  try {
+    await api.deleteStation(st.id)
+    showToast(`子站 ${st.name || st.stationId} 已删除`, 'ok')
+    selectedStationId.value = ''
+    await reloadTree()
+  } catch (e: any) {
+    showToast(String(e), 'err')
+  }
 }
 
 // 链路编辑
@@ -334,8 +345,13 @@ function openLinkEdit(l?: LinkConfig) {
 }
 async function deleteLink(l: LinkConfig) {
   if (!confirm(`删除链路 ${l.linkId}?`)) return
-  await api.deleteLink(l.id)
-  await selectStation(selectedStationId.value)
+  try {
+    await api.deleteLink(l.id)
+    showToast(`链路 ${l.linkId} 已删除`, 'ok')
+    await selectStation(selectedStationId.value)
+  } catch (e: any) {
+    showToast(String(e), 'err')
+  }
 }
 
 // 测点编辑
@@ -354,8 +370,13 @@ function openPointEdit(p?: PointConfig) {
 }
 async function deletePoint(p: PointConfig) {
   if (!confirm(`删除测点 ${p.pointId}?`)) return
-  await api.deletePoint(p.id)
-  await selectStation(selectedStationId.value)
+  try {
+    await api.deletePoint(p.id)
+    showToast(`测点 ${p.pointId} 已删除`, 'ok')
+    await selectStation(selectedStationId.value)
+  } catch (e: any) {
+    showToast(String(e), 'err')
+  }
 }
 
 async function doBulkImport() {
@@ -393,10 +414,12 @@ async function doBulkImport() {
     ].join('\n')
     const [added, skipped] = await api.importPointsCsv(selectedStationId.value, csv, replaceMode.value)
     bulkMsg.value = `${replaceMode.value ? '覆盖' : ''}导入完成: 新增 ${added} 条,跳过(重复/坏行) ${skipped} 条`
+    showToast(bulkMsg.value, 'ok')
     bulkText.value = ''
     await selectStation(selectedStationId.value)
   } catch (e: any) {
     bulkMsg.value = String(e)
+    showToast(String(e), 'err')
   }
 }
 
@@ -408,9 +431,11 @@ async function clearPoints() {
   try {
     const n = await api.deletePoints(selectedStationId.value)
     bulkMsg.value = `已清空 ${n} 个测点`
+    showToast(bulkMsg.value, 'ok')
     await selectStation(selectedStationId.value)
   } catch (e: any) {
-    alert(String(e))
+    bulkMsg.value = String(e)
+    showToast(String(e), 'err')
   }
 }
 
@@ -424,8 +449,9 @@ async function exportCsv() {
     a.download = `points-${selectedStationId.value}.csv`
     a.click()
     URL.revokeObjectURL(url)
+    showToast('已导出点表 CSV', 'ok')
   } catch (e: any) {
-    alert(String(e))
+    showToast(String(e), 'err')
   }
 }
 
@@ -447,9 +473,11 @@ async function importCsv(ev: Event) {
   try {
     const [added, skipped] = await api.importPointsCsv(selectedStationId.value, text, replaceMode.value)
     bulkMsg.value = `CSV${replaceMode.value ? '覆盖' : ''}导入完成: 新增 ${added} 条,跳过(重复/坏行) ${skipped} 条`
+    showToast(bulkMsg.value, 'ok')
     await selectStation(selectedStationId.value)
   } catch (e: any) {
-    alert(String(e))
+    bulkMsg.value = String(e)
+    showToast(String(e), 'err')
   } finally {
     if (csvFileInput.value) csvFileInput.value.value = ''
   }
@@ -460,8 +488,10 @@ async function saveParams() {
   try {
     await api.saveParams(params.value)
     paramsMsg.value = '已保存,链路将自动重连生效'
+    showToast(paramsMsg.value, 'ok')
   } catch (e: any) {
     paramsMsg.value = String(e)
+    showToast(String(e), 'err')
   }
 }
 
@@ -515,8 +545,10 @@ async function submitDialog() {
     dialog.value = null
     await reloadTree()
     void refresh()
+    showToast(`${d.title}成功`, 'ok')
   } catch (e: any) {
     d.err = String(e)
+    showToast(String(e), 'err')
   }
 }
 

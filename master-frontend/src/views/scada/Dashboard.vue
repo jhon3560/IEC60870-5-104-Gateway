@@ -88,11 +88,17 @@ function stateText(s: (typeof stations.value)[number]) {
 }
 
 async function toggle(s: (typeof stations.value)[number], start: boolean) {
+  const name = s.name || s.stationId
+  if (!start) {
+    // 危险操作二次确认(P1-1): 停止即中断采集。
+    if (!window.confirm(`确认停止子站 ${name}(${s.stationId})?\n\n停止后该子站采集中断,需手动启动恢复。`)) return
+  }
   try {
     await api.setStationEnabled(s.stationId, start)
+    showToast(`子站 ${name} 已${start ? '启动' : '停止'}`, 'ok')
     void refresh()
-  } catch (e) {
-    console.error(e)
+  } catch (e: any) {
+    showToast(String(e), 'err')
   }
 }
 </script>

@@ -150,6 +150,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { api, fmtLocal, type InfluxConfig, type InfluxStats } from '../../api/scada'
+import { showToast } from '../../composables/useToast'
 import ScSelect from './ScSelect.vue'
 
 const influxCfg = ref<InfluxConfig>({
@@ -179,9 +180,11 @@ async function testInflux() {
   try {
     const v = await api.testInflux(influxCfg.value)
     influxMsg.value = `连接成功 (InfluxDB ${v})`
+    showToast(influxMsg.value, 'ok')
   } catch (e: any) {
     influxMsg.value = String(e)
     influxMsgErr.value = true
+    showToast(String(e), 'err')
   }
 }
 
@@ -190,10 +193,12 @@ async function saveInflux() {
   try {
     await api.saveInfluxConfig(influxCfg.value)
     influxMsg.value = '已保存并生效'
+    showToast(influxMsg.value, 'ok')
     await loadStats()
   } catch (e: any) {
     influxMsg.value = String(e)
     influxMsgErr.value = true
+    showToast(String(e), 'err')
   }
 }
 
