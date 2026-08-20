@@ -78,7 +78,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { api } from '../../api/scada'
 import { useScada } from '../../composables/useScada'
 import AuthScreen from './AuthScreen.vue'
@@ -134,6 +134,12 @@ async function changePwd() {
 }
 const showAuth = ref(!authed.value)
 const userMenu = ref(false)
+
+// 页面刷新后:会话 cookie/票据仍在,useScada 的 refresh() 成功会把 authed 置 true,
+// 但 showAuth 是 setup 时的一次性快照,若不同步就会一直盖着登录页(看似被登出)。
+watch(authed, (v) => {
+  if (v) showAuth.value = false
+})
 
 /** 侧栏点击: 打开认证/切换守护进程界面。 */
 function doLogout() {
