@@ -415,6 +415,9 @@ impl StationRuntime {
                     let key = (p.point_id, family_of_category(&p.category));
                     table.insert(key, p);
                 }
+                // 点表配置变更(补配/重导)后,旧「未匹配 IOA」记录不再成立,清空
+                // 重新积累,避免横幅残留已配上的 IOA 误导排障。
+                st.unmatched.write().unwrap().clear();
             }
 
             let links = db.list_links(&st.station_id).unwrap_or_default();
