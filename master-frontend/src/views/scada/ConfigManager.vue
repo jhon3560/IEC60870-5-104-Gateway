@@ -74,6 +74,7 @@
           <button class="btn mini" @click="exportCsv">导出CSV</button>
           <button class="btn mini" @click="csvFileInput?.click()">导入CSV</button>
           <button class="btn mini" @click="downloadTemplate">模板下载</button>
+          <button class="btn mini danger" @click="clearPoints">清空测点</button>
           <input ref="csvFileInput" type="file" accept=".csv,text/csv" style="display: none" @change="importCsv" />
         </div>
         <div v-if="showBulk" class="bulk-box">
@@ -85,6 +86,7 @@
           <textarea v-model="bulkText" rows="6" class="ta" placeholder="1,断路器合位,YX,1&#10;100,有功功率,YC,13,1.0,0.0" />
           <div>
             <button class="btn" @click="doBulkImport">导入</button>
+            <label class="chk" style="margin-left: 10px"><input type="checkbox" v-model="replaceMode" /> 覆盖导入(先清空再导)</label>
             <span v-if="bulkMsg" class="dim small" style="margin-left: 8px">{{ bulkMsg }}</span>
           </div>
         </div>
@@ -214,6 +216,7 @@ const params = ref<StationParams | null>(null)
 const showBulk = ref(false)
 const bulkText = ref('')
 const bulkMsg = ref('')
+const replaceMode = ref(false)
 const paramsMsg = ref('')
 const linkStates = reactive<Record<string, string>>({})
 
@@ -376,8 +379,15 @@ async function doBulkImport() {
     return
   }
   try {
-    const [added, skipped] = await api.bulkCreatePoints(args)
-    bulkMsg.value = `新增 ${added} 条,跳过(重复) ${skipped} 条`
+    // 统一走 CSV 导入接口: 覆盖模式 = 服务端单事务先清后导,避免「先删后导」半途失败。
+    const csv = [
+      'pointId,targetName,category,asduTypeId,unit,scale,offset,invert',
+      ...args.map((a) =>
+        `${a.pointId},${a.targetName},${a.category},${a.asduTypeId},${a.unit},${a.scale ?? ''},${a.offset ?? ''},${a.invert}`,
+      ),
+    ].join('\n')
+    const [added, skipped] = await api.importPointsCsv(selectedStationId.value, csv, replaceMode.value)
+    bulkMsg.value = `${replaceMode.value ? '覆盖' : ''}导入完成: 新增 ${added} 条,跳过(重复/坏行) ${skipped} 条`
     bulkText.value = ''
     await selectStation(selectedStationId.value)
   } catch (e: any) {
@@ -386,6 +396,18 @@ async function doBulkImport() {
 }
 
 const csvFileInput = ref<HTMLInputElement | null>(null)
+
+async function clearPoints() {
+  if (!selectedStationId.value) return
+  if (!window.confirm(`确认清空子站 ${selectedStationId.value} 的全部测点?此操作不可撤销。`)) return
+  try {
+    const n = await api.deletePoints(selectedStationId.value)
+    bulkMsg.value = `已清空 ${n} 个测点`
+    await selectStation(selectedStationId.value)
+  } catch (e: any) {
+    alert(String(e))
+  }
+}
 
 async function exportCsv() {
   try {
@@ -418,8 +440,8 @@ async function importCsv(ev: Event) {
   if (!file) return
   const text = await file.text()
   try {
-    const [added, skipped] = await api.importPointsCsv(selectedStationId.value, text)
-    bulkMsg.value = `CSV 导入完成: 新增 ${added} 条,跳过(重复/坏行) ${skipped} 条`
+    const [added, skipped] = await api.importPointsCsv(selectedStationId.value, text, replaceMode.value)
+    bulkMsg.value = `CSV${replaceMode.value ? '覆盖' : ''}导入完成: 新增 ${added} 条,跳过(重复/坏行) ${skipped} 条`
     await selectStation(selectedStationId.value)
   } catch (e: any) {
     alert(String(e))

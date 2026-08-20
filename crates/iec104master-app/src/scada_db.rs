@@ -686,6 +686,38 @@ impl Database {
         Ok(())
     }
 
+    /// 清空某子站全部测点。返回删除行数。
+    pub fn delete_station_points(&self, station_id: &str) -> Result<usize> {
+        let n = self
+            .conn
+            .lock()?
+            .execute("DELETE FROM points WHERE station_id=?1", params![station_id])?;
+        Ok(n)
+    }
+
+    /// 覆盖导入: 单事务内先清空该站测点再插入。返回 (新增数, 跳过数)。
+    pub fn import_points_replace(&self, station_id: &str, points: &[Point]) -> Result<(usize, usize)> {
+        let mut conn = self.conn.lock()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM points WHERE station_id=?1", params![station_id])?;
+        let mut added = 0usize;
+        let mut skipped = 0usize;
+        for p in points {
+            let res = tx.execute(
+                "INSERT OR IGNORE INTO points (station_id, point_id, target_name, category, \
+                 asdu_type_id, unit, scale, offset, invert, range_lo, range_hi) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    p.station_id, p.point_id, p.target_name, p.category, p.asdu_type_id, p.unit,
+                    p.scale, p.offset, p.invert as i32, p.range_lo, p.range_hi,
+                ],
+            )?;
+            if res > 0 { added += 1; } else { skipped += 1; }
+        }
+        tx.commit()?;
+        Ok((added, skipped))
+    }
+
     /// 批量导入测点:同一子站内 (station_id, point_id, category) 冲突时跳过。
     /// 返回 (新增数, 跳过数)。
     pub fn bulk_create_points(&self, points: &[Point]) -> Result<(usize, usize)> {

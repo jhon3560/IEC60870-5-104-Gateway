@@ -760,6 +760,7 @@ pub fn import_points_csv(
     scada: &Arc<ScadaState>,
     station_id: &str,
     csv_text: &str,
+    replace: bool,
 ) -> Result<(usize, usize), String> {
     let mut rdr = csv::ReaderBuilder::new()
         .flexible(true)
@@ -820,9 +821,25 @@ pub fn import_points_csv(
     if args.is_empty() {
         return Err(format!("未解析到有效行(坏行 {bad})"));
     }
-    let (added, skipped) = bulk_create_points(scada, args)?;
+    let (added, skipped) = if replace {
+        // 覆盖导入: 先清后导(单事务)。
+        let pts: Vec<Point> = args.iter().map(|a| a.to_point(0)).collect();
+        err(scada.db.import_points_replace(station_id, &pts))?
+    } else {
+        bulk_create_points(scada, args)?
+    };
+    scada.runtime.reconcile(station_id);
+    config_changed(scada);
     // 坏行计入跳过数,前端可感知。
     Ok((added, skipped + bad))
+}
+
+/// 清空某子站全部测点。
+pub fn delete_station_points(scada: &Arc<ScadaState>, station_id: &str) -> Result<usize, String> {
+    let n = err(scada.db.delete_station_points(station_id))?;
+    scada.runtime.reconcile(station_id);
+    config_changed(scada);
+    Ok(n)
 }
 
 /// CSV 字段转义(含逗号/引号/换行时加引号)。
@@ -1072,7 +1089,7 @@ mod csv_import_tests {
         scada.db.create_group("g", None).unwrap();
         scada.db.create_station(1, "RTU1", "站").unwrap();
         let csv = "\u{FEFF}# 注释行\n\npointId,targetName,category,asduTypeId,unit,scale,offset,invert\n7,开关,YX,1,,, ,true\n8,电压,YC,13,kV,0.1,2.0,false\n";
-        let (ok, bad) = import_points_csv(&scada, "RTU1", csv).unwrap();
+        let (ok, bad) = import_points_csv(&scada, "RTU1", csv, false).unwrap();
         assert_eq!((ok, bad), (2, 0), "注释/空行/表头应跳过,两条数据行入库");
         let pts = scada.db.list_points("RTU1").unwrap();
         assert_eq!(pts.len(), 2);

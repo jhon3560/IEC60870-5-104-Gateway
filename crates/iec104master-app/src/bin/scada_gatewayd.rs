@@ -63,6 +63,19 @@ struct SoeQuery {
     limit: Option<usize>,
 }
 
+#[derive(Deserialize)]
+struct ImportModeQuery {
+    /// 点表 CSV 导入模式: "replace" = 覆盖导入(先清后导)。
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+impl ImportModeQuery {
+    fn replace(&self) -> bool {
+        self.mode.as_deref().is_some_and(|m| m == "replace")
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 鉴权: Cookie 会话(用户登录) 或 Bearer SCADA_GATEWAY_TOKEN(机器通道)。
 // 登录/静态资源豁免;配置写与运行操作统一要求已认证。
@@ -388,8 +401,9 @@ fn router(scada: AppState, token: String, auth: Arc<AuthManager>, require_pwd_ch
         .route("/links/{id}", axum::routing::delete(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(svc::delete_link(&s, id)) }))
         // 测点
         .route("/stations/{sid}/points", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::list_points(&s, &sid)) }))
+        .route("/stations/{sid}/points", axum::routing::delete(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::delete_station_points(&s, &sid)) }))
         .route("/stations/{sid}/points/csv", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::export_points_csv(&s, &sid)) }))
-        .route("/stations/{sid}/points/csv", post(|State(s): State<AppState>, Path(sid): Path<String>, body: String| async move { result(svc::import_points_csv(&s, &sid, &body)) }))
+        .route("/stations/{sid}/points/csv", post(|State(s): State<AppState>, Path(sid): Path<String>, Query(q): Query<ImportModeQuery>, body: String| async move { result(svc::import_points_csv(&s, &sid, &body, q.replace())) }))
         .route("/points/csv/template", get(|| async move { ok(svc::points_csv_template()) }))
         .route("/points", post(|State(s): State<AppState>, Json(a): Json<svc::PointArgs>| async move { result(svc::create_point(&s, a)) }))
         .route("/points/{id}", post(|State(s): State<AppState>, Path(id): Path<i64>, Json(a): Json<svc::PointArgs>| async move { result(svc::update_point(&s, a, id)) }))

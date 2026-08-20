@@ -420,9 +420,11 @@ export const api = {
   createPoint: (args: PointArgs) => http('POST', '/api/points', args),
   updatePoint: (args: PointArgs, id: number) => http('POST', `/api/points/${id}`, args),
   deletePoint: (id: number) => http('DELETE', `/api/points/${id}`),
+  deletePoints: (stationId: string) => http<number>('DELETE', `/api/stations/${stationId}/points`),
   bulkCreatePoints: (args: PointArgs[]) => http<[number, number]>('POST', '/api/points/bulk', args),
   exportPointsCsv: (stationId: string) => http<string>('GET', `/api/stations/${stationId}/points/csv`),
-  importPointsCsv: (stationId: string, csv: string) => http<[number, number]>('POST', `/api/stations/${stationId}/points/csv`, csv),
+  importPointsCsv: (stationId: string, csv: string, replace = false) =>
+    http<[number, number]>('POST', `/api/stations/${stationId}/points/csv${replace ? '?mode=replace' : ''}`, csv),
   getPointsCsvTemplate: () => http<string>('GET', '/api/points/csv/template'),
   // 参数
   getParams: (stationId: string) => http<StationParams>('GET', `/api/stations/${stationId}/params`),
