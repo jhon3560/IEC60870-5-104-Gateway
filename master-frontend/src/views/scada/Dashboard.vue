@@ -53,7 +53,10 @@
 
       <div class="card-foot">
         <span class="dim">{{ s.activeLink ? '数据采集中' : s.enabled ? '等待链路接入…' : '已停止' }}</span>
-        <button class="sc-btn mini primary" @click="$emit('goto-monitor', s.stationId)">查看数据 →</button>
+        <div class="foot-ops">
+          <button class="sc-btn mini ghost" @click="$emit('goto-debug', s.stationId)">调试</button>
+          <button class="sc-btn mini primary" @click="$emit('goto-monitor', s.stationId)">查看数据 →</button>
+        </div>
       </div>
     </div>
   </div>
@@ -63,9 +66,10 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useScada } from '../../composables/useScada'
+import { showToast } from '../../composables/useToast'
 import { api, LINK_STATE_COLOR, LINK_STATE_LABEL, ROLE_LABEL } from '../../api/scada'
 
-defineEmits<{ (e: 'goto-monitor', stationId: string): void }>()
+defineEmits<{ (e: 'goto-monitor', stationId: string): void; (e: 'goto-debug', stationId: string): void }>()
 
 const { statusMap, refresh } = useScada()
 const stations = computed(() => Object.values(statusMap).sort((a, b) => a.stationId.localeCompare(b.stationId)))
@@ -147,5 +151,6 @@ async function toggle(s: (typeof stations.value)[number], start: boolean) {
   padding: 9px 14px; background: rgba(0, 0, 0, 0.18); font-size: 11px;
   border-top: 1px solid var(--sc-line);
 }
+.foot-ops { display: flex; gap: 6px; }
 .dim { color: var(--sc-text-3); }
 </style>

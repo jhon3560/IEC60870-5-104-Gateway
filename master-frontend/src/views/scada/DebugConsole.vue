@@ -105,13 +105,17 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { api, fmtLocal, LINK_STATE_COLOR, ROLE_LABEL, type LinkStatus, type StationStatus } from '../../api/scada'
 import { useScada } from '../../composables/useScada'
+import { showToast } from '../../composables/useToast'
 import ScSelect from './ScSelect.vue'
 
-const { statusMap, refresh } = useScada()
+const props = defineProps<{ initialStation?: string }>()
+const { statusMap, refresh, stationPath } = useScada()
 const stations = computed(() => Object.values(statusMap).sort((a, b) => a.stationId.localeCompare(b.stationId)))
 
 const stationId = ref('')
 const station = computed(() => statusMap[stationId.value])
+/** 组织路径上下文(如 华北区域 / 风陵渡电厂),树未加载时为空串。 */
+const path = computed(() => (station.value ? stationPath(station.value.stationId, '') : ''))
 const logLink = ref('')
 const logs = ref<any[]>([])
 let logTimer: number | undefined
@@ -144,6 +148,15 @@ function select(id: string) {
   stationId.value = id
   logLink.value = ''
 }
+
+// 外部定位(总览「调试」入口): 初次挂载与后续变化都切到该站。
+watch(() => props.initialStation, (id) => {
+  if (id && id !== stationId.value) {
+    stationId.value = id
+    logLink.value = ''
+  }
+})
+if (props.initialStation) stationId.value = props.initialStation
 
 function linkAddr(l: LinkStatus) {
   const cfg = linkConfigs.value[l.linkId]

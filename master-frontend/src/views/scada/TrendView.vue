@@ -63,8 +63,17 @@
 
     <!-- 右: 图表 -->
     <div class="chart-panel">
-      <div ref="chartRef" class="chart" v-show="selected.length > 0" />
-      <div v-if="selected.length === 0" class="sc-empty">从左侧添加测点显示历史曲线</div>
+      <div v-if="influxReady === false" class="guide-card">
+        <div class="guide-icon">◈</div>
+        <div class="guide-title">趋势曲线需要时序库</div>
+        <div class="guide-text">
+          历史曲线数据来自 InfluxDB / VictoriaMetrics(全局存储配置)。
+          当前时序库<b>未启用</b>,无法查询历史数据。
+        </div>
+        <button class="sc-btn primary" @click="$emit('goto-storage')">前往全局存储启用 →</button>
+      </div>
+      <div ref="chartRef" class="chart" v-show="influxReady !== false && selected.length > 0" />
+      <div v-if="influxReady !== false && selected.length === 0" class="sc-empty">从左侧添加测点显示历史曲线</div>
     </div>
   </div>
 </div>
@@ -114,6 +123,11 @@ interface SelPoint {
 }
 
 const MAX_SERIES = 16
+
+/** 时序库启用状态: null=检测中/未知, false=未启用(引导去全局存储), true=已启用。 */
+const influxReady = ref<boolean | null>(null)
+
+defineEmits<{ (e: 'goto-storage'): void }>()
 
 const stationKey = ref('')
 const points = ref<PointConfig[]>([])
@@ -353,7 +367,14 @@ function renderChart(series: any[]) {
 }
 
 const onResize = () => chart?.resize()
-onMounted(() => {
+onMounted(async () => {
+  // 检测时序库是否启用: 未启用则图表区显示引导卡片(P3-7)。
+  try {
+    const cfg = await api.getInfluxConfig()
+    influxReady.value = cfg.enabled
+  } catch {
+    influxReady.value = null
+  }
   if (stationOptions.value.length > 0) stationKey.value = stationOptions.value[0].value
   pickRange('1h')
   window.addEventListener('resize', onResize)
@@ -401,6 +422,18 @@ onUnmounted(() => {
   max-width: 72px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   color: #7cc0ff; font-size: 10px; flex-shrink: 0;
 }
-.chart-panel { flex: 1; min-width: 0; background: var(--sc-bg-2); border: 1px solid var(--sc-line); border-radius: var(--sc-radius); display: flex; }
+.chart-panel { flex: 1; min-width: 0; background: var(--sc-bg-2); border: 1px solid var(--sc-line); border-radius: var(--sc-radius); display: flex; align-items: stretch; justify-content: center; }
 .chart { flex: 1; min-height: 300px; }
+.guide-card {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
+  max-width: 420px; margin: auto; padding: 28px; text-align: center;
+}
+.guide-icon {
+  width: 48px; height: 48px; border-radius: 12px; display: flex; align-items: center; justify-content: center;
+  background: linear-gradient(135deg, rgba(88, 166, 255, 0.35), rgba(88, 166, 255, 0.08));
+  border: 1px solid var(--sc-accent-line); color: #7cc0ff; font-size: 20px;
+}
+.guide-title { font-size: 15px; font-weight: 700; color: var(--sc-text-1); }
+.guide-text { font-size: 12px; color: var(--sc-text-3); line-height: 1.7; }
+.guide-text b { color: var(--sc-text-1); }
 </style>

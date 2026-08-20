@@ -65,11 +65,11 @@
   </div>
   <div class="main sc-scroll">
     <AuthScreen v-if="!authed || showAuth" @authed="showAuth = false" />
-    <Dashboard v-if="page === '/'" @goto-monitor="openMonitor" />
+    <Dashboard v-if="page === '/'" @goto-monitor="openMonitor" @goto-debug="openDebug" />
     <StationMonitor v-else-if="page === '/monitor'" :initial-station="monitorStationId" />
-    <DebugConsole v-else-if="page === '/debug'" />
+    <DebugConsole v-else-if="page === '/debug'" :initial-station="debugStationId" />
     <EventLog v-else-if="page === '/soe'" />
-    <TrendView v-else-if="page === '/trend'" />
+    <TrendView v-else-if="page === '/trend'" @goto-storage="page = '/storage'" />
     <ConfigManager v-else-if="page === '/config'" />
     <GlobalStorage v-else-if="page === '/storage'" />
     <ClusterView v-else-if="page === '/cluster'" />
@@ -93,6 +93,7 @@ import ClusterView from './ClusterView.vue'
 
 const page = ref('/')
 const monitorStationId = ref('')
+const debugStationId = ref('')
 const { statusMap, lastUpdate, authed, daemonUrl, user, defaultPwd, requirePwdChange, logout, clearDefaultPwd } = useScada()
 // 修改密码弹窗
 const showPwd = ref(false)
@@ -151,6 +152,12 @@ function doLogout() {
 function openMonitor(stationId: string) {
   monitorStationId.value = stationId
   page.value = '/monitor'
+}
+
+/** 总览「调试」→ 切到子站调试页并定位到该子站。 */
+function openDebug(stationId: string) {
+  debugStationId.value = stationId
+  page.value = '/debug'
 }
 
 const menu = [
