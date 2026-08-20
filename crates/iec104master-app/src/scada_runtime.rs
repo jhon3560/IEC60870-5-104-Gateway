@@ -418,6 +418,20 @@ impl StationRuntime {
             }
 
             let links = db.list_links(&st.station_id).unwrap_or_default();
+            // 配置告警: 多条启用 primary 链路且优先级相同时,主备仲裁语义退化,
+            // 现场易误配(牟平曾出现双 primary 同 priority)。
+            {
+                let mut primaries: Vec<&Link> = links.iter().filter(|l| l.enabled && l.role == "primary").collect();
+                primaries.sort_by_key(|l| l.priority);
+                for w in primaries.windows(2) {
+                    if w[0].priority == w[1].priority {
+                        log::warn!(
+                            "子站 {} 存在多条 primary 链路且优先级相同({} vs {} priority={}): 主备仲裁语义退化,建议改为 primary/backup",
+                            st.station_id, w[0].link_id, w[1].link_id, w[0].priority
+                        );
+                    }
+                }
+            }
             // 子站停用时仅注册条目不上线,界面仍可看到全部链路。
             // 集群门控: 非本节点拥有的子站不拉起链路。
             let cluster_allows = st
@@ -826,8 +840,11 @@ pub struct LinkRuntime {
     stop_notify: tokio::sync::Notify,
     healthy_since: RwLock<Option<tokio::time::Instant>>,
     pub log: Arc<LogCollector>,
-    /// 数据增量水位(跨重连保持,避免重连后重放旧数据)。
+    /// 数据增量水位。每次(重)连接后归零 —— 新连接的 received_data 是全新序列,
+    /// 沿用旧水位会导致新数据在序列号追上前被误判为「无数据」而长期不消费。
     last_seq: AtomicU64,
+    /// 最近一次收到数据的时刻(用于精确计算 last_data_secs_ago,按秒而非轮询 tick)。
+    last_data_at: RwLock<Option<std::time::Instant>>,
 }
 
 /// 任务投递抽象: 生产环境(同步命令线程)走 Tauri 全局运行时;
@@ -880,6 +897,7 @@ impl LinkRuntime {
             healthy_since: RwLock::new(None),
             log,
             last_seq: AtomicU64::new(0),
+            last_data_at: RwLock::new(None),
         }
     }
 
@@ -900,7 +918,13 @@ impl LinkRuntime {
     }
 
     pub fn stats(&self) -> LinkStats {
-        self.stats.read().unwrap().clone()
+        let mut s = self.stats.read().unwrap().clone();
+        s.last_data_secs_ago = self
+            .last_data_at
+            .read()
+            .unwrap()
+            .map(|t| t.elapsed().as_secs());
+        s
     }
 
     pub fn detail(&self) -> String {
@@ -1117,6 +1141,9 @@ async fn link_supervisor(link: Arc<LinkRuntime>, station: Weak<StationRuntime>) 
         {
             *link.conn.lock().await = Some(conn);
         }
+        // 新连接 = 全新的 received_data 序列,数据增量水位必须归零,否则新数据
+        // 在序列号追上前会被误判为「无数据」→ 长期不消费 → 误报 Degraded。
+        link.last_seq.store(0, Ordering::SeqCst);
         {
             let mut st = link.stats.write().unwrap();
             st.reconnects += 1;
@@ -1165,22 +1192,22 @@ async fn link_supervisor(link: Arc<LinkRuntime>, station: Weak<StationRuntime>) 
                         }
                     }
                     if !got.is_empty() {
-                        {
-                            let mut st = link.stats.write().unwrap();
-                            st.rx_points += got.len() as u64;
-                            st.last_data_secs_ago = Some(0);
-                        }
+                        link.stats.write().unwrap().rx_points += got.len() as u64;
+                        *link.last_data_at.write().unwrap() = Some(std::time::Instant::now());
                         if let Some(st) = station.upgrade() {
                             st.dispatch(&cfg.link_id, &got);
                         }
-                    } else {
-                        let mut st = link.stats.write().unwrap();
-                        st.last_data_secs_ago = st.last_data_secs_ago.map(|v| v + 1);
                     }
 
-                    // 数据陈旧 → 降级;恢复数据 → 回到在线。
-                    let last_data_ago = link.stats.read().unwrap().last_data_secs_ago;
-                    let stale = last_data_ago.map(|v| v >= degrade_timeout.as_secs()).unwrap_or(false);
+                    // 数据陈旧判定: 按真实流逝秒数(此前用 500ms 轮询 tick 计数,
+                    // 导致阈值提前一半触发)。数据陈旧仅作健康指标,链路层是否断开
+                    // 由 state_rx(TCP/TESTFR)决定。
+                    let stale = link
+                        .last_data_at
+                        .read()
+                        .unwrap()
+                        .map(|t| t.elapsed() >= degrade_timeout)
+                        .unwrap_or(false);
                     if stale && !degraded {
                         degraded = true;
                         link.set_state(LinkState::Degraded, "长时间无数据(心跳异常)");
