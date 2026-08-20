@@ -59,7 +59,7 @@
 
 ## 七、当前状态
 
-# STATUS: WAITING_PI
+# STATUS: WAITING_REVIEW
 
 R5(链路启停安全 / 日志反馈)已审计通过。dsh 继续审计发现 R6 两项(均为清单明确列出的 P3 可改进项):
 1) 实时数据页缺测点搜索/筛选;
