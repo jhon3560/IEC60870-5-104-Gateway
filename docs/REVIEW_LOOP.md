@@ -41,27 +41,27 @@
 
 | 轮次 | 反馈文件 | 状态 | 结果 | 日期 |
 |---|---|---|---|---|
-| R4 | PI_FIX_AGREEMENT.md | WAITING_PI | dsh 审计发现读操作失败无反馈/空态误导 + ClusterView Toast 不一致,已生成 R4 | 2026-08-20 |
+| R5 | PI_FIX_AGREEMENT.md | WAITING_PI | dsh 发现链路启停缺二次确认/反馈/错误处理(R2 同类遗漏),已生成 R5 | 2026-08-20 |
+| R4 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 2/2 通过(读操作失败反馈/空态区分 + ClusterView Toast 统一),无新问题 | 2026-08-20 |
 | R3 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 2/2 通过(遥控文案保留自定义 / 启动登录加载组织树),无新问题 | 2026-08-20 |
 | R2 | PI_FIX_AGREEMENT.md | REVIEW_FAILED | 8 项方向均对但 2 项残留(见 R3): 遥控结果反馈被 run() 覆盖、页头上下文 tree 未启动加载 | 2026-08-20 |
 | R1 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 审计通过 5/5(幂等/serde/拆分提交/存储边界),无新问题 | 2026-08-20 |
 
 ---
 
-## 六、如何驱动(无需人工参与)
+## 六、如何驱动
 
-- **pi 侧**: `scripts/review_loop.sh` 轮询 STATUS,WAITING_PI 时自动调用 `pi -p @docs/PI_FIX_AGREEMENT.md ...` 修复;修复完成后由 pi 把 STATUS 改为 WAITING_REVIEW 并填「pi 修复记录」。
-- **DeepSeek 侧**: 由会话 goal 循环接管,每轮读 STATUS,WAITING_REVIEW 时自动审计并推进状态机。
-- 启动方式: 用户只跑一次 `./scripts/review_loop.sh`(前台常驻)即可;DeepSeek 侧 goal 保持 active 即自动循环。
+- **pi 侧**: 由 dsh 用 `pi -c` 继续会话拉起修复(不再用文件轮询脚本)。
+- **DeepSeek 侧**: 由会话 goal 循环接管,每轮审计并推进状态机,发现问题拉 pi -c 修复。
 
 ---
 
 ## 七、当前状态
 
-# STATUS: WAITING_REVIEW
+# STATUS: WAITING_PI
 
-R3(遥控文案 / 启动加载组织树)已审计通过。dsh 继续 UI/UX 审计发现 R4 两项:
-1) 读操作失败无反馈、空态误导(StationMonitor 把「加载失败」当「暂无数据」)、ClusterView/GlobalStorage 未捕获 rejection;
-2) ClusterView.save 未统一 Toast。
+R4(读操作失败反馈 / ClusterView Toast)已审计通过。dsh 继续审计发现 R5:
+链路启/停缺二次确认 + 结果反馈 + 错误处理(停链路=中断采集,是 R2「危险操作二次确认」的同类遗漏),
+另有 getLinks 失败静默导致 linkRowId 退化为 0 的隐患、loadLogs 失败无反馈。
 
-交接信号见 docs/HANDSHAKE.md(已置 PI),pi 接手修复 R4 两项。
+交接信号见 docs/HANDSHAKE.md(已置 PI),pi 接手修复 R5 两项。
