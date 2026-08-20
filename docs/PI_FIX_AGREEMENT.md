@@ -83,12 +83,13 @@
 
 ## pi 修复记录(pi 填写)
 
-- 项 1(危险操作确认): <已修/说明>
-- 项 2(遥控校验): <已修/说明>
-- 项 3(反馈统一): <已修/说明>
-- 项 4(遥控结果反馈): <已修/说明>
-- 项 5(上下文/面包屑): <已修/说明>
-- 项 6-8(易用性): <已修/说明>
-- 回归: <vue-tsc + vitest 结果>
-- commit: <列表>
-- 备注: <可选>
+- 项 1(危险操作确认): **已修**。遥控(DebugConsole doControl)发送前弹确认框,明确展示 类型/IOA/值/预选(SbO)/QU/经活跃链路;停止子站(DebugConsole doStopStation + Dashboard toggle + ConfigManager toggleStation)均加二次确认,说明「停止后采集中断」。
+- 项 2(遥控校验): **已修**。新增 validateControl(): IOA 0..0xFFFFFF 整数、QU 0..31(bitstring 除外)、按类型校验值(single 0/1、double/step 0..3、float 有限数、bitstring 0..0xFFFFFFFF),非法本地拦截并提示,不发送。
+- 项 3(反馈统一): **已修**。新增全局 Toast(useToast.ts,成功绿/失败红/信息蓝,3s 自动消失),覆盖 遥控/总召/对时/累计量/启停(DebugConsole、Dashboard)、保存配置/导入导出/清空/删除(ConfigManager)、存储保存与连接测试(GlobalStorage);失败显示后端具体错误。配套 3 个单元测试(useToast.spec.ts)。
+- 项 4(遥控结果反馈): **已修**。遥控后明确显示「已发送 · 经活跃链路 X(返校结果见通信日志)」,失败显示具体错误并保留在界面;面板下加提示文案说明「遥控结果=发送结果,返校/否定确认看链路日志」——后端 send_control 为同步发送语义,无异步返校回调,故如实提示查看链路日志。
+- 项 5(上下文/面包屑): **已修**。useScada 新增 stationPath(),实时数据/子站调试/配置管理三页页头显示当前子站组织路径(如 华北区域 / 风陵渡电厂)。
+- 项 6-8(易用性): **已修/复查**。⑥ Dashboard 卡片加「调试」入口(goto-debug → 子站调试页并定位该站;原有「查看数据」→ 实时数据定位保持);⑦ TrendView 检测时序库未启用时图表区显示引导卡片(说明依赖 + 「前往全局存储启用」按钮跳转);⑧ 颜色语义复查通过:LINK_STATE_COLOR 在线绿/降级黄/连接中蓝/失败红/停止灰,三处使用一致,降级与失败可区分,无需改动。
+- 回归: `npx vue-tsc -b` 通过(0 错误);`npm test` 8 文件 44 用例全绿(新增 3 个 toast 测试);`npm run build` 成功。
+- commit: 679ad47(页头上下文) / 4e8ffbc(Toast+危险确认) / 58698d5(遥控安全) / 07bd9c7(下钻+趋势引导);后端无改动。
+- 备注: 待审。
+

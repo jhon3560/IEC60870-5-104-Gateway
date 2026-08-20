@@ -41,7 +41,7 @@
 
 | 轮次 | 反馈文件 | 状态 | 结果 | 日期 |
 |---|---|---|---|---|
-| R2 | PI_FIX_AGREEMENT.md | WAITING_PI | UI/UX 专项审计: 3 高 3 中 3 低(危险操作确认/遥控校验/反馈统一/上下文/易用性),待 pi 修复 | 2026-08-20 |
+| R2 | PI_FIX_AGREEMENT.md | WAITING_REVIEW | pi 已修复 8 项(679ad47/4e8ffbc/58698d5/07bd9c7),待 dsh 审计 | 2026-08-20 |
 | R1 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 审计通过 5/5(幂等/serde/拆分提交/存储边界),无新问题 | 2026-08-20 |
 
 ---
@@ -56,11 +56,7 @@
 
 ## 七、当前状态
 
-# STATUS: WAITING_PI
+# STATUS: WAITING_REVIEW
 
-R2 = Web UI/UX 专项审计(dsh 主动发起,不是等 pi 产出)。审计结论已写入 docs/PI_FIX_AGREEMENT.md(R2),要点:
-- P1: ① 遥控/停止子站等危险操作加二次确认;② 遥控参数前端校验(IOA/QU/值)。
-- P2: ③ 操作结果/错误反馈统一为 Toast;④ 遥控加结果/返校反馈;⑤ 页头加当前子站/单位上下文。
-- P3: ⑥ Dashboard 卡片下钻;⑦ 趋势曲线未启用时序库时引导跳转;⑧ 状态颜色语义复查。
-
-pi 修复完成后: 填 PI_FIX_AGREEMENT.md 末尾「pi 修复记录」→ 把上面的 STATUS 改为 WAITING_REVIEW。
+R2(Web UI/UX 专项)pi 已修复并填记录(8 项全部完成,4 个逻辑提交,前端回归全绿)。
+交接信号见 docs/HANDSHAKE.md(已置 DSH),dsh goal 循环接手审计。
