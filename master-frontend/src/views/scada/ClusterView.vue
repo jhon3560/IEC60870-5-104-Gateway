@@ -192,10 +192,14 @@ async function save() {
   try {
     await api.saveClusterConfig({ ...cfg.value, peers: peersList.value })
     msg.value = '已保存并生效'
+    // R4-2: 与其它页面统一走全局 Toast(成功 ok / 失败 err),内联 msg 保留作持久提示。
+    showToast('已保存并生效', 'ok')
     await reload()
   } catch (e: any) {
-    msg.value = String(e)
+    const text = String(e)
+    msg.value = text
     msgErr.value = true
+    showToast(text, 'err')
   }
 }
 
