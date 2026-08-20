@@ -36,8 +36,8 @@
           <span class="v" :class="{ ok: s.activeLink }">{{ s.activeLink ?? '—' }}</span>
         </div>
         <div class="kv">
-          <span class="k">实时点数</span>
-          <span class="v sc-mono">{{ s.pointCount }}</span>
+          <span class="k">测点</span>
+          <span class="v sc-mono">{{ s.pointCount }}<template v-if="s.configuredPointCount != null"> / {{ s.configuredPointCount }} 配置</template></span>
         </div>
         <div class="links">
           <div v-for="l in s.links" :key="l.linkId" class="link-row">

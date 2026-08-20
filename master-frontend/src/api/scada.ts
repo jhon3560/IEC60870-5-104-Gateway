@@ -275,6 +275,7 @@ export interface StationStatus {
   activeLink: string | null
   links: LinkStatus[]
   pointCount: number
+  configuredPointCount?: number
   ownerNode?: string | null
 }
 

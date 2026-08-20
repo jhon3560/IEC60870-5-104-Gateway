@@ -1263,6 +1263,28 @@ fn quality_flags(dp: &DataPoint) -> (String, bool) {
     }
 }
 
+/// 已配置但尚未收到任何数据的测点的占位展示(区分「点没配」与「子站没上送」)。
+fn placeholder_point(pt: &Point) -> EngineeredPoint {
+    EngineeredPoint {
+        point_id: pt.point_id,
+        name: pt.target_name.clone(),
+        category: pt.category.clone(),
+        asdu_type_id: pt.asdu_type_id as u8,
+        value: "--".into(),
+        value_num: 0.0,
+        raw: "--".into(),
+        unit: pt.unit.clone(),
+        quality: "未上送".into(),
+        quality_bad: false,
+        timestamp: None,
+        link_id: String::new(),
+        transient: None,
+        counter_carry: None,
+        counter_sequence: None,
+        counter_adjusted: None,
+    }
+}
+
 fn engineer(dp: &DataPoint, pt: &Point, link_id: &str) -> EngineeredPoint {
     let (mut v, raw) = raw_value(dp);
     if pt.invert && matches!(dp.value, DataPointValue::SinglePoint { .. }) {
@@ -1356,7 +1378,11 @@ pub struct StationStatusDto {
     pub enabled: bool,
     pub active_link: Option<String>,
     pub links: Vec<LinkStatusDto>,
+    /// 有实时数据的点数(快照大小)。
     pub point_count: usize,
+    /// 配置的测点数(点表条数)。区别于 point_count。
+    #[serde(default)]
+    pub configured_point_count: usize,
     /// 集群模式下该子站由哪个节点采集。
     #[serde(default)]
     pub owner_node: Option<String>,
@@ -1398,6 +1424,7 @@ impl RuntimeManager {
                 active_link: st.active_link.read().unwrap().clone(),
                 links,
                 point_count: st.snapshot.read().unwrap().len(),
+                configured_point_count: st.point_table.read().unwrap().len(),
                 owner_node: owner,
             });
         }
@@ -1417,9 +1444,21 @@ impl RuntimeManager {
                 .cloned()
                 .ok_or_else(|| format!("子站 {station_id} 未在运行"))?
         };
-        let mut points: Vec<EngineeredPoint> =
-            st.snapshot.read().unwrap().values().cloned().collect();
-        points.sort_by_key(|p| p.point_id);
+        // 合并点表全量: 有实时值的用快照,否则填「未上送」占位,前端可区分
+        // 「点没配」与「子站没上送」。
+        let snap = st.snapshot.read().unwrap();
+        let table = st.point_table.read().unwrap();
+        let mut points: Vec<EngineeredPoint> = table
+            .iter()
+            .map(|(key, pt)| {
+                snap.get(key)
+                    .cloned()
+                    .unwrap_or_else(|| placeholder_point(pt))
+            })
+            .collect();
+        drop(table);
+        drop(snap);
+        points.sort_by_key(|p| (p.category.clone(), p.point_id));
         let soe: Vec<SoeRecord> = st.soe_ring.read().unwrap().iter().rev().cloned().collect();
         let name = st.name.read().unwrap().clone();
         let active_link = st.active_link.read().unwrap().clone();

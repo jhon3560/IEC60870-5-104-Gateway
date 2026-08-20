@@ -53,8 +53,8 @@ function applyEvent(ev: ScadaEvent) {
     const st = statusMap[ev.stationId]
     if (st) st.activeLink = ev.linkId
   } else if (ev.kind === 'data') {
-    const st = statusMap[ev.stationId]
-    if (st && ev.points.length > 0) st.pointCount = Math.max(st.pointCount, ev.points[ev.points.length - 1]?.pointId ?? 0)
+    // 增量数据事件只更新点值(由视图层合并),pointCount 以 status_snapshot 为准,
+    // 不再用「最大 pointId」近似(会污染 pointCount 语义)。
   }
 }
 
