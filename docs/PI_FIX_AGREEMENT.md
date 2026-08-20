@@ -44,4 +44,23 @@
 
 ## pi 修复记录(pi 填写)
 
-(待 pi 填写)
+### R5 修复结果(2026-08-20)
+
+**项 1 链路启/停缺二次确认 + 结果反馈 + 错误处理(P1)—— 已修复**
+- 停链路: `doStopLink` 先 `window.confirm`(展示链路 ID/名称/IP:端口 + 「停止后该链路采集中断,需手动启动恢复」),确认后才调 `api.stopLink(rowId)`;启链路 `doStartLink` 无需确认。
+- 停/启成功/失败统一 `showToast`(成功 ok,失败显示后端具体错误),全程 try/catch 消除裸 Promise 未捕获 rejection;成功后 `void refresh()` 立即刷新当前子站状态(不再等 5s 轮询)。
+- getLinks 失败: 显示链路表错误条(`.link-cfg-err`) + toast「加载链路配置失败」,且停/启按钮 `:disabled` 禁用;`doStopLink/doStartLink` 兜底拦截 rowId=0,杜绝误请求 `/api/links/0/stop`。
+
+**项 2 链路「日志」按钮缺反馈(P3,顺带)—— 已修复**
+- `loadLogs` 失败 `showToast('加载日志失败: …', 'err')`,不再 console.warn 静默。
+
+**测试**
+- debugConsole.spec 新增 4 用例: 停链路确认信息(含 ID/名称/IP:端口/危险说明)与 stopLink(55) 调用 + Toast + refresh;取消确认不调用;启链路免确认直接 startLink;getLinks 失败显示错误条且按钮禁用。
+- `cd master-frontend && npx vue-tsc -b && npm test`: **12 文件 / 59 用例,0 失败**。
+- `cargo test --workspace`: **37 套件 / 346 用例,0 失败**(本次仅改前端)。
+
+**提交**
+- `0a034f0` fix(ui): 链路启/停安全 — 停链路二次确认 + 启停 Toast 反馈 + getLinks 失败可见反馈(R5-1)
+- `f19e188` fix(ui): 通信日志加载失败 showToast 反馈,不再静默(R5-2)
+
+已合入 main,`docs/HANDSHAKE.md` 置 `# HANDOFF: DSH`,`docs/REVIEW_LOOP.md` 状态置 WAITING_REVIEW,等待 dsh 复核。

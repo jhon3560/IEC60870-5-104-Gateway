@@ -58,7 +58,7 @@
 
 ## 七、当前状态
 
-# STATUS: WAITING_PI
+# STATUS: WAITING_REVIEW
 
 R4(读操作失败反馈 / ClusterView Toast)已审计通过。dsh 继续审计发现 R5:
 链路启/停缺二次确认 + 结果反馈 + 错误处理(停链路=中断采集,是 R2「危险操作二次确认」的同类遗漏),
