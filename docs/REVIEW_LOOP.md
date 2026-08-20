@@ -44,9 +44,17 @@
 
 ---
 
-## 六、当前状态
+## 六、如何驱动(无需人工参与)
+
+- **pi 侧**: `scripts/review_loop.sh` 轮询 STATUS,WAITING_PI 时自动调用 `pi -p @docs/PI_FIX_AGREEMENT.md ...` 修复;修复完成后由 pi 把 STATUS 改为 WAITING_REVIEW 并填「pi 修复记录」。
+- **DeepSeek 侧**: 由会话 goal 循环接管,每轮读 STATUS,WAITING_REVIEW 时自动审计并推进状态机。
+- 启动方式: 用户只跑一次 `./scripts/review_loop.sh`(前台常驻)即可;DeepSeek 侧 goal 保持 active 即自动循环。
+
+---
+
+## 七、当前状态
 
 # STATUS: WAITING_PI
 
 当前反馈文件: docs/PI_FIX_AGREEMENT.md(R1)
-pi 修复完成后: 填「pi 修复记录」→ 把上面的 STATUS 改为 WAITING_REVIEW → 通知人工。
+pi 修复完成后: 填「pi 修复记录」→ 把上面的 STATUS 改为 WAITING_REVIEW(脚本会持续轮询到)。
