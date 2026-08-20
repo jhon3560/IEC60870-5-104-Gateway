@@ -842,6 +842,13 @@ pub fn delete_station_points(scada: &Arc<ScadaState>, station_id: &str) -> Resul
     Ok(n)
 }
 
+/// 服务端离线报文解析(复用 iec104sim-core::decode),输入 hex 串返回结构化帧。
+pub fn parse_frame_hex(hex: &str) -> Result<iec104sim_core::decode::ParsedFrame, String> {
+    let bytes = iec104sim_core::tools::parse_hex_string(hex)
+        .map_err(|e| format!("hex 解析失败: {e}"))?;
+    iec104sim_core::decode::parse_frame_full(&bytes)
+}
+
 /// CSV 字段转义(含逗号/引号/换行时加引号)。
 fn csv_escape(s: &str) -> String {
     if s.contains(',') || s.contains('"') || s.contains('\n') {

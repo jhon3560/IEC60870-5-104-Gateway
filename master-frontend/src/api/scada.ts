@@ -427,6 +427,8 @@ export const api = {
   importPointsCsv: (stationId: string, csv: string, replace = false) =>
     http<[number, number]>('POST', `/api/stations/${stationId}/points/csv${replace ? '?mode=replace' : ''}`, csv),
   getPointsCsvTemplate: () => http<string>('GET', '/api/points/csv/template'),
+  // 工具: 服务端离线报文解析(hex 串 → 结构化帧)。
+  parseFrame: (hex: string) => http<any>('POST', '/api/tools/parse-frame', { hex }),
   // 参数
   getParams: (stationId: string) => http<StationParams>('GET', `/api/stations/${stationId}/params`),
   saveParams: (p: StationParams) => http('POST', '/api/params', p),

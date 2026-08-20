@@ -70,6 +70,12 @@ struct ImportModeQuery {
     mode: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ParseFrameReq {
+    /// IEC104 报文 hex 串(可含空格/换行)。
+    hex: String,
+}
+
 impl ImportModeQuery {
     fn replace(&self) -> bool {
         self.mode.as_deref().is_some_and(|m| m == "replace")
@@ -409,6 +415,8 @@ fn router(scada: AppState, token: String, auth: Arc<AuthManager>, require_pwd_ch
         .route("/points/{id}", post(|State(s): State<AppState>, Path(id): Path<i64>, Json(a): Json<svc::PointArgs>| async move { result(svc::update_point(&s, a, id)) }))
         .route("/points/{id}", axum::routing::delete(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(svc::delete_point(&s, id)) }))
         .route("/points/bulk", post(|State(s): State<AppState>, Json(a): Json<Vec<svc::PointArgs>>| async move { result(svc::bulk_create_points(&s, a)) }))
+        // 离线报文解析(服务端复用 iec104sim-core::decode)。
+        .route("/tools/parse-frame", post(|Json(b): Json<ParseFrameReq>| async move { result(svc::parse_frame_hex(&b.hex)) }))
         // 参数
         .route("/stations/{sid}/params", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::get_params(&s, &sid)) }))
         .route("/params", post(|State(s): State<AppState>, Json(p): Json<iec104master_app_lib::scada_db::StationParams>| async move { result(svc::save_params(&s, p)) }))
