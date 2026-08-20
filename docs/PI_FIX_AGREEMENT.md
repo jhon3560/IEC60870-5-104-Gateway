@@ -33,4 +33,18 @@
 
 ## pi 修复记录(pi 填写)
 
-(待 pi 填写)
+### R7 修复结果(2026-08-20)
+
+**项 1 子站调试页从侧栏进入不自动选站(P2)—— 已修复**
+- DebugConsole 增加 onMounted: 无 `props.initialStation` 且 `stationId` 为空、`stations` 非空时自动选中第一个子站(与 StationMonitor 一致),侧栏直达不再出现「请选择子站」空态。
+- 既有 `initialStation` 定位逻辑不变: Dashboard「调试」按钮下钻仍精确定位到指定子站。
+
+**测试**
+- debugConsole.spec 追加 2 用例: 无 initialStation 自动选中首站(不出现「请选择子站」);有 initialStation 下钻定位不回归。
+- `cd master-frontend && npx vue-tsc -b && npm test`: **13 文件 / 65 用例,0 失败**。
+- `cargo test --workspace`: **37 套件 / 346 用例,0 失败**(本次仅改前端)。
+
+**提交**
+- `7f74b85` fix(ui): 子站调试页侧栏直达自动选中第一个子站,不再出现「请选择子站」空态(R7-1)
+
+已合入 main,`docs/HANDSHAKE.md` 置 `# HANDOFF: DSH`,`docs/REVIEW_LOOP.md` 状态置 WAITING_REVIEW,等待 dsh 复核。

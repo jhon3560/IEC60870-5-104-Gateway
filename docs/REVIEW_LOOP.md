@@ -60,7 +60,7 @@
 
 ## 七、当前状态
 
-# STATUS: WAITING_PI
+# STATUS: WAITING_REVIEW
 
 R6(实时数据搜索 / 事件 CSV 导出)已审计通过。dsh 引入视觉级审计(headless Chromium 渲染后 DOM + 交互模拟),
 确认图表挑点搜索、实时数据搜索均「既匹配 IOA 也匹配点名」,但发现子站调试页从侧栏直达不自动选第一个子站(操作繁琐)。
