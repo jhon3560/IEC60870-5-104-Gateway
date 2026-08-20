@@ -1,63 +1,36 @@
-# pi agent 修复约定(人工审计反馈)· R6(实时数据搜索 + 事件导出)
+# pi agent 修复约定(人工审计反馈)· R7(视觉审计: 子站调试页自动选站)
 
-> dsh 已复核 R5 两项(链路启停安全 / 日志反馈)均通过,进入 R6。
-> R6 补齐 UI/UX 审计清单中明确列出但仍缺失的两处可改进项(均为 P3)。
-> pi 逐条修复、跑前端回归、按约定提交;完成后填末尾「pi 修复记录」并把 docs/REVIEW_LOOP.md 顶部 # STATUS 改为 WAITING_REVIEW。
+> dsh 通过 headless Chromium 渲染后 DOM 文本 + 交互模拟,对 Web 控制台做了视觉级审计(总览/实时数据/趋势曲线/子站调试/事件记录/子站管理/全局存储/高可用 8 页)。
+> 图表挑点搜索、实时数据搜索均已确认「既匹配 IOA(点号) 也匹配点名」,无需改动。
+> R7 仅一处 UX 瑕疵需修复。pi 逐条修复、跑前端回归、按约定提交;完成后填末尾「pi 修复记录」并把 docs/REVIEW_LOOP.md 顶部 # STATUS 改为 WAITING_REVIEW。
 > 版本: 2026-08-20
 
 ---
 
-## 一、R6 反馈项
+## 一、R7 反馈项
 
-### 1. 实时数据页缺测点搜索/筛选(P3)
+### 1. 子站调试页从侧栏进入不自动选中第一个子站(P2)
 
-问题: master-frontend/src/views/scada/StationMonitor.vue —— 子站测点可能上千,虽已有虚拟滚动 + 分类页签,但无按 点号/名称 的搜索框,运维按点号找点困难(清单维度 3「筛选/搜索」)。
-
-修复要求:
-- 页签右侧加搜索输入框,按 点号(pointId)或名称(name)过滤,大小写不敏感;
-- 空结果时显示「无匹配测点」而非「暂无数据」;
-- 复用 filtered 计算(当前按 category 过滤)叠加上关键字过滤。
-
-### 2. 事件记录页缺导出(P3)
-
-问题: master-frontend/src/views/scada/EventLog.vue —— SOE 事件记录无导出,无法离线归档/分析(清单维度 4「导出」)。
+问题: master-frontend/src/views/scada/DebugConsole.vue —— 从侧栏菜单点「子站调试」进入时,右侧显示「请选择子站」,但左侧子站列表已有子站却不自动选中,用户需再点一次(操作繁琐)。
+- 对照: StationMonitor.vue 的 onMounted 会在无 initialStation 且 stations 非空时自动选中第一个子站(stationId.value = stations.value[0].stationId)。
+- DebugConsole.vue 目前无 onMounted 自动选站逻辑,仅处理了 props.initialStation(经 Dashboard「调试」按钮进入时能定位),侧栏直达时 stationId 为空。
 
 修复要求:
-- 加「导出 CSV」按钮,导出当前已加载的 records(列: 时间/子站/点号/名称/旧值/新值/品质/链路);
-- 前端生成 CSV 并触发下载(参考 ConfigManager.exportCsv 的 Blob + a.download 写法);
-- 正确转义含逗号/引号/换行的字段,加 BOM 便于 Excel 打开中文。
+- DebugConsole 增加 onMounted: 无 props.initialStation 且 stationId 为空、stations 非空时,自动选中第一个子站(与 StationMonitor 一致);
+- 保持既有 initialStation 定位逻辑不变(Dashboard 下钻进入仍精确定位到指定子站);
+- 自测: 侧栏点「子站调试」进入,右侧直接显示该站链路表,不再出现「请选择子站」空态;从总览「调试」按钮进入仍定位到对应子站。
 
 ---
 
 ## 二、完成标准
 
-1. 逐项修复上述 2 项;
-2. cd master-frontend && npx vue-tsc -b && npm test 全绿(可补 1-2 个用例: 搜索过滤 / CSV 转义);
-3. 按约定拆分提交(中文提交信息,feat(ui): 或 fix(ui):);
+1. 修复上述 1 项;
+2. cd master-frontend && npx vue-tsc -b && npm test 全绿(可为「侧栏直达自动选站」补 1 个用例);
+3. 按约定提交(中文提交信息,fix(ui): ...);
 4. 完成后填「pi 修复记录」并把 docs/REVIEW_LOOP.md 顶部 # STATUS 改为 WAITING_REVIEW。
 
 ---
 
 ## pi 修复记录(pi 填写)
 
-### R6 修复结果(2026-08-20)
-
-**项 1 实时数据页测点搜索(P3)—— 已修复**
-- 页签右侧加搜索输入框(`.search-inp`),按 点号(pointId)/名称(name)过滤,大小写不敏感,叠加到现有 category 过滤(复用 `filtered` computed)。
-- 空结果区分: 有关键字 → 「无匹配测点」;无关键字 → 原「该分类暂无数据(等待总召/自发上送)」;加载失败仍显示「加载失败」。
-
-**项 2 事件记录导出 CSV(P3)—— 已修复**
-- 「导出 CSV」按钮导出当前已加载 records,列: 时间/子站/点号/名称/旧值/新值/品质/链路;无记录时按钮禁用,导出成功 toast 条数。
-- 前端生成 CSV: Blob + `a.download` 触发下载(参考 ConfigManager.exportCsv),含逗号/引号/换行字段加引号包裹、内部引号翻倍,头部加 BOM(EF BB BF)便于 Excel 打开中文。
-
-**测试**
-- stationMonitor.spec 追加 2 用例: 点号/名称过滤与大小写不敏感、无匹配空态。
-- 新增 eventLog.spec 2 用例: 导出内容(BOM 字节/表头/逗号引号转义/子站名映射/空名称回退)+ Blob 下载触发,空记录按钮禁用。
-- `cd master-frontend && npx vue-tsc -b && npm test`: **13 文件 / 63 用例,0 失败**。
-- `cargo test --workspace`: **37 套件 / 346 用例,0 失败**(本次仅改前端)。
-
-**提交**
-- `9bbb1c1` feat(ui): 实时数据页测点搜索 — 按点号/名称过滤,空结果显示「无匹配测点」(R6-1)
-- `d5dec61` feat(ui): 事件记录导出 CSV — BOM + 字段转义 + Blob 下载(R6-2)
-
-已合入 main,`docs/HANDSHAKE.md` 置 `# HANDOFF: DSH`,`docs/REVIEW_LOOP.md` 状态置 WAITING_REVIEW,等待 dsh 复核。
+(待 pi 填写)

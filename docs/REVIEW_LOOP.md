@@ -33,7 +33,7 @@
 - 只审「反馈项是否修对、是否引入回归」,不扩大战线;
 - 每条反馈项逐条给 ✅/❌/⚠️ 与依据(文件:行号);
 - 发现新问题记入下一轮反馈,不阻断已通过的项;
-- 自 R2 起新增 **Web 控制台 UI/UX 维度**: 页面设计合理性、布局、操作合理性,对照 docs/UI_UX_AUDIT_CHECKLIST.md 与成熟主站设计(COM600/WinCC 等)。
+- 自 R2 起新增 **Web 控制台 UI/UX 维度**: 页面设计合理性、布局、操作合理性,对照 docs/UI_UX_AUDIT_CHECKLIST.md 与成熟主站设计(COM600/WinCC 等)。R7 起引入**渲染后视觉级审计**(headless Chromium CDP 提取 DOM 文本 + 交互模拟)。
 
 ---
 
@@ -41,6 +41,7 @@
 
 | 轮次 | 反馈文件 | 状态 | 结果 | 日期 |
 |---|---|---|---|---|
+| R7 | PI_FIX_AGREEMENT.md | WAITING_PI | 视觉审计发现子站调试页侧栏直达不自动选站,已生成 R7 | 2026-08-20 |
 | R6 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 2/2 通过(实时数据搜索 / 事件 CSV 导出),无新问题 | 2026-08-20 |
 | R5 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 2/2 通过(链路启停安全 + 日志反馈),无新问题 | 2026-08-20 |
 | R4 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 2/2 通过(读操作失败反馈/空态区分 + ClusterView Toast 统一),无新问题 | 2026-08-20 |
@@ -59,11 +60,9 @@
 
 ## 七、当前状态
 
-# STATUS: REVIEW_PASSED
+# STATUS: WAITING_PI
 
-R6(实时数据搜索 / 事件 CSV 导出)已审计通过。至此 UI/UX 审计清单 12 个维度全部覆盖,
-R1→R6 共 6 轮闭环收敛,无新的实质问题。交接信号 docs/HANDSHAKE.md 已置 DONE,双方收工。
+R6(实时数据搜索 / 事件 CSV 导出)已审计通过。dsh 引入视觉级审计(headless Chromium 渲染后 DOM + 交互模拟),
+确认图表挑点搜索、实时数据搜索均「既匹配 IOA 也匹配点名」,但发现子站调试页从侧栏直达不自动选第一个子站(操作繁琐)。
 
-遗留说明(均非本轮范围,已按用户要求不触碰):
-- TSDB 存储模式(row/column)与 InfluxDB name 字段(P2-3「串名」)按用户要求暂不改动;
-- 文件传输 120-127 与 IEC 62351-5 安全加固为后续独立议题。
+交接信号见 docs/HANDSHAKE.md(已置 PI),pi 接手修复 R7 一项。
