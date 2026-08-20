@@ -355,6 +355,8 @@ pub struct StationRuntime {
     pub active_link: RwLock<Option<String>>,
     /// 实时快照: (point_id, 信号族) → 工程值。
     pub snapshot: RwLock<HashMap<(i32, &'static str), EngineeredPoint>>,
+    /// 收到但未匹配点表的 IOA(ioa, asdu_type_id)集合,辅助定位点表错位。
+    pub unmatched: RwLock<std::collections::HashSet<(u32, u8)>>,
     pub soe_ring: RwLock<VecDeque<SoeRecord>>,
     /// 串行化 reconcile,避免并发配置变更竞态。
     reconcile_lock: tokio::sync::Mutex<()>,
@@ -376,6 +378,7 @@ impl StationRuntime {
             links: RwLock::new(HashMap::new()),
             active_link: RwLock::new(None),
             snapshot: RwLock::new(HashMap::new()),
+            unmatched: RwLock::new(std::collections::HashSet::new()),
             soe_ring: RwLock::new(VecDeque::with_capacity(SOE_RING_CAP)),
             reconcile_lock: tokio::sync::Mutex::new(()),
             db,
@@ -714,7 +717,14 @@ impl StationRuntime {
             let point_id = dp.ioa as i32;
             let family = family_of_asdu(dp.asdu_type);
             let key = (point_id, family);
-            let Some(pt) = table.get(&key) else { continue };
+            let Some(pt) = table.get(&key) else {
+                // 未匹配点表 → 记录(上限保护),现场可据此秒级定位点表错位。
+                let mut um = self.unmatched.write().unwrap();
+                if um.len() < 10_000 {
+                    um.insert((dp.ioa, dp.asdu_type.as_u8()));
+                }
+                continue;
+            };
             let new = engineer(dp, pt, link_id);
             let old = snap.get(&key).cloned();
 
@@ -1460,6 +1470,19 @@ impl RuntimeManager {
         drop(snap);
         points.sort_by_key(|p| (p.category.clone(), p.point_id));
         let soe: Vec<SoeRecord> = st.soe_ring.read().unwrap().iter().rev().cloned().collect();
+        let mut unmatched_ioas: Vec<String> = st
+            .unmatched
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(ioa, t)| {
+                let n = AsduTypeId::from_u8(*t)
+                    .map(|t| t.name().to_string())
+                    .unwrap_or_else(|| format!("T{}", t));
+                format!("{ioa}:{n}")
+            })
+            .collect();
+        unmatched_ioas.sort();
         let name = st.name.read().unwrap().clone();
         let active_link = st.active_link.read().unwrap().clone();
         let params = st.params.read().unwrap().clone();
@@ -1470,6 +1493,7 @@ impl RuntimeManager {
             params,
             points,
             soe,
+            unmatched_ioas,
         })
     }
 }
@@ -1483,6 +1507,9 @@ pub struct StationDetailDto {
     pub params: StationParams,
     pub points: Vec<EngineeredPoint>,
     pub soe: Vec<SoeRecord>,
+    /// 收到但未匹配点表的 IOA(形如 "123:M_SP_NA_1")。
+    #[serde(default)]
+    pub unmatched_ioas: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------

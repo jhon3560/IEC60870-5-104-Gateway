@@ -317,6 +317,7 @@ export interface StationDetail {
   params: StationParams
   points: EngineeredPoint[]
   soe: SoeRecord[]
+  unmatchedIoas?: string[]
 }
 
 export interface ClusterConfig {

@@ -12,6 +12,11 @@
     <button class="sc-btn ghost" @click="reload">刷新</button>
   </div>
 
+  <div v-if="detail?.unmatchedIoas?.length" class="unmatched-banner" title="收到但未匹配点表的 IOA">
+    未匹配点表的 IOA({{ detail.unmatchedIoas.length }}):
+    <span class="mono">{{ detail.unmatchedIoas.slice(0, 20).join('、') }}{{ detail.unmatchedIoas.length > 20 ? '…' : '' }}</span>
+  </div>
+
   <div v-if="!stationId" class="sc-empty">请先在左侧选择一个子站</div>
   <div v-else-if="filtered.length === 0" class="sc-empty">该分类暂无数据(等待总召/自发上送)</div>
   <div v-else class="table-wrap sc-scroll" ref="wrapRef" @scroll.passive="onScroll">
@@ -163,6 +168,12 @@ onUnmounted(() => offEvent())
 
 <style scoped>
 .monitor { display: flex; flex-direction: column; height: 100%; }
+.unmatched-banner {
+  margin: 0 20px; padding: 6px 10px; font-size: 12px;
+  background: var(--sc-err-soft); border: 1px solid rgba(255, 107, 107, 0.35);
+  border-radius: var(--sc-radius-sm); color: var(--sc-err);
+}
+.unmatched-banner .mono { font-family: var(--sc-font-mono, monospace); }
 .bar {
   display: flex; align-items: center; gap: 12px;
   padding: 12px 20px;
