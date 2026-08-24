@@ -14,6 +14,9 @@
 | [POINT_IMPORT_SPLIT_NOTE.md](POINT_IMPORT_SPLIT_NOTE.md) | **备忘：点表分开导入**：YX/YC 各自一个 CSV 分开导入的实操、程序支持性、注意事项 | 实施、集成 |
 | [POINT_IMPORT_SIMPLE_FORMAT_REQ.md](POINT_IMPORT_SIMPLE_FORMAT_REQ.md) | **需求记录：两列点表直接导入**：待开发，API 参数设计 + 列数自适应方案 | 开发 |
 | [HA_PLAN.md](HA_PLAN.md) | 高可用设计参数与历次演练记录（主备切换/负载均衡/三节点多数派） | 架构、运维 |
+| [security.md](security.md) | **安全设计（Threat Model）**：资产、信任边界、攻击面、威胁与缓解、密钥管理 | 安全、架构 |
+| [FAULT_INJECTION.md](FAULT_INJECTION.md) | **故障注入矩阵**：故障场景 → 预期 → 证据（演练/测试）→ 状态 | 测试、架构 |
+| [PERFORMANCE.md](PERFORMANCE.md) | **性能与容量**：容量上限、已实测证据、Benchmark 待实测项与复现方法 | 性能、验收 |
 | [DEV_PLAN.md](DEV_PLAN.md) | 开发规划与阶段完成记录（历史） | 开发 |
 | ../REQUIREMENTS.md | 需求规格与验收对照 | 验收 |
 
