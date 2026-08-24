@@ -20,7 +20,7 @@
         <input v-model="fromStr" type="datetime-local" class="sc-inp" />
         ~
         <input v-model="toStr" type="datetime-local" class="sc-inp" />
-        <button class="sc-btn mini" @click="applyCustom">应用</button>
+        <button class="sc-btn mini" :disabled="!rangeDirty" @click="applyCustom">应用</button>
       </label>
     </div>
   </div>
@@ -38,7 +38,7 @@
       <div v-if="points.length === 0 && !loading" class="sc-empty" :class="{ err: !!pickErr }">{{ pickErr ? '加载失败: ' + pickErr : '该子站无遥测/电度测点' }}</div>
       <div v-for="p in filteredPoints" :key="p.id" class="p-row">
         <span class="p-cat sc-tag" :class="p.category === 'YC' ? 'info' : p.category === 'KWH' ? 'warn' : 'ok'">{{ CATEGORY_LABEL[p.category] ?? p.category }}</span>
-        <span class="p-name">{{ p.targetName || `测点${p.pointId}` }}</span>
+        <span class="p-name" :title="p.targetName || `测点${p.pointId}`">{{ p.targetName || `测点${p.pointId}` }}</span>
         <span class="p-id sc-mono">{{ p.pointId }}</span>
         <span v-if="isSelected(stationKey, p.pointId)" class="p-added">✓ 已选</span>
         <button v-else class="sc-btn mini ghost" @click="addPoint(p)">添加</button>
@@ -73,6 +73,7 @@
         <button class="sc-btn primary" @click="$emit('goto-storage')">前往全局存储启用 →</button>
       </div>
       <div ref="chartRef" class="chart" v-show="influxReady !== false && selected.length > 0" />
+      <div v-if="seriesLoading" class="chart-loading">加载曲线中…</div>
       <div v-if="influxReady !== false && selected.length === 0" class="sc-empty">从左侧添加测点显示历史曲线</div>
     </div>
   </div>
@@ -133,6 +134,8 @@ defineEmits<{ (e: 'goto-storage'): void }>()
 const stationKey = ref('')
 const points = ref<PointConfig[]>([])
 const loading = ref(false)
+/// 曲线查询加载态(R8-2): loadSeries 期间显示加载遮罩,避免网络慢时无反馈。
+const seriesLoading = ref(false)
 /// 测点列表加载失败原因(R4-1): 非空时空态显示「加载失败」而非误导性的「无测点」。
 const pickErr = ref('')
 const selected = ref<SelPoint[]>([])
@@ -142,6 +145,10 @@ const msgErr = ref(false)
 const rangeKey = ref('1h')
 const fromStr = ref('')
 const toStr = ref('')
+/// 最近一次已应用的时间范围(R8-2): 用于「应用」按钮禁用态,避免无效点击。
+const appliedFrom = ref('')
+const appliedTo = ref('')
+const rangeDirty = computed(() => fromStr.value !== appliedFrom.value || toStr.value !== appliedTo.value)
 
 const pointCache = new Map<string, PointConfig[]>()
 
@@ -225,6 +232,8 @@ function pickRange(key: string) {
   const to = new Date(now)
   fromStr.value = toLocalInput(from)
   toStr.value = toLocalInput(to)
+  appliedFrom.value = fromStr.value
+  appliedTo.value = toStr.value
   void loadSeries()
 }
 
@@ -235,6 +244,8 @@ function toLocalInput(d: Date) {
 
 function applyCustom() {
   rangeKey.value = ''
+  appliedFrom.value = fromStr.value
+  appliedTo.value = toStr.value
   void loadSeries()
 }
 
@@ -258,8 +269,10 @@ const PALETTE = ['#58a6ff', '#34d399', '#f5b640', '#ff6b6b', '#b48cff', '#5bc0ff
 async function loadSeries() {
   if (selected.value.length === 0) return
   msg.value = ''
+  seriesLoading.value = true
   const { from, to } = rangeMs()
   if (to <= from) {
+    seriesLoading.value = false
     msg.value = '时间范围无效'
     msgErr.value = true
     return
@@ -292,6 +305,8 @@ async function loadSeries() {
   } catch (e: any) {
     msg.value = String(e)
     msgErr.value = true
+  } finally {
+    seriesLoading.value = false
   }
 }
 
@@ -431,8 +446,12 @@ onUnmounted(() => {
   max-width: 72px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   color: #7cc0ff; font-size: 10px; flex-shrink: 0;
 }
-.chart-panel { flex: 1; min-width: 0; background: var(--sc-bg-2); border: 1px solid var(--sc-line); border-radius: var(--sc-radius); display: flex; align-items: stretch; justify-content: center; }
+.chart-panel { flex: 1; min-width: 0; background: var(--sc-bg-2); border: 1px solid var(--sc-line); border-radius: var(--sc-radius); display: flex; align-items: stretch; justify-content: center; position: relative; }
 .chart { flex: 1; min-height: 300px; }
+.chart-loading {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  color: var(--sc-text-2); font-size: 13px; background: rgba(4, 7, 13, 0.5);
+}
 .guide-card {
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
   max-width: 420px; margin: auto; padding: 28px; text-align: center;

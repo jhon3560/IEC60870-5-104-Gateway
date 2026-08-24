@@ -65,7 +65,7 @@
   </div>
   <div class="main sc-scroll">
     <AuthScreen v-if="!authed || showAuth" @authed="showAuth = false" />
-    <Dashboard v-if="page === '/'" @goto-monitor="openMonitor" @goto-debug="openDebug" />
+    <Dashboard v-if="page === '/'" @goto-monitor="openMonitor" @goto-debug="openDebug" @goto-config="page = '/config'" />
     <StationMonitor v-else-if="page === '/monitor'" :initial-station="monitorStationId" />
     <DebugConsole v-else-if="page === '/debug'" :initial-station="debugStationId" />
     <EventLog v-else-if="page === '/soe'" />

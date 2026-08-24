@@ -5,7 +5,7 @@
       {{ node.children.length > 0 ? (expanded ? '▾' : '▸') : '·' }}
     </span>
     <span class="g-folder">▣</span>
-    <span class="g-name" title="点击重命名" @click="$emit('rename-group', node)">{{ node.name }}</span>
+    <span class="g-name" :title="node.name" @click="$emit('rename-group', node)">{{ node.name }}</span>
     <span class="g-actions">
       <button class="sc-btn mini" title="添加子单位" @click="$emit('add-group', node)">+组</button>
       <button class="sc-btn mini" title="添加子站" @click="$emit('add-station', node)">+站</button>
@@ -35,7 +35,7 @@
     @click="$emit('select-station', s.stationId)"
   >
     <span class="s-dot" :style="{ background: s.enabled ? 'var(--sc-ok)' : 'var(--sc-mute)' }" />
-    <span class="s-name">{{ s.name || s.stationId }}</span>
+    <span class="s-name" :title="s.name || s.stationId">{{ s.name || s.stationId }}</span>
     <span class="s-id sc-mono">{{ s.stationId }}</span>
   </div>
 </div>
@@ -71,7 +71,7 @@ export default { name: 'GroupTreeItem' }
 .g-row:hover { background: var(--sc-bg-2); }
 .g-caret { width: 14px; text-align: center; color: var(--sc-text-3); cursor: pointer; flex-shrink: 0; }
 .g-folder { color: var(--sc-warn); font-size: 11px; opacity: 0.9; }
-.g-name { color: var(--sc-text-1); cursor: pointer; font-weight: 600; white-space: nowrap; }
+.g-name { color: var(--sc-text-1); cursor: pointer; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .g-actions { margin-left: auto; display: none; gap: 2px; flex-shrink: 0; }
 .g-row:hover .g-actions { display: flex; }
 .s-row {
@@ -84,5 +84,6 @@ export default { name: 'GroupTreeItem' }
 .s-row:hover { background: var(--sc-bg-2); color: var(--sc-text-1); }
 .s-row.active { background: var(--sc-accent-soft); color: #7cc0ff; border-left-color: var(--sc-accent); }
 .s-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
-.s-id { margin-left: auto; font-size: 10px; color: var(--sc-text-4); }
+.s-id { margin-left: auto; font-size: 10px; color: var(--sc-text-4); flex-shrink: 0; }
+.s-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 </style>

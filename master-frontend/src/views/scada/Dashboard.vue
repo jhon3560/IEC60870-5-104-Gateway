@@ -14,6 +14,9 @@
 
   <div v-if="stations.length === 0" class="sc-empty">
     暂无子站。请到「配置管理」创建单位、子站与链路。
+    <div style="margin-top: 12px">
+      <button class="sc-btn primary" @click="$emit('goto-config')">前往子站管理 →</button>
+    </div>
   </div>
 
   <div class="cards">
@@ -73,7 +76,7 @@ import { useScada } from '../../composables/useScada'
 import { showToast } from '../../composables/useToast'
 import { api, LINK_STATE_COLOR, LINK_STATE_LABEL, ROLE_LABEL } from '../../api/scada'
 
-defineEmits<{ (e: 'goto-monitor', stationId: string): void; (e: 'goto-debug', stationId: string): void }>()
+defineEmits<{ (e: 'goto-monitor', stationId: string): void; (e: 'goto-debug', stationId: string): void; (e: 'goto-config'): void }>()
 
 const { statusMap, refresh } = useScada()
 const stations = computed(() => Object.values(statusMap).sort((a, b) => a.stationId.localeCompare(b.stationId)))

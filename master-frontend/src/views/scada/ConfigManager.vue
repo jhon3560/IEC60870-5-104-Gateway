@@ -132,8 +132,8 @@
 
     </template>
     <div v-else class="sc-empty">
-      选择左侧子站进行配置。
-      <div style="margin-top: 8px">时序存储(InfluxDB)请到「全局存储」页签配置。</div>
+      选择左侧子站进行配置,或点击左侧「+ 单位」新建。
+      <div style="margin-top: 8px" class="dim">时序存储请在「全局存储」页签配置。</div>
     </div>
   </div>
 

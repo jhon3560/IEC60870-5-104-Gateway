@@ -100,7 +100,7 @@
           <div class="url dim sc-mono">{{ p.url }}</div>
         </div>
       </div>
-      <div v-if="report.peers.length === 0" class="dim">未配置对端节点</div>
+      <div v-if="report.peers.length === 0" class="dim">未配置对端节点 — 在上方「对端节点」处添加(每行一个地址)。</div>
     </div>
   </div>
 
