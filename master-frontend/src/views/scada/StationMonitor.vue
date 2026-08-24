@@ -156,6 +156,7 @@ async function reload() {
 
 const offEvent = onEvent((ev) => {
   if (ev.kind === 'data' && ev.stationId === stationId.value) {
+    lastDataAt = Date.now()
     const m = new Map(points.value)
     const ids = new Set(changed.value)
     for (const p of ev.points) {
@@ -169,22 +170,45 @@ const offEvent = onEvent((ev) => {
   }
 })
 
+// ---- WS 迟到兜底(P2 回归修复): 测点表格依赖 WS data 事件增量更新;若 WS 断流/被挡,
+// 界面冻结而侧栏(5s REST 轮询)仍在动。定时器检测: 子站在采集(有活跃链路)却超过
+// 15s 未收到任何 data 事件 → 判定 WS 异常,自动走 REST getStationDetail 兜底刷新。 ----
+let lastDataAt = Date.now()
+let staleTimer: number | undefined
+
+function armStaleTimer() {
+  if (staleTimer) window.clearInterval(staleTimer)
+  staleTimer = window.setInterval(() => {
+    if (!stationId.value) return
+    // 仅在子站确实在采集时兜底,离线子站不发起无谓轮询。
+    if (detail.value?.activeLink && Date.now() - lastDataAt > 15_000) {
+      void reload()
+    }
+  }, 5000)
+}
+
 watch(stationId, () => {
   points.value = new Map()
   detail.value = null
+  lastDataAt = Date.now()
   void reload()
 })
 
 onMounted(() => {
   if (props.initialStation) stationId.value = props.initialStation
   else if (!stationId.value && stations.value.length > 0) stationId.value = stations.value[0].stationId
+  armStaleTimer()
 })
 
 watch(() => props.initialStation, (id) => {
   if (id && id !== stationId.value) stationId.value = id
 })
 
-onUnmounted(() => offEvent())
+onUnmounted(() => {
+  offEvent()
+  if (staleTimer) window.clearInterval(staleTimer)
+  if (changeTimer) window.clearTimeout(changeTimer)
+})
 </script>
 
 <style scoped>
