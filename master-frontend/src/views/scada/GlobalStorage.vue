@@ -76,7 +76,7 @@
       <button class="sc-btn primary" @click="saveInflux">保存配置</button>
       <span v-if="influxMsg" class="small" :style="{ color: influxMsgErr ? 'var(--sc-err)' : 'var(--sc-ok)' }">{{ influxMsg }}</span>
       <span class="sc-spacer" />
-      <button class="sc-btn ghost" @click="loadStats">刷新统计</button>
+      <button class="sc-btn" @click="loadStats">刷新统计</button>
     </div>
   </div>
 

@@ -39,6 +39,10 @@
           <span class="k">测点</span>
           <span class="v sc-mono">{{ s.pointCount }}<template v-if="s.configuredPointCount != null"> / {{ s.configuredPointCount }} 配置</template></span>
         </div>
+        <div class="kv">
+          <span class="k">链路异常</span>
+          <span class="v sc-mono" :class="badLinkCount(s) > 0 ? 'bad' : 'ok'">{{ badLinkCount(s) }}<span v-if="badLinkCount(s) > 0"> ⚠</span></span>
+        </div>
         <div class="links">
           <div v-for="l in s.links" :key="l.linkId" class="link-row">
             <span class="sc-dot sm" :style="{ background: LINK_STATE_COLOR[l.state] ?? 'var(--sc-mute)' }" />
@@ -52,7 +56,7 @@
       </div>
 
       <div class="card-foot">
-        <span class="dim">{{ s.activeLink ? '数据采集中' : s.enabled ? '等待链路接入…' : '已停止' }}</span>
+        <span class="foot-state">{{ s.activeLink ? '数据采集中' : s.enabled ? '等待链路接入…' : '已停止' }}</span>
         <div class="foot-ops">
           <button class="sc-btn mini ghost" @click="$emit('goto-debug', s.stationId)">调试</button>
           <button class="sc-btn mini primary" @click="$emit('goto-monitor', s.stationId)">查看数据 →</button>
@@ -89,6 +93,11 @@ function stateText(s: (typeof stations.value)[number]) {
   if (!s.enabled) return '已停止'
   if (s.activeLink) return s.links.find((x) => x.linkId === s.activeLink)?.state === 'degraded' ? '降级' : '运行中'
   return '无活跃链路'
+}
+
+/** 异常链路数(降级/失败),作为卡片告警摘要——真实可计算数据。 */
+function badLinkCount(s: (typeof stations.value)[number]) {
+  return s.links.filter((l) => l.state === 'degraded' || l.state === 'failed').length
 }
 
 async function toggle(s: (typeof stations.value)[number], start: boolean) {
@@ -151,6 +160,9 @@ async function toggle(s: (typeof stations.value)[number], start: boolean) {
   padding: 9px 14px; background: rgba(0, 0, 0, 0.18); font-size: 11px;
   border-top: 1px solid var(--sc-line);
 }
+.foot-state { color: var(--sc-text-2); }
+.kv .v.bad { color: var(--sc-err); font-weight: 600; }
+.kv .v.ok { color: var(--sc-ok); font-weight: 600; }
 .foot-ops { display: flex; gap: 6px; }
 .dim { color: var(--sc-text-3); }
 </style>

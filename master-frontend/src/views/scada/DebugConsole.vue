@@ -31,7 +31,7 @@
       <button class="sc-btn" @click="doGi">总召</button>
       <button class="sc-btn" @click="doClock">对时</button>
       <button class="sc-btn" @click="doCounter">累计量召唤</button>
-      <button class="sc-btn warn" @click="doStopStation" v-if="station.enabled">停止子站</button>
+      <button class="sc-btn danger" @click="doStopStation" v-if="station.enabled">停止子站</button>
       <button class="sc-btn ok" @click="doStartStation" v-else>启动子站</button>
     </div>
 
@@ -59,7 +59,7 @@
             <td class="dim small detail-cell">{{ l.detail }}</td>
             <td class="ops">
               <button class="sc-btn mini" @click="toggleLogs(l.linkId)">{{ logLink === l.linkId ? '收起日志' : '日志' }}</button>
-              <button class="sc-btn mini warn" v-if="l.enabled && station.enabled" :disabled="!linkConfigs[l.linkId]" @click="doStopLink(l)">停</button>
+              <button class="sc-btn mini danger" v-if="l.enabled && station.enabled" :disabled="!linkConfigs[l.linkId]" @click="doStopLink(l)">停</button>
               <button class="sc-btn mini ok" v-else-if="!l.enabled && station.enabled" :disabled="!linkConfigs[l.linkId]" @click="doStartLink(l)">启</button>
             </td>
           </tr>

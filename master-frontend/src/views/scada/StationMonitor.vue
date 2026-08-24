@@ -34,7 +34,7 @@
             <th class="c-val">值</th>
             <th>单位</th>
             <th>品质</th>
-            <th>时标</th>
+            <th class="c-ts">时标</th>
           </tr>
         </thead>
         <tbody :style="{ transform: `translateY(${offsetY}px)` }">
@@ -42,12 +42,12 @@
             <td class="c-ioa sc-mono">{{ p.pointId }}</td>
             <td>{{ p.name || `测点${p.pointId}` }}</td>
             <td class="sc-mono dim">{{ typeName(p.asduTypeId) }}</td>
-            <td class="c-val sc-mono" :class="{ chg: changed.has(pointKey(p)) }">{{ p.value }} <span class="dim unit">{{ p.unit }}</span></td>
+            <td class="c-val sc-mono" :class="{ chg: changed.has(pointKey(p)) }">{{ p.value }}</td>
             <td class="dim">{{ p.unit || '—' }}</td>
             <td>
               <span class="q" :class="{ qbad: p.qualityBad }">{{ p.quality }}</span>
             </td>
-            <td class="dim sc-mono small">{{ fmtTs(p.timestamp) }}</td>
+            <td class="dim sc-mono small c-ts">{{ fmtTs(p.timestamp) }}</td>
           </tr>
         </tbody>
       </table>
@@ -241,18 +241,18 @@ onUnmounted(() => {
 .dim { color: var(--sc-text-3); }
 .hl { color: var(--sc-ok); }
 
-.table-wrap { flex: 1; overflow: auto; padding: 10px 20px 20px; }
+.table-wrap { flex: 1; overflow: auto; padding: 10px 24px 20px; }
 .table { position: relative; }
 tbody tr { height: 30px; }
 tbody tr:hover td { background: var(--sc-bg-4) !important; }
 tbody tr.bad td { color: var(--sc-err); }
 .small { font-size: 11px; }
 .err { color: var(--sc-err); }
-.c-ioa { width: 70px; }
-.c-val { font-weight: 600; color: #7cc0ff !important; font-size: 13px; }
+.c-ioa { width: 70px; color: #9cc4ff; }
+.c-val { font-weight: 600; color: #7cc0ff !important; font-size: 13px; text-align: right; padding-right: 6px; }
+.c-ts { min-width: 158px; white-space: nowrap; }
 tr.bad .c-val { color: var(--sc-err) !important; }
 .chg { background: var(--sc-accent-soft) !important; }
-.unit { font-size: 11px; }
-.q { font-size: 11px; padding: 1px 8px; border-radius: 999px; background: var(--sc-ok-soft); color: var(--sc-ok); border: 1px solid rgba(52, 211, 153, 0.35); }
-.q.qbad { background: var(--sc-err-soft); color: var(--sc-err); border-color: rgba(255, 107, 107, 0.35); }
+.q { font-size: 11px; padding: 1px 8px; border-radius: 999px; background: rgba(52, 211, 153, 0.14); color: var(--sc-ok); border: 1px solid rgba(52, 211, 153, 0.28); }
+.q.qbad { background: rgba(255, 107, 107, 0.14); color: var(--sc-err); border-color: rgba(255, 107, 107, 0.28); }
 </style>

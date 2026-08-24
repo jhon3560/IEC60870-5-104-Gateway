@@ -28,7 +28,7 @@
         </tr>
       </thead>
       <tbody>
-        <tr v-for="r in records" :key="r.id" :class="{ new: r.id > latestSeen && latestSeen > 0 }">
+        <tr v-for="r in records" :key="r.id + '-' + r.ts + '-' + r.pointId" :class="{ new: r._new }">
           <td class="sc-mono">{{ fmtTs(r.ts) }}</td>
           <td>{{ stationName(r.stationId) }}</td>
           <td class="c-ioa sc-mono">{{ r.pointId }}<template v-if="r.category"> <span class="cat">{{ r.category }}</span></template></td>
@@ -65,9 +65,10 @@ const filterOptions = computed(() => [
 ])
 
 const stationFilter = ref('')
-const records = ref<SoeRecord[]>([])
+/// UI 记录 = SOE 记录 + 前端「新到达」高亮标记(WS 推入的记录 id=0,不能用 id 判新)。
+type SoeRecordUi = SoeRecord & { _new?: boolean }
+const records = ref<SoeRecordUi[]>([])
 const hasMore = ref(false)
-const latestSeen = ref(0)
 /// 加载失败原因(R4-1): 非空时空态显示「加载失败」而非误导性的「暂无事件」。
 const loadErr = ref('')
 
@@ -116,7 +117,6 @@ async function reload() {
     const list = await api.querySoe(stationFilter.value || null, null, PAGE)
     records.value = list
     hasMore.value = list.length === PAGE
-    if (list.length > 0) latestSeen.value = list[0].id
   } catch (e: any) {
     // R4-1: 读操作失败给出可见反馈,不静默。
     const text = String(e)
@@ -141,7 +141,13 @@ async function loadMore() {
 const offEvent = onEvent((ev) => {
   if (ev.kind !== 'soe') return
   if (stationFilter.value && ev.stationId !== stationFilter.value) return
-  records.value = [ev.record, ...records.value].slice(0, 500)
+  // WS 实时推入的记录 id 恒为 0,用前端「新到达」标记做高亮(R8-1: 之前 id>latestSeen 永不成立)。
+  const rec: SoeRecordUi = { ...ev.record, _new: true }
+  records.value = [rec, ...records.value].slice(0, 500)
+  window.setTimeout(() => {
+    rec._new = false
+    records.value = [...records.value]
+  }, 3000)
 })
 
 watch(stationFilter, () => {
@@ -161,7 +167,8 @@ onUnmounted(() => offEvent())
 .dim { color: var(--sc-text-3); }
 .err { color: var(--sc-err); }
 .table-wrap { overflow: auto; border: 1px solid var(--sc-line); border-radius: var(--sc-radius); background: var(--sc-bg-2); }
-tbody tr.new td { background: var(--sc-ok-soft); }
+tbody tr.new td { background: rgba(52, 211, 153, 0.10); }
+tbody tr.new td:first-child { border-left: 2px solid var(--sc-ok); }
 .c-ioa { width: 70px; }
 .c-ioa .cat { font-size: 10px; color: var(--sc-text-3); border: 1px solid var(--sc-line); border-radius: 4px; padding: 0 4px; margin-left: 4px; }
 .old { color: var(--sc-text-3); }

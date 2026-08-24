@@ -73,7 +73,7 @@
         <div class="node-head">
           <span class="sc-dot glow" :style="{ background: dotColor(report.eligible, report.role), color: dotColor(report.eligible, report.role) }" />
           <span class="node-id sc-mono">{{ report.nodeId || '(未命名)' }}</span>
-          <span class="sc-tag" :class="report.role === 'active' ? 'ok' : report.role === 'member' ? 'info' : 'mute'">{{ roleLabel(report.role) }}</span>
+          <span class="sc-tag" :class="roleClass(report.role)">{{ roleLabel(report.role) }}</span>
           <span class="sc-spacer" />
           <span class="pri">P{{ report.priority }}</span>
         </div>
@@ -89,7 +89,7 @@
           <span class="sc-dot glow" :style="{ background: dotColor(p.healthy, p.role), color: dotColor(p.healthy, p.role) }" />
           <span class="node-id sc-mono">{{ p.nodeId }}</span>
           <span v-if="p.left" class="sc-tag err">已退出</span>
-          <span v-else class="sc-tag" :class="p.role === 'active' ? 'ok' : p.role === 'member' ? 'info' : 'mute'">{{ roleLabel(p.role) }}</span>
+          <span v-else class="sc-tag" :class="roleClass(p.role)">{{ roleLabel(p.role) }}</span>
           <span class="sc-spacer" />
           <span class="pri">P{{ p.priority }}</span>
         </div>
@@ -149,6 +149,11 @@ function dotColor(ok: boolean, role: string) {
 
 function roleLabel(role: string) {
   return { active: '活跃', standby: '热备', member: '成员', standalone: '单机' }[role] ?? role
+}
+
+/** 角色 → 颜色语义: 活跃绿 / 热备蓝 / 成员蓝 / 单机黄(醒目区分主备单机)。 */
+function roleClass(role: string) {
+  return { active: 'ok', standby: 'info', member: 'info', standalone: 'warn' }[role] ?? 'mute'
 }
 
 function kindLabel(kind: string) {
