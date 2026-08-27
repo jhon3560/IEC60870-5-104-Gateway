@@ -6,8 +6,10 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 /// Runtime state for a master connection.
+/// `connection` 包在 `Arc<Mutex<>>` 里以便重连督导在释放 connections 锁后
+/// 仍能拿到句柄调用 connect()(见 commands.rs 重连闭包),避免持写锁跨 await。
 pub struct MasterConnectionState {
-    pub connection: MasterConnection,
+    pub connection: Arc<tokio::sync::Mutex<MasterConnection>>,
     pub log_collector: Arc<LogCollector>,
     /// All Common Addresses (CAs) this connection talks to. Used by the
     /// Tauri layer to fan out interrogation / clock-sync / counter-read /

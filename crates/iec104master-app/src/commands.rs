@@ -223,23 +223,22 @@ pub async fn create_connection(
             async move {
                 use iec104sim_core::master::MasterState;
                 use tauri::Manager;
-                // 掉线后实时取当前 T0(跟随配置变更),等 T0 再重连。读 t0 时
-                // 不持锁过 sleep,避免阻塞其他连接操作。
-                let t0 = {
+                // 先取可克隆的连接句柄(Arc<Mutex<MasterConnection>>): 只在读锁内 clone,
+                // 不持 connections 写锁跨 connect().await(connect 内部 TCP 超时可达几十秒,
+                // 否则会阻塞 list/delete 等所有需要写锁的操作)。
+                let conn = {
                     let st: State<'_, AppState> = app.state();
                     let conns = st.connections.read().await;
-                    match conns.get(&id) {
-                        Some(c) => c.connection.config().t0,
-                        None => return,
-                    }
+                    conns.get(&id).map(|c| c.connection.clone())
                 };
+                let Some(conn) = conn else { return };
+                // 掉线后实时取当前 T0(跟随配置变更),等 T0 再重连。锁外读 t0,
+                // 不持锁过 sleep。
+                let t0 = conn.lock().await.config().t0;
                 tokio::time::sleep(std::time::Duration::from_secs(t0 as u64)).await;
-                let st: State<'_, AppState> = app.state();
-                let mut conns = st.connections.write().await;
-                if let Some(c) = conns.get_mut(&id) {
-                    if c.connection.state() != MasterState::Connected {
-                        let _ = c.connection.connect().await;
-                    }
+                let mut guard = conn.lock().await;
+                if guard.state() != MasterState::Connected {
+                    let _ = guard.connect().await;
                 }
             }
         },
@@ -256,7 +255,7 @@ pub async fn create_connection(
     state.connections.write().await.insert(
         id.clone(),
         MasterConnectionState {
-            connection,
+            connection: Arc::new(tokio::sync::Mutex::new(connection)),
             log_collector,
             common_addresses,
         },
@@ -276,11 +275,11 @@ pub async fn create_connection(
                     // 两边必须同步,否则 list_connections 不会看到新学到的 CA,前端连接树不刷出新节点。
                     let mut guard = state.connections.write().await;
                     let Some(c) = guard.get_mut(&id_clone) else { break };
-                    let added = c.connection.extend_configured_cas(&ev.new_cas);
+                    let added = c.connection.lock().await.extend_configured_cas(&ev.new_cas);
                     if !added.is_empty() {
                         c.common_addresses.extend(added.iter().copied());
                     }
-                    let all_cas = if added.is_empty() { Vec::new() } else { c.connection.configured_cas() };
+                    let all_cas = if added.is_empty() { Vec::new() } else { c.connection.lock().await.configured_cas() };
                     (added, all_cas)
                 };
                 if !added.is_empty() {
@@ -316,7 +315,8 @@ pub async fn connect_master(
         .get_mut(&id)
         .ok_or_else(|| format!("connection {} not found", id))?;
 
-    conn.connection
+    let mut guard = conn.connection.lock().await;
+    guard
         .connect()
         .await
         .map_err(|e| format!("failed to connect: {}", e))
@@ -332,7 +332,8 @@ pub async fn disconnect_master(
         .get_mut(&id)
         .ok_or_else(|| format!("connection {} not found", id))?;
 
-    conn.connection
+    let mut guard = conn.connection.lock().await;
+    guard
         .disconnect()
         .await
         .map_err(|e| format!("failed to disconnect: {}", e))
@@ -343,7 +344,7 @@ pub async fn delete_connection(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
-    let mut conn_state = {
+    let conn_state = {
         let mut connections = state.connections.write().await;
         connections
             .remove(&id)
@@ -353,7 +354,8 @@ pub async fn delete_connection(
     // buffer, receiver task) off the Tauri command thread. disconnect() has a
     // 2s internal timeout, so the spawned task can't leak.
     tokio::spawn(async move {
-        let _ = conn_state.connection.disconnect().await;
+        let mut guard = conn_state.connection.lock().await;
+        let _ = guard.disconnect().await;
     });
     Ok(())
 }
@@ -368,11 +370,12 @@ pub async fn list_connections(
     for (id, conn_state) in connections.iter() {
         // Live connections already hold normalized config; no timing
         // corrections to report on a steady-state list.
+        let guard = conn_state.connection.lock().await;
         result.push(ConnectionInfo::from_config(
             id.clone(),
-            format!("{:?}", conn_state.connection.state()),
+            format!("{:?}", guard.state()),
             conn_state.common_addresses.clone(),
-            &conn_state.connection.config,
+            &guard.config,
             Vec::new(),
         ));
     }
@@ -391,12 +394,16 @@ pub async fn send_interrogation(
     common_address: u16,
     cot: Option<u8>,
 ) -> Result<(), String> {
-    let connections = state.connections.read().await;
-    let conn = connections
-        .get(&id)
-        .ok_or_else(|| format!("connection {} not found", id))?;
+    let conn = {
+        let connections = state.connections.read().await;
+        connections
+            .get(&id)
+            .map(|c| c.connection.clone())
+            .ok_or_else(|| format!("connection {} not found", id))?
+    };
 
-    conn.connection
+    let guard = conn.lock().await;
+    guard
         .send_interrogation_with_qoi(common_address, None, cot)
         .await
         .map_err(|e| format!("failed to send GI: {}", e))
@@ -409,12 +416,16 @@ pub async fn send_interrogation_deactivation(
     id: String,
     common_address: u16,
 ) -> Result<(), String> {
-    let connections = state.connections.read().await;
-    let conn = connections
-        .get(&id)
-        .ok_or_else(|| format!("connection {} not found", id))?;
+    let conn = {
+        let connections = state.connections.read().await;
+        connections
+            .get(&id)
+            .map(|c| c.connection.clone())
+            .ok_or_else(|| format!("connection {} not found", id))?
+    };
 
-    conn.connection
+    let guard = conn.lock().await;
+    guard
         .send_interrogation_deactivation(common_address)
         .await
         .map_err(|e| format!("failed to send GI deactivation: {}", e))
@@ -426,12 +437,16 @@ pub async fn send_clock_sync(
     id: String,
     common_address: u16,
 ) -> Result<(), String> {
-    let connections = state.connections.read().await;
-    let conn = connections
-        .get(&id)
-        .ok_or_else(|| format!("connection {} not found", id))?;
+    let conn = {
+        let connections = state.connections.read().await;
+        connections
+            .get(&id)
+            .map(|c| c.connection.clone())
+            .ok_or_else(|| format!("connection {} not found", id))?
+    };
 
-    conn.connection
+    let guard = conn.lock().await;
+    guard
         .send_clock_sync(common_address)
         .await
         .map_err(|e| format!("failed to send clock sync: {}", e))
@@ -444,12 +459,16 @@ pub async fn send_counter_read(
     common_address: u16,
     cot: Option<u8>,
 ) -> Result<(), String> {
-    let connections = state.connections.read().await;
-    let conn = connections
-        .get(&id)
-        .ok_or_else(|| format!("connection {} not found", id))?;
+    let conn = {
+        let connections = state.connections.read().await;
+        connections
+            .get(&id)
+            .map(|c| c.connection.clone())
+            .ok_or_else(|| format!("connection {} not found", id))?
+    };
 
-    conn.connection
+    let guard = conn.lock().await;
+    guard
         .send_counter_read_with_qcc(common_address, None, cot)
         .await
         .map_err(|e| format!("failed to send counter read: {}", e))
@@ -462,12 +481,16 @@ pub async fn send_counter_read_deactivation(
     id: String,
     common_address: u16,
 ) -> Result<(), String> {
-    let connections = state.connections.read().await;
-    let conn = connections
-        .get(&id)
-        .ok_or_else(|| format!("connection {} not found", id))?;
+    let conn = {
+        let connections = state.connections.read().await;
+        connections
+            .get(&id)
+            .map(|c| c.connection.clone())
+            .ok_or_else(|| format!("connection {} not found", id))?
+    };
 
-    conn.connection
+    let guard = conn.lock().await;
+    guard
         .send_counter_read_deactivation(common_address)
         .await
         .map_err(|e| format!("failed to send counter read deactivation: {}", e))
@@ -479,12 +502,16 @@ pub async fn send_broadcast_gi(
     id: String,
     cot: Option<u8>,
 ) -> Result<(), String> {
-    let connections = state.connections.read().await;
-    let conn = connections
-        .get(&id)
-        .ok_or_else(|| format!("connection {} not found", id))?;
-    let bcast = conn.connection.config().broadcast_address;
-    conn.connection
+    let conn = {
+        let connections = state.connections.read().await;
+        connections
+            .get(&id)
+            .map(|c| c.connection.clone())
+            .ok_or_else(|| format!("connection {} not found", id))?
+    };
+    let bcast = conn.lock().await.config().broadcast_address;
+    let guard = conn.lock().await;
+    guard
         .send_interrogation_with_qoi(bcast, None, cot)
         .await
         .map_err(|e| format!("failed to send broadcast GI: {}", e))
@@ -495,12 +522,16 @@ pub async fn send_broadcast_clock_sync(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
-    let connections = state.connections.read().await;
-    let conn = connections
-        .get(&id)
-        .ok_or_else(|| format!("connection {} not found", id))?;
-    let bcast = conn.connection.config().broadcast_address;
-    conn.connection
+    let conn = {
+        let connections = state.connections.read().await;
+        connections
+            .get(&id)
+            .map(|c| c.connection.clone())
+            .ok_or_else(|| format!("connection {} not found", id))?
+    };
+    let bcast = conn.lock().await.config().broadcast_address;
+    let guard = conn.lock().await;
+    guard
         .send_clock_sync(bcast)
         .await
         .map_err(|e| format!("failed to send broadcast clock sync: {}", e))
@@ -512,12 +543,16 @@ pub async fn send_broadcast_counter_read(
     id: String,
     cot: Option<u8>,
 ) -> Result<(), String> {
-    let connections = state.connections.read().await;
-    let conn = connections
-        .get(&id)
-        .ok_or_else(|| format!("connection {} not found", id))?;
-    let bcast = conn.connection.config().broadcast_address;
-    conn.connection
+    let conn = {
+        let connections = state.connections.read().await;
+        connections
+            .get(&id)
+            .map(|c| c.connection.clone())
+            .ok_or_else(|| format!("connection {} not found", id))?
+    };
+    let bcast = conn.lock().await.config().broadcast_address;
+    let guard = conn.lock().await;
+    guard
         .send_counter_read_with_qcc(bcast, None, cot)
         .await
         .map_err(|e| format!("failed to send broadcast counter read: {}", e))
@@ -529,12 +564,16 @@ pub async fn send_broadcast_gi_deactivation(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
-    let connections = state.connections.read().await;
-    let conn = connections
-        .get(&id)
-        .ok_or_else(|| format!("connection {} not found", id))?;
-    let bcast = conn.connection.config().broadcast_address;
-    conn.connection
+    let conn = {
+        let connections = state.connections.read().await;
+        connections
+            .get(&id)
+            .map(|c| c.connection.clone())
+            .ok_or_else(|| format!("connection {} not found", id))?
+    };
+    let bcast = conn.lock().await.config().broadcast_address;
+    let guard = conn.lock().await;
+    guard
         .send_interrogation_deactivation(bcast)
         .await
         .map_err(|e| format!("failed to send broadcast GI deactivation: {}", e))
@@ -546,12 +585,16 @@ pub async fn send_broadcast_counter_read_deactivation(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
-    let connections = state.connections.read().await;
-    let conn = connections
-        .get(&id)
-        .ok_or_else(|| format!("connection {} not found", id))?;
-    let bcast = conn.connection.config().broadcast_address;
-    conn.connection
+    let conn = {
+        let connections = state.connections.read().await;
+        connections
+            .get(&id)
+            .map(|c| c.connection.clone())
+            .ok_or_else(|| format!("connection {} not found", id))?
+    };
+    let bcast = conn.lock().await.config().broadcast_address;
+    let guard = conn.lock().await;
+    guard
         .send_counter_read_deactivation(bcast)
         .await
         .map_err(|e| format!("failed to send broadcast counter read deactivation: {}", e))
@@ -632,11 +675,14 @@ pub async fn send_control_command(
     request: ControlCommandRequest,
 ) -> Result<ControlResult, String> {
     let t0 = std::time::Instant::now();
-    let connections = state.connections.read().await;
     let t_lock = t0.elapsed();
-    let conn = connections
-        .get(&request.connection_id)
-        .ok_or_else(|| format!("connection {} not found", request.connection_id))?;
+    let conn = {
+        let connections = state.connections.read().await;
+        connections
+            .get(&request.connection_id)
+            .map(|c| c.connection.clone())
+            .ok_or_else(|| format!("connection {} not found", request.connection_id))?
+    };
 
     let mode = resolve_control_mode(request.control_mode.as_deref(), request.select);
     let ca = request.common_address;
@@ -660,34 +706,34 @@ pub async fn send_control_command(
         match request.command_type.as_str() {
             "single" => {
                 let value = parse_bool(&request.value)?;
-                conn.connection.send_single_command(ioa, value, sel, ca, qu, cot).await
+                conn.lock().await.send_single_command(ioa, value, sel, ca, qu, cot).await
                     .map_err(|e| format!("failed to send command: {}", e))?;
             }
             "double" => {
                 let value = request.value.parse::<u8>().map_err(|e| format!("{}", e))?;
-                conn.connection.send_double_command(ioa, value, sel, ca, qu, cot).await
+                conn.lock().await.send_double_command(ioa, value, sel, ca, qu, cot).await
                     .map_err(|e| format!("failed to send command: {}", e))?;
             }
             "step" => {
                 let value = request.value.parse::<u8>().map_err(|e| format!("{}", e))?;
-                conn.connection.send_step_command(ioa, value, sel, ca, qu, cot).await
+                conn.lock().await.send_step_command(ioa, value, sel, ca, qu, cot).await
                     .map_err(|e| format!("failed to send command: {}", e))?;
             }
             "setpoint_normalized" => {
                 // NVA 直传:value 为原始 16 位 NVA 整数;sel 透传 S/E 位(支持仅选择)。
                 let value = request.value.parse::<i16>().map_err(|e| format!("{}", e))?;
-                conn.connection.send_setpoint_normalized(ioa, value, sel, ca, qu, cot).await
+                conn.lock().await.send_setpoint_normalized(ioa, value, sel, ca, qu, cot).await
                     .map_err(|e| format!("failed to send command: {}", e))?;
             }
             "setpoint_scaled" => {
                 let value = request.value.parse::<i16>().map_err(|e| format!("{}", e))?;
-                conn.connection.send_setpoint_scaled(ioa, value, sel, ca, qu, cot).await
+                conn.lock().await.send_setpoint_scaled(ioa, value, sel, ca, qu, cot).await
                     .map_err(|e| format!("failed to send command: {}", e))?;
             }
             "setpoint_float" => {
                 let value = request.value.parse::<f32>().map_err(|e| format!("{}", e))?;
                 let t_send = std::time::Instant::now();
-                conn.connection.send_setpoint_float(ioa, value, sel, ca, qu, cot).await
+                conn.lock().await.send_setpoint_float(ioa, value, sel, ca, qu, cot).await
                     .map_err(|e| format!("failed to send command: {}", e))?;
                 eprintln!("[send_control_command] setpoint_float send_frame={}ms", t_send.elapsed().as_millis());
             }
@@ -698,7 +744,7 @@ pub async fn send_control_command(
                 let value = request.bitstring
                     .or_else(|| parse_u32_value(&request.value))
                     .ok_or_else(|| "bitstring 命令需要提供 32 位数值 (bitstring 字段或 value)".to_string())?;
-                conn.connection.send_bitstring_command(ioa, value, ca, cot).await
+                conn.lock().await.send_bitstring_command(ioa, value, ca, cot).await
                     .map_err(|e| format!("failed to send command: {}", e))?;
             }
             _ => return Err(format!("unknown command type: {}", request.command_type)),
@@ -725,7 +771,7 @@ pub async fn send_control_command(
                 kind: "single_command".to_string(),
                 payload: serde_json::json!({ "ioa": ioa, "val": value, "qu": qu, "cot": cot }),
             };
-            conn.connection.send_control_with_sbo_event(
+            conn.lock().await.send_control_with_sbo_event(
                 select_frame, execute_frame, ioa,
                 &format!("单点命令 IOA={} val={} QU={} COT={}", ioa, value, qu, cot),
                 FrameLabel::SingleCommand, ca, Some(event),
@@ -739,7 +785,7 @@ pub async fn send_control_command(
                 kind: "double_command".to_string(),
                 payload: serde_json::json!({ "ioa": ioa, "val": value, "qu": qu, "cot": cot }),
             };
-            conn.connection.send_control_with_sbo_event(
+            conn.lock().await.send_control_with_sbo_event(
                 select_frame, execute_frame, ioa,
                 &format!("双点命令 IOA={} val={} QU={} COT={}", ioa, value, qu, cot),
                 FrameLabel::DoubleCommand, ca, Some(event),
@@ -753,7 +799,7 @@ pub async fn send_control_command(
                 kind: "step_command".to_string(),
                 payload: serde_json::json!({ "ioa": ioa, "val": value, "qu": qu, "cot": cot }),
             };
-            conn.connection.send_control_with_sbo_event(
+            conn.lock().await.send_control_with_sbo_event(
                 select_frame, execute_frame, ioa,
                 &format!("步调节命令 IOA={} val={} QU={} COT={}", ioa, value, qu, cot),
                 FrameLabel::StepCommand, ca, Some(event),
@@ -767,7 +813,7 @@ pub async fn send_control_command(
                 kind: "setpoint_normalized".to_string(),
                 payload: serde_json::json!({ "ioa": ioa, "val": value, "ql": qu, "cot": cot }),
             };
-            conn.connection.send_control_with_sbo_event(
+            conn.lock().await.send_control_with_sbo_event(
                 select_frame, execute_frame, ioa,
                 &format!("归一化设定值 IOA={} val={} QL={} COT={}", ioa, value, qu, cot),
                 FrameLabel::SetpointNormalized, ca, Some(event),
@@ -781,7 +827,7 @@ pub async fn send_control_command(
                 kind: "setpoint_scaled".to_string(),
                 payload: serde_json::json!({ "ioa": ioa, "val": value, "ql": qu, "cot": cot }),
             };
-            conn.connection.send_control_with_sbo_event(
+            conn.lock().await.send_control_with_sbo_event(
                 select_frame, execute_frame, ioa,
                 &format!("标度化设定值 IOA={} val={} QL={} COT={}", ioa, value, qu, cot),
                 FrameLabel::SetpointScaled, ca, Some(event),
@@ -795,7 +841,7 @@ pub async fn send_control_command(
                 kind: "setpoint_float".to_string(),
                 payload: serde_json::json!({ "ioa": ioa, "val": value, "ql": qu, "cot": cot }),
             };
-            conn.connection.send_control_with_sbo_event(
+            conn.lock().await.send_control_with_sbo_event(
                 select_frame, execute_frame, ioa,
                 &format!("浮点设定值 IOA={} val={:.3} QL={} COT={}", ioa, value, qu, cot),
                 FrameLabel::SetpointFloat, ca, Some(event),
@@ -823,10 +869,13 @@ pub async fn send_raw_apdu(
     state: State<'_, AppState>,
     request: RawApduRequest,
 ) -> Result<RawSendResult, String> {
-    let connections = state.connections.read().await;
-    let conn = connections
-        .get(&request.connection_id)
-        .ok_or_else(|| format!("connection {} not found", request.connection_id))?;
+    let conn = {
+        let connections = state.connections.read().await;
+        connections
+            .get(&request.connection_id)
+            .map(|c| c.connection.clone())
+            .ok_or_else(|| format!("connection {} not found", request.connection_id))?
+    };
 
     let bytes = parse_hex_payload(&request.hex_payload)?;
     if bytes.len() < 6 {
@@ -850,7 +899,8 @@ pub async fn send_raw_apdu(
         ));
     }
 
-    conn.connection
+    let guard = conn.lock().await;
+    guard
         .send_raw_apdu(bytes.clone())
         .await
         .map_err(|e| format!("发送失败: {}", e))?;
@@ -999,11 +1049,15 @@ pub async fn clear_received_data(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
-    let connections = state.connections.read().await;
-    let conn = connections
-        .get(&id)
-        .ok_or_else(|| format!("connection {} not found", id))?;
-    let mut data = conn.connection.received_data.write().await;
+    let conn = {
+        let connections = state.connections.read().await;
+        connections
+            .get(&id)
+            .map(|c| c.connection.clone())
+            .ok_or_else(|| format!("connection {} not found", id))?
+    };
+    let guard = conn.lock().await;
+    let mut data = guard.received_data.write().await;
     *data = iec104sim_core::master::MasterReceivedData::new();
     Ok(())
 }
@@ -1013,12 +1067,16 @@ pub async fn get_received_data(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Vec<ReceivedDataPointInfo>, String> {
-    let connections = state.connections.read().await;
-    let conn = connections
-        .get(&id)
-        .ok_or_else(|| format!("connection {} not found", id))?;
+    let conn = {
+        let connections = state.connections.read().await;
+        connections
+            .get(&id)
+            .map(|c| c.connection.clone())
+            .ok_or_else(|| format!("connection {} not found", id))?
+    };
 
-    let data = conn.connection.received_data.read().await;
+    let guard = conn.lock().await;
+    let data = guard.received_data.read().await;
     let result: Vec<ReceivedDataPointInfo> = data
         .all_sorted()
         .iter()
@@ -1034,12 +1092,16 @@ pub async fn get_received_data_since(
     id: String,
     since_seq: u64,
 ) -> Result<IncrementalDataResponse, String> {
-    let connections = state.connections.read().await;
-    let conn = connections
-        .get(&id)
-        .ok_or_else(|| format!("connection {} not found", id))?;
+    let conn = {
+        let connections = state.connections.read().await;
+        connections
+            .get(&id)
+            .map(|c| c.connection.clone())
+            .ok_or_else(|| format!("connection {} not found", id))?
+    };
 
-    let data = conn.connection.received_data.read().await;
+    let guard = conn.lock().await;
+    let data = guard.received_data.read().await;
     let points: Vec<ReceivedDataPointInfo> = data
         .changed_since(since_seq)
         .iter()
@@ -1193,8 +1255,9 @@ pub async fn save_config(
         let connections = state.connections.read().await;
         let mut out = Vec::new();
         for (_id, cs) in connections.iter() {
-            let cfg = &cs.connection.config;
-            let data = cs.connection.received_data.read().await;
+            let guard = cs.connection.lock().await;
+            let cfg = &guard.config;
+            let data = guard.received_data.read().await;
             let snapshot: Vec<MasterSnapshotPoint> = data
                 .all_sorted()
                 .into_iter()
@@ -1285,7 +1348,8 @@ pub async fn load_config(
             let cs = connections
                 .get(&info.id)
                 .ok_or_else(|| format!("新建连接 {} 已不存在,无法注入快照", info.id))?;
-            let mut data = cs.connection.received_data.write().await;
+            let guard = cs.connection.lock().await;
+            let mut data = guard.received_data.write().await;
             for sp in conn.snapshot {
                 data.insert(sp.ca, sp.point);
             }
