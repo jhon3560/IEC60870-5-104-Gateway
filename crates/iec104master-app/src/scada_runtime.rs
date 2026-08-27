@@ -1210,19 +1210,59 @@ async fn link_supervisor(link: Arc<LinkRuntime>, station: Weak<StationRuntime>) 
         };
         // 数据陈旧判定: max(3×t3, 15s)。
         let degrade_timeout = std::time::Duration::from_secs((3 * params.t3.max(1)) as u64).max(std::time::Duration::from_secs(15));
-        let config = build_master_config(&cfg, &params);
 
         link.set_state(LinkState::Connecting, "连接中");
         emit_link_state(&link, &station, &station_id);
 
-        // 按协议构造驱动: 当前仅 iec104 已实现,其余返回「暂不支持」并停止链路
-        // (不无限重试不支持的协议)。
+        // 按协议构造驱动: iec104 / modbus_tcp / modbus_udp / modbus_rtu。
         let mut conn: Box<dyn ProtocolMaster + Send> = match cfg.protocol.as_str() {
             "iec104" => {
+                let config = build_master_config(&cfg, &params);
                 let c = MasterConnection::new(config);
                 c.set_configured_cas(vec![cfg.common_addr]);
                 let c = c.with_log_collector(link.log.clone());
                 Box::new(c)
+            }
+            "modbus_tcp" | "modbus_udp" | "modbus_rtu" => {
+                // 站的点表快照(Modbus 点表)。
+                let points: Vec<Point> = match station.upgrade() {
+                    Some(st) => st.point_table.read().unwrap().values().cloned().collect(),
+                    None => break,
+                };
+                let transport = if cfg.protocol == "modbus_rtu" {
+                    crate::modbus::master::TransportConfig::Rtu {
+                        path: cfg.ip.clone(),
+                        baud_rate: cfg.modbus_baud as u32,
+                        data_bits: cfg.modbus_data_bits as u8,
+                        stop_bits: cfg.modbus_stop_bits as u8,
+                        parity: cfg.modbus_parity.clone(),
+                    }
+                } else {
+                    let addr = match format!("{}:{}", cfg.ip, cfg.port).parse::<std::net::SocketAddr>() {
+                        Ok(a) => a,
+                        Err(e) => {
+                            link.set_state(LinkState::Failed, format!("地址解析失败: {e}"));
+                            emit_link_state(&link, &station, &station_id);
+                            link.stop_flag.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    };
+                    if cfg.protocol == "modbus_udp" {
+                        crate::modbus::master::TransportConfig::Udp { addr }
+                    } else {
+                        crate::modbus::master::TransportConfig::Tcp { addr }
+                    }
+                };
+                let m = crate::modbus::master::ModbusMaster::new(
+                    crate::modbus::master::ModbusConfig {
+                        transport,
+                        slave_id: cfg.modbus_slave_id as u8,
+                        poll_interval: std::time::Duration::from_secs(1),
+                        ca: cfg.common_addr,
+                        points,
+                    },
+                );
+                Box::new(m)
             }
             other => {
                 link.set_state(LinkState::Failed, format!("协议暂不支持: {other}"));
@@ -1690,6 +1730,11 @@ mod tests {
             accept_invalid_hostnames: false,
             tls_version: "auto".into(),
             protocol: "iec104".into(),
+            modbus_slave_id: 1,
+            modbus_baud: 9600,
+            modbus_data_bits: 8,
+            modbus_stop_bits: 1,
+            modbus_parity: "none".into(),
         }
     }
 
@@ -1991,5 +2036,116 @@ mod tests {
         assert_eq!(snap.get(&(5, "YX")).unwrap().category, "YX");
         assert_eq!(snap.get(&(5, "YC")).unwrap().category, "YC");
         assert_eq!(snap.get(&(5, "YC")).unwrap().value_num, 220.0);
+    }
+
+    /// 端到端: modbus_tcp 链路经 link_supervisor 接入 ModbusMaster,轮询寄存器进入快照。
+    #[tokio::test]
+    async fn e2e_modbus_tcp_link_polls_snapshot() {
+        use std::collections::HashMap;
+        use std::future::{ready, Ready};
+        use std::sync::Mutex as StdMutex;
+        use tokio::net::TcpListener;
+        use tokio_modbus::server::{self, Service};
+        use tokio_modbus::{ExceptionCode, Request, Response};
+
+        struct HoldingSvc {
+            regs: StdMutex<HashMap<u16, u16>>,
+        }
+        impl Service for HoldingSvc {
+            type Request = Request<'static>;
+            type Response = Response;
+            type Exception = ExceptionCode;
+            type Future = Ready<Result<Response, ExceptionCode>>;
+            fn call(&self, req: Self::Request) -> Self::Future {
+                match req {
+                    Request::ReadHoldingRegisters(addr, cnt) => {
+                        let g = self.regs.lock().unwrap();
+                        let v = (0..cnt).map(|i| *g.get(&(addr + i)).unwrap_or(&0)).collect();
+                        ready(Ok(Response::ReadHoldingRegisters(v)))
+                    }
+                    _ => ready(Err(ExceptionCode::IllegalFunction)),
+                }
+            }
+        }
+
+        // 1) 起内存 Modbus 从站: 保持寄存器 100 = 1234。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = server::tcp::Server::new(listener);
+        let mut regs = HashMap::new();
+        regs.insert(100, 1234);
+        let svc = Arc::new(HoldingSvc { regs: StdMutex::new(regs) });
+        let svc2 = svc.clone();
+        let on_connected = move |stream, addr| {
+            let svc = svc2.clone();
+            async move {
+                server::tcp::accept_tcp_connection(stream, addr, move |_a| Ok(Some(svc.clone())))
+            }
+        };
+        tokio::spawn(async move {
+            let _ = server.serve(&on_connected, |_| {}).await;
+        });
+
+        // 2) DB 建站 + 点表(holding_reg 点 100 → YC)。
+        let (db, station_id) = test_db();
+        let pt = Point {
+            id: 0,
+            station_id: station_id.clone(),
+            point_id: 100,
+            target_name: "有功".into(),
+            category: "YC".into(),
+            asdu_type_id: 13,
+            unit: "MW".into(),
+            scale: None,
+            offset: None,
+            invert: false,
+            range_lo: None,
+            range_hi: None,
+            modbus_area: "holding_reg".into(),
+            modbus_data_type: "u16".into(),
+            modbus_byte_order: "big".into(),
+        };
+        db.create_point(&pt).unwrap();
+
+        // 3) modbus_tcp 链路。
+        let mut l = test_link(&station_id, "L1", addr.port(), 100);
+        l.protocol = "modbus_tcp".into();
+        l.ip = "127.0.0.1".into();
+        l.modbus_slave_id = 1;
+        db.create_link(&l).unwrap();
+
+        // 4) StationRuntime + 灌点表 + 快速参数。
+        let st = Arc::new(StationRuntime::new(station_id.clone(), db.clone(), Weak::new()));
+        {
+            let mut table = st.point_table.write().unwrap();
+            for p in db.list_points(&station_id).unwrap() {
+                table.insert((p.point_id, family_of_category(&p.category)), p);
+            }
+        }
+        {
+            let mut pr = st.params.write().unwrap();
+            pr.t0 = 1;
+            pr.t3 = 20;
+        }
+
+        // 5) 启动链路(link_supervisor 按 modbus_tcp 构造 ModbusMaster,1s 轮询)。
+        st.start_link(l.clone());
+
+        // 6) 等轮询 → 快照有数据。
+        let mut got = false;
+        for _ in 0..40 {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            if st.snapshot.read().unwrap().len() > 0 {
+                got = true;
+                break;
+            }
+        }
+        assert!(got, "Modbus 轮询后快照应有数据");
+        // 工程值: 寄存器 1234 → ShortFloat 1234(无 scale/offset)。
+        let snap = st.snapshot.read().unwrap();
+        let ep = snap.get(&(100, "YC")).expect("快照应含点 100/YC");
+        assert_eq!(ep.value, "1234");
+
+        st.stop_all_links();
     }
 }

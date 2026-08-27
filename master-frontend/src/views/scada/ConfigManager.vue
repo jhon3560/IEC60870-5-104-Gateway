@@ -156,9 +156,10 @@
           <div class="f2">
             <div><label>链路编码</label><input v-model="dialog.linkId" class="inp w100" :disabled="!!dialog.id" /></div>
             <div><label>名称</label><input v-model="dialog.name" class="inp w100" /></div>
-            <div><label>IP</label><input v-model="dialog.ip" class="inp w100" /></div>
-            <div><label>端口</label><input v-model.number="dialog.port" class="inp w100" type="number" /></div>
-            <div><label>公共地址 CA</label><input v-model.number="dialog.commonAddr" class="inp w100" type="number" /></div>
+            <div><label>{{ dialog.protocol === 'modbus_rtu' ? '串口设备' : 'IP' }}</label><input v-model="dialog.ip" class="inp w100" :placeholder="dialog.protocol === 'modbus_rtu' ? '/dev/ttyUSB0' : '127.0.0.1'" /></div>
+            <div v-if="dialog.protocol !== 'modbus_rtu'"><label>端口</label><input v-model.number="dialog.port" class="inp w100" type="number" /></div>
+            <div v-if="dialog.protocol === 'iec104'"><label>公共地址 CA</label><input v-model.number="dialog.commonAddr" class="inp w100" type="number" /></div>
+            <div v-if="dialog.protocol.startsWith('modbus')"><label>从站号(Unit ID)</label><input v-model.number="dialog.modbusSlaveId" class="inp w100" type="number" /></div>
             <div>
               <label>角色</label>
               <ScSelect v-model="dialog.role" class="w100" :options="[{ value: 'primary', label: '主' }, { value: 'backup', label: '备' }, { value: 'bypass', label: '旁路' }]" />
@@ -168,20 +169,27 @@
               <ScSelect v-model="dialog.protocol" class="w100" :options="[
                 { value: 'iec104', label: 'IEC 104' },
                 { value: 'iec102', label: 'IEC 102(规划中)', disabled: true },
-                { value: 'modbus_tcp', label: 'Modbus TCP(规划中)', disabled: true },
-                { value: 'modbus_rtu', label: 'Modbus RTU(规划中)', disabled: true },
+                { value: 'modbus_tcp', label: 'Modbus TCP' },
+                { value: 'modbus_udp', label: 'Modbus UDP' },
+                { value: 'modbus_rtu', label: 'Modbus RTU' },
               ]" />
             </div>
+            <div v-if="dialog.protocol === 'modbus_rtu'"><label>波特率</label><input v-model.number="dialog.modbusBaud" class="inp w100" type="number" /></div>
+            <div v-if="dialog.protocol === 'modbus_rtu'"><label>数据位</label><ScSelect v-model="dialog.modbusDataBits" class="w100" :options="[{ value: 8, label: '8' }, { value: 7, label: '7' }]" /></div>
+            <div v-if="dialog.protocol === 'modbus_rtu'"><label>停止位</label><ScSelect v-model="dialog.modbusStopBits" class="w100" :options="[{ value: 1, label: '1' }, { value: 2, label: '2' }]" /></div>
+            <div v-if="dialog.protocol === 'modbus_rtu'"><label>校验</label><ScSelect v-model="dialog.modbusParity" class="w100" :options="[{ value: 'none', label: '无' }, { value: 'odd', label: '奇校验' }, { value: 'even', label: '偶校验' }]" /></div>
             <div><label>优先级(大者优先)</label><input v-model.number="dialog.priority" class="inp w100" type="number" /></div>
             <div><label>启用</label><ScSelect v-model="dialog.enabled" class="w100" :options="[{ value: true, label: '是' }, { value: false, label: '否' }]" /></div>
           </div>
-          <label class="chk"><input type="checkbox" v-model="dialog.useTls" /> 启用 TLS</label>
-          <template v-if="dialog.useTls">
-            <label>CA 证书 (PEM)</label><input v-model="dialog.caFile" class="inp w100" />
-            <label>客户端证书 (PEM, mTLS)</label><input v-model="dialog.certFile" class="inp w100" />
-            <label>客户端私钥 (PEM)</label><input v-model="dialog.keyFile" class="inp w100" />
-            <label class="chk"><input type="checkbox" v-model="dialog.acceptInvalidCerts" /> 接受无效证书(自签/过期)</label>
-            <label class="chk"><input type="checkbox" v-model="dialog.acceptInvalidHostnames" /> 接受主机名不匹配(现场证书 CN/SAN 为设备序列号时)</label>
+          <template v-if="dialog.protocol === 'iec104'">
+            <label class="chk"><input type="checkbox" v-model="dialog.useTls" /> 启用 TLS</label>
+            <template v-if="dialog.useTls">
+              <label>CA 证书 (PEM)</label><input v-model="dialog.caFile" class="inp w100" />
+              <label>客户端证书 (PEM, mTLS)</label><input v-model="dialog.certFile" class="inp w100" />
+              <label>客户端私钥 (PEM)</label><input v-model="dialog.keyFile" class="inp w100" />
+              <label class="chk"><input type="checkbox" v-model="dialog.acceptInvalidCerts" /> 接受无效证书(自签/过期)</label>
+              <label class="chk"><input type="checkbox" v-model="dialog.acceptInvalidHostnames" /> 接受主机名不匹配(现场证书 CN/SAN 为设备序列号时)</label>
+            </template>
           </template>
         </template>
         <template v-else-if="dialog.kind === 'point'">
@@ -193,6 +201,31 @@
               <ScSelect v-model="dialog.category" class="w100" :options="[{ value: 'YX', label: '遥信 YX' }, { value: 'YC', label: '遥测 YC' }, { value: 'SOE', label: 'SOE' }, { value: 'KWH', label: '电度 KWH' }]" />
             </div>
             <div><label>ASDU 类型 ID</label><input v-model.number="dialog.asduTypeId" class="inp w100" type="number" /></div>
+            <div v-if="isModbusStation">
+              <label>Modbus 区</label>
+              <ScSelect v-model="dialog.modbusArea" class="w100" :options="[
+                { value: 'coil', label: '线圈' },
+                { value: 'discrete', label: '离散输入' },
+                { value: 'input_reg', label: '输入寄存器' },
+                { value: 'holding_reg', label: '保持寄存器' },
+              ]" />
+            </div>
+            <div v-if="isModbusStation">
+              <label>数据类型</label>
+              <ScSelect v-model="dialog.modbusDataType" class="w100" :options="[
+                { value: 'u16', label: 'u16' }, { value: 'i16', label: 'i16' },
+                { value: 'u32', label: 'u32' }, { value: 'i32', label: 'i32' },
+                { value: 'f32', label: 'f32' },
+              ]" />
+            </div>
+            <div v-if="isModbusStation">
+              <label>字节序</label>
+              <ScSelect v-model="dialog.modbusByteOrder" class="w100" :options="[
+                { value: 'big', label: 'big(高字在前)' },
+                { value: 'little', label: 'little(低字在前)' },
+                { value: 'word_swap', label: 'word_swap(字交换)' },
+              ]" />
+            </div>
             <div><label title="纯显示标签,不影响数值与存库">单位</label><input v-model="dialog.unit" class="inp w100" /></div>
             <div><label title="工程值 = 原始值 × 比例 + 偏移。存库(SOE/时序)存的是工程值,留空=原样入库">比例 Scale</label><input v-model="dialog.scale" class="inp w100" type="number" step="any" /></div>
             <div><label title="工程值 = 原始值 × 比例 + 偏移。存库(SOE/时序)存的是工程值,留空=原样入库">偏移 Offset</label><input v-model="dialog.offset" class="inp w100" type="number" step="any" /></div>
@@ -225,6 +258,8 @@ const selPath = computed(() => (selectedStationId.value ? stationPath(selectedSt
 
 const selectedStationId = ref('')
 const links = ref<LinkConfig[]>([])
+/** 当前子站是否含 Modbus 链路(控制点表弹窗显示 Modbus 字段)。 */
+const isModbusStation = computed(() => links.value.some((l) => l.protocol?.startsWith('modbus')))
 const points = ref<PointConfig[]>([])
 const params = ref<StationParams | null>(null)
 const showBulk = ref(false)
@@ -345,6 +380,9 @@ function openLinkEdit(l?: LinkConfig) {
         useTls: l.useTls, caFile: l.caFile, certFile: l.certFile, keyFile: l.keyFile,
         acceptInvalidCerts: l.acceptInvalidCerts, acceptInvalidHostnames: l.acceptInvalidHostnames, tlsVersion: l.tlsVersion,
         protocol: l.protocol || 'iec104',
+        modbusSlaveId: l.modbusSlaveId ?? 1, modbusBaud: l.modbusBaud ?? 9600,
+        modbusDataBits: l.modbusDataBits ?? 8, modbusStopBits: l.modbusStopBits ?? 1,
+        modbusParity: l.modbusParity || 'none',
       }
     : {
         kind: 'link', title: '新建链路',
@@ -352,6 +390,7 @@ function openLinkEdit(l?: LinkConfig) {
         role: 'primary', priority: 100, enabled: true,
         useTls: false, caFile: '', certFile: '', keyFile: '', acceptInvalidCerts: false, acceptInvalidHostnames: false, tlsVersion: 'auto',
         protocol: 'iec104',
+        modbusSlaveId: 1, modbusBaud: 9600, modbusDataBits: 8, modbusStopBits: 1, modbusParity: 'none',
       }
 }
 async function deleteLink(l: LinkConfig) {
@@ -372,11 +411,14 @@ function openPointEdit(p?: PointConfig) {
         kind: 'point', title: `编辑测点 ${p.pointId}`, id: p.id,
         pointId: p.pointId, targetName: p.targetName, category: p.category,
         asduTypeId: p.asduTypeId, unit: p.unit, scale: p.scale, offset: p.offset, invert: p.invert,
+        modbusArea: p.modbusArea || 'holding_reg', modbusDataType: p.modbusDataType || 'u16',
+        modbusByteOrder: p.modbusByteOrder || 'big',
       }
     : {
         kind: 'point', title: '新建测点',
         pointId: 0, targetName: '', category: 'YC', asduTypeId: 13, unit: '',
         scale: null, offset: null, invert: false,
+        modbusArea: 'holding_reg', modbusDataType: 'u16', modbusByteOrder: 'big',
       }
 }
 async function deletePoint(p: PointConfig) {
@@ -539,6 +581,9 @@ async function submitDialog() {
         useTls: d.useTls, caFile: d.caFile, certFile: d.certFile, keyFile: d.keyFile,
         acceptInvalidCerts: d.acceptInvalidCerts, acceptInvalidHostnames: d.acceptInvalidHostnames, tlsVersion: d.tlsVersion,
         protocol: d.protocol || 'iec104',
+        modbusSlaveId: d.modbusSlaveId ?? 1, modbusBaud: d.modbusBaud ?? 9600,
+        modbusDataBits: d.modbusDataBits ?? 8, modbusStopBits: d.modbusStopBits ?? 1,
+        modbusParity: d.modbusParity || 'none',
       }
       if (d.id) await api.updateLink(args, d.id)
       else await api.createLink(args)
@@ -549,6 +594,8 @@ async function submitDialog() {
         pointId: d.pointId, targetName: d.targetName, category: d.category,
         asduTypeId: d.asduTypeId, unit: d.unit, scale: d.scale, offset: d.offset, invert: d.invert,
         rangeLo: null, rangeHi: null,
+        modbusArea: d.modbusArea || '', modbusDataType: d.modbusDataType || '',
+        modbusByteOrder: d.modbusByteOrder || 'big',
       }
       if (d.id) await api.updatePoint(args, d.id)
       else await api.createPoint(args)

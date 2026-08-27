@@ -81,6 +81,17 @@ pub struct Link {
     /// 接受与主机名不匹配的证书(现场证书 CN/SAN 为设备序列号时开启)。
     pub accept_invalid_hostnames: bool,
     pub tls_version: String,
+    // Modbus 参数
+    /// Modbus 从站号(unit id)。
+    pub modbus_slave_id: i32,
+    /// Modbus RTU 串口波特率。
+    pub modbus_baud: i32,
+    /// Modbus RTU 数据位(5..8)。
+    pub modbus_data_bits: i32,
+    /// Modbus RTU 停止位(1/2)。
+    pub modbus_stop_bits: i32,
+    /// Modbus RTU 校验(none/odd/even)。
+    pub modbus_parity: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,7 +161,7 @@ pub struct SoeRecord {
 // 数据库
 // ---------------------------------------------------------------------------
 
-const SCHEMA_VERSION: i32 = 10;
+const SCHEMA_VERSION: i32 = 11;
 
 pub struct Database {
     pub conn: Mutex<Connection>,
@@ -407,6 +418,33 @@ impl Database {
             }
             conn.execute_batch("PRAGMA user_version = 10;")?;
         }
+        // v10 → v11: links 增加 Modbus 串口/从站参数五列。
+        // 幂等: 逐列探测,已存在则跳过 ALTER。
+        {
+            let cols = [
+                ("modbus_slave_id", "INTEGER NOT NULL DEFAULT 1"),
+                ("modbus_baud", "INTEGER NOT NULL DEFAULT 9600"),
+                ("modbus_data_bits", "INTEGER NOT NULL DEFAULT 8"),
+                ("modbus_stop_bits", "INTEGER NOT NULL DEFAULT 1"),
+                ("modbus_parity", "TEXT NOT NULL DEFAULT 'none'"),
+            ];
+            for (name, ddl) in cols {
+                let mut has_col = false;
+                let mut stmt = conn.prepare("PRAGMA table_info(links)")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                for n in rows.flatten() {
+                    if n == name {
+                        has_col = true;
+                    }
+                }
+                if !has_col {
+                    conn.execute_batch(&format!(
+                        "ALTER TABLE links ADD COLUMN {name} {ddl};",
+                    ))?;
+                }
+            }
+            conn.execute_batch("PRAGMA user_version = 11;")?;
+        }
         Ok(())
     }
 
@@ -599,7 +637,7 @@ impl Database {
         let conn = self.conn.lock()?;
         let mut stmt = conn.prepare(
             "SELECT id, station_id, link_id, name, ip, port, common_addr, role, priority, enabled, \
-             use_tls, ca_file, cert_file, key_file, accept_invalid_certs, accept_invalid_hostnames, tls_version, protocol \
+             use_tls, ca_file, cert_file, key_file, accept_invalid_certs, accept_invalid_hostnames, tls_version, protocol, modbus_slave_id, modbus_baud, modbus_data_bits, modbus_stop_bits, modbus_parity \
              FROM links WHERE station_id=?1 ORDER BY priority DESC, id",
         )?;
         let rows = stmt.query_map(params![station_id], |row| {
@@ -622,6 +660,11 @@ impl Database {
                 accept_invalid_hostnames: row.get::<_, i32>(15)? != 0,
                 tls_version: row.get(16)?,
                 protocol: row.get(17)?,
+                modbus_slave_id: row.get(18)?,
+                modbus_baud: row.get(19)?,
+                modbus_data_bits: row.get(20)?,
+                modbus_stop_bits: row.get(21)?,
+                modbus_parity: row.get(22)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -631,7 +674,7 @@ impl Database {
         let conn = self.conn.lock()?;
         conn.query_row(
             "SELECT id, station_id, link_id, name, ip, port, common_addr, role, priority, enabled, \
-             use_tls, ca_file, cert_file, key_file, accept_invalid_certs, accept_invalid_hostnames, tls_version, protocol \
+             use_tls, ca_file, cert_file, key_file, accept_invalid_certs, accept_invalid_hostnames, tls_version, protocol, modbus_slave_id, modbus_baud, modbus_data_bits, modbus_stop_bits, modbus_parity \
              FROM links WHERE id=?1",
             params![link_id_db],
             |row| {
@@ -654,6 +697,11 @@ impl Database {
                     accept_invalid_hostnames: row.get::<_, i32>(15)? != 0,
                     tls_version: row.get(16)?,
                     protocol: row.get(17)?,
+                    modbus_slave_id: row.get(18)?,
+                    modbus_baud: row.get(19)?,
+                    modbus_data_bits: row.get(20)?,
+                    modbus_stop_bits: row.get(21)?,
+                    modbus_parity: row.get(22)?,
                 })
             },
         )
@@ -665,13 +713,15 @@ impl Database {
         let conn = self.conn.lock()?;
         conn.execute(
             "INSERT INTO links (station_id, link_id, name, ip, port, common_addr, role, priority, enabled, \
-             use_tls, ca_file, cert_file, key_file, accept_invalid_certs, accept_invalid_hostnames, tls_version, protocol) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+             use_tls, ca_file, cert_file, key_file, accept_invalid_certs, accept_invalid_hostnames, tls_version, protocol, \
+             modbus_slave_id, modbus_baud, modbus_data_bits, modbus_stop_bits, modbus_parity) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
             params![
                 link.station_id, link.link_id, link.name, link.ip, link.port, link.common_addr,
                 link.role, link.priority, link.enabled as i32,
                 link.use_tls as i32, link.ca_file, link.cert_file, link.key_file,
                 link.accept_invalid_certs as i32, link.accept_invalid_hostnames as i32, link.tls_version, link.protocol,
+                link.modbus_slave_id, link.modbus_baud, link.modbus_data_bits, link.modbus_stop_bits, link.modbus_parity,
             ],
         )?;
         let id = conn.last_insert_rowid();
@@ -682,12 +732,14 @@ impl Database {
         let n = self.conn.lock()?.execute(
             "UPDATE links SET link_id=?1, name=?2, ip=?3, port=?4, common_addr=?5, role=?6, \
              priority=?7, enabled=?8, use_tls=?9, ca_file=?10, cert_file=?11, key_file=?12, \
-             accept_invalid_certs=?13, accept_invalid_hostnames=?14, tls_version=?15, protocol=?16 WHERE id=?17",
+             accept_invalid_certs=?13, accept_invalid_hostnames=?14, tls_version=?15, protocol=?16, \
+             modbus_slave_id=?17, modbus_baud=?18, modbus_data_bits=?19, modbus_stop_bits=?20, modbus_parity=?21 WHERE id=?22",
             params![
                 link.link_id, link.name, link.ip, link.port, link.common_addr,
                 link.role, link.priority, link.enabled as i32,
                 link.use_tls as i32, link.ca_file, link.cert_file, link.key_file,
-                link.accept_invalid_certs as i32, link.accept_invalid_hostnames as i32, link.tls_version, link.protocol, link.id,
+                link.accept_invalid_certs as i32, link.accept_invalid_hostnames as i32, link.tls_version, link.protocol,
+                link.modbus_slave_id, link.modbus_baud, link.modbus_data_bits, link.modbus_stop_bits, link.modbus_parity, link.id,
             ],
         )?;
         if n == 0 { return Err(ScadaError::NotFound(format!("链路 {}", link.id))); }
@@ -1007,6 +1059,11 @@ mod tests {
             accept_invalid_hostnames: false,
             tls_version: "auto".into(),
             protocol: "iec104".into(),
+            modbus_slave_id: 1,
+            modbus_baud: 9600,
+            modbus_data_bits: 8,
+            modbus_stop_bits: 1,
+            modbus_parity: "none".into(),
         }
     }
 
@@ -1162,7 +1219,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 10, "重跑迁移后 user_version 应为 10(当前 SCHEMA_VERSION)");
+        assert_eq!(ver, 11, "重跑迁移后 user_version 应为 11(当前 SCHEMA_VERSION)");
         // category 列仍可正常写入/查询。
         let g = db.create_group("g", None).unwrap();
         let s = db.create_station(g.id, "RTU001", "a").unwrap();
@@ -1201,7 +1258,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 10, "重跑迁移后 user_version 应为 10");
+        assert_eq!(ver, 11, "重跑迁移后 user_version 应为 11");
         // protocol 列可读写,默认 'iec104'。
         let g = db.create_group("g", None).unwrap();
         let s = db.create_station(g.id, "RTU001", "a").unwrap();
@@ -1233,7 +1290,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 10, "重跑迁移后 user_version 应为 10");
+        assert_eq!(ver, 11, "重跑迁移后 user_version 应为 11");
         let g = db.create_group("g", None).unwrap();
         let s = db.create_station(g.id, "RTU001", "a").unwrap();
         let mut p = sample_point(&s.station_id, 1);
@@ -1250,6 +1307,41 @@ mod tests {
         assert_eq!(got[0].modbus_area, "holding_reg");
         assert_eq!(got[0].modbus_data_type, "f32");
         assert_eq!(got[0].modbus_byte_order, "word_swap");
+    }
+
+    /// v10→v11 迁移幂等性: 模拟「modbus 五列已 ALTER 但 user_version 未落盘」后重跑,
+    /// 不应因 duplicate column 报错,且五列正常读写(默认值)。
+    #[test]
+    fn migrate_v10_to_v11_is_idempotent() {
+        let db = Database::open_in_memory().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch("PRAGMA user_version = 10;").unwrap();
+        }
+        db.migrate().unwrap();
+        let ver: i32 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 11, "重跑迁移后 user_version 应为 11");
+        let g = db.create_group("g", None).unwrap();
+        let s = db.create_station(g.id, "RTU001", "a").unwrap();
+        let mut l = sample_link(&s.station_id, "L1");
+        assert_eq!(l.modbus_slave_id, 1);
+        assert_eq!(l.modbus_baud, 9600);
+        assert_eq!(l.modbus_parity, "none");
+        db.create_link(&l).unwrap();
+        l.id = db.list_links(&s.station_id).unwrap()[0].id;
+        l.modbus_slave_id = 7;
+        l.modbus_baud = 115200;
+        l.modbus_parity = "even".into();
+        db.update_link(&l).unwrap();
+        let got = db.list_links(&s.station_id).unwrap();
+        assert_eq!(got[0].modbus_slave_id, 7);
+        assert_eq!(got[0].modbus_baud, 115200);
+        assert_eq!(got[0].modbus_parity, "even");
     }
 
     #[test]

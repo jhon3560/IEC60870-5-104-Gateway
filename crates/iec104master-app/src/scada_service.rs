@@ -112,10 +112,41 @@ pub struct LinkArgs {
     /// 链路协议(iec104 | iec102 | modbus_tcp | modbus_rtu),默认 iec104。
     #[serde(default = "default_protocol")]
     pub protocol: String,
+    /// Modbus 从站号(unit id)。
+    #[serde(default = "default_one")]
+    pub modbus_slave_id: i32,
+    /// Modbus RTU 串口波特率。
+    #[serde(default = "default_9600")]
+    pub modbus_baud: i32,
+    /// Modbus RTU 数据位(5..8)。
+    #[serde(default = "default_8")]
+    pub modbus_data_bits: i32,
+    /// Modbus RTU 停止位(1/2)。
+    #[serde(default = "default_one")]
+    pub modbus_stop_bits: i32,
+    /// Modbus RTU 校验(none/odd/even)。
+    #[serde(default = "default_parity")]
+    pub modbus_parity: String,
 }
 
 fn default_protocol() -> String {
     "iec104".to_string()
+}
+
+fn default_one() -> i32 {
+    1
+}
+
+fn default_9600() -> i32 {
+    9600
+}
+
+fn default_8() -> i32 {
+    8
+}
+
+fn default_parity() -> String {
+    "none".to_string()
 }
 
 impl LinkArgs {
@@ -139,6 +170,11 @@ impl LinkArgs {
             accept_invalid_hostnames: self.accept_invalid_hostnames,
             tls_version: self.tls_version.clone(),
             protocol: self.protocol.clone(),
+            modbus_slave_id: self.modbus_slave_id,
+            modbus_baud: self.modbus_baud,
+            modbus_data_bits: self.modbus_data_bits,
+            modbus_stop_bits: self.modbus_stop_bits,
+            modbus_parity: self.modbus_parity.clone(),
         }
     }
 }

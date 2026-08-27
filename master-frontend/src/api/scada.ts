@@ -186,6 +186,16 @@ export interface LinkConfig {
   tlsVersion: string
   /** 链路协议(iec104 | iec102 | modbus_tcp | modbus_rtu)。 */
   protocol: string
+  /** Modbus 从站号(unit id)。 */
+  modbusSlaveId: number
+  /** Modbus RTU 串口波特率。 */
+  modbusBaud: number
+  /** Modbus RTU 数据位(5..8)。 */
+  modbusDataBits: number
+  /** Modbus RTU 停止位(1/2)。 */
+  modbusStopBits: number
+  /** Modbus RTU 校验(none/odd/even)。 */
+  modbusParity: string
 }
 
 export interface LinkArgs {
@@ -207,6 +217,11 @@ export interface LinkArgs {
   tlsVersion: string
   /** 链路协议(默认 iec104)。 */
   protocol?: string
+  modbusSlaveId?: number
+  modbusBaud?: number
+  modbusDataBits?: number
+  modbusStopBits?: number
+  modbusParity?: string
 }
 
 export interface PointConfig {
