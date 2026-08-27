@@ -115,6 +115,8 @@ pub struct EngineeredPoint {
     pub quality_bad: bool,
     pub timestamp: Option<String>,
     pub link_id: String,
+    /// 链路协议(iec104 | iec102 | modbus_tcp | modbus_rtu | modbus_udp)。
+    pub protocol: String,
     // ---- 协议保真度元数据(仅对应类型存在,转发第三方用) ----
     /// 步位置 transient 位(VTI bit7)。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -728,7 +730,7 @@ impl StationRuntime {
     }
 
     /// 数据分发(仅活跃链路的数据进入快照/SOE)。
-    pub fn dispatch(&self, link_id: &str, points: &[(u16, DataPoint)]) {
+    pub fn dispatch(&self, link_id: &str, points: &[(u16, DataPoint)], protocol: &str) {
         let mgr = self.mgr.upgrade();
         let active = self.active_link.read().unwrap().clone();
         if active.as_deref() != Some(link_id) {
@@ -758,7 +760,7 @@ impl StationRuntime {
                 }
                 continue;
             };
-            let new = engineer(dp, pt, link_id);
+            let new = engineer(dp, pt, link_id, protocol);
             let old = snap.get(&key).cloned();
 
             // SOE 检测: YX/SOE 类点值变化。
@@ -778,6 +780,7 @@ impl StationRuntime {
                             new_value: new.value.clone(),
                             quality: new.quality.clone(),
                             source_link: link_id.to_string(),
+                            protocol: protocol.to_string(),
                         };
                         soe_new.push(rec);
                     }
@@ -794,6 +797,7 @@ impl StationRuntime {
                         new_value: new.value.clone(),
                         quality: new.quality.clone(),
                         source_link: link_id.to_string(),
+                        protocol: protocol.to_string(),
                     };
                     soe_new.push(rec);
                 }
@@ -1401,7 +1405,7 @@ async fn link_supervisor(link: Arc<LinkRuntime>, station: Weak<StationRuntime>) 
                         link.stats.write().unwrap().rx_points += got.len() as u64;
                         *link.last_data_at.write().unwrap() = Some(std::time::Instant::now());
                         if let Some(st) = station.upgrade() {
-                            st.dispatch(&cfg.link_id, &got);
+                            st.dispatch(&cfg.link_id, &got, &cfg.protocol);
                         }
                     }
 
@@ -1526,6 +1530,7 @@ fn placeholder_point(pt: &Point) -> EngineeredPoint {
         quality_bad: false,
         timestamp: None,
         link_id: String::new(),
+        protocol: String::new(),
         transient: None,
         counter_carry: None,
         counter_sequence: None,
@@ -1533,7 +1538,7 @@ fn placeholder_point(pt: &Point) -> EngineeredPoint {
     }
 }
 
-fn engineer(dp: &DataPoint, pt: &Point, link_id: &str) -> EngineeredPoint {
+fn engineer(dp: &DataPoint, pt: &Point, link_id: &str, protocol: &str) -> EngineeredPoint {
     let (mut v, raw) = raw_value(dp);
     if pt.invert && matches!(dp.value, DataPointValue::SinglePoint { .. }) {
         v = if v > 0.0 { 0.0 } else { 1.0 };
@@ -1573,6 +1578,7 @@ fn engineer(dp: &DataPoint, pt: &Point, link_id: &str) -> EngineeredPoint {
         quality_bad,
         timestamp: ts,
         link_id: link_id.to_string(),
+        protocol: protocol.to_string(),
         transient,
         counter_carry,
         counter_sequence,
@@ -1835,7 +1841,7 @@ mod tests {
             update_seq: 0,
             test: false,
         };
-        let e = engineer(&dp, &pt, "L1");
+        let e = engineer(&dp, &pt, "L1", "iec104");
         assert_eq!(e.value, "60"); // 100*0.5+10
         assert_eq!(e.quality, "OK");
         assert!(!e.quality_bad);
@@ -1867,7 +1873,7 @@ mod tests {
             update_seq: 0,
             test: false,
         };
-        let e = engineer(&dp_yx, &pt_yx, "L1");
+        let e = engineer(&dp_yx, &pt_yx, "L1", "iec104");
         assert_eq!(e.value, "0");
         assert_eq!(e.raw, "1");
     }
@@ -2031,10 +2037,10 @@ mod tests {
             test: false,
         };
         // L2 的数据(非活跃)→ 丢弃。
-        st.dispatch("L2", &[(1, dp.clone())]);
+        st.dispatch("L2", &[(1, dp.clone())], "iec104");
         assert!(st.snapshot.read().unwrap().is_empty());
         // L1 的数据(活跃)→ 进入快照。
-        st.dispatch("L1", &[(1, dp)]);
+        st.dispatch("L1", &[(1, dp)], "iec104");
         assert_eq!(st.snapshot.read().unwrap().len(), 1);
     }
 
@@ -2081,7 +2087,7 @@ mod tests {
         };
         let dp_yx = mk(AsduTypeId::MSpNa1, DataPointValue::SinglePoint { value: true });
         let dp_yc = mk(AsduTypeId::MMeNc1, DataPointValue::ShortFloat { value: 220.0 });
-        st.dispatch("L1", &[(1, dp_yx), (1, dp_yc)]);
+        st.dispatch("L1", &[(1, dp_yx), (1, dp_yc)], "iec104");
 
         let snap = st.snapshot.read().unwrap();
         assert_eq!(snap.len(), 2, "同号 YX/YC 应各自入快照");

@@ -372,6 +372,7 @@ mod tests {
             quality_bad: false,
             timestamp: None,
             link_id: "L1".into(),
+            protocol: "iec104".into(),
             transient: None,
             counter_carry: None,
             counter_sequence: None,

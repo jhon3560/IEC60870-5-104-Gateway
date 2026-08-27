@@ -71,7 +71,7 @@
 
 ## 七、当前状态
 
-# STATUS: REVIEW_PASSED
+# STATUS: WAITING_REVIEW
 
 OPC UA + MQTT 目标四步全部完成并审计通过:
 - OPC UA 步骤1(南向采集,复用 rust-opcua,独立线程+mpsc桥接)+ 步骤2(send_control Write 遥控);

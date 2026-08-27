@@ -383,31 +383,37 @@ fn point_line(station_id: &str, p: &EngineeredPoint, ts_ms: i64) -> Option<Strin
         "scada_yx" | "scada_kwh" => format!("{}i", v.round() as i64),
         _ => format!("{v}"),
     };
+    // 空 tag 值用 "-" 占位(保持 tag 数量稳定,便于查询);含逗号/等号/空格转义。
+    let nil = |s: &str| if s.is_empty() { "-".to_string() } else { escape_tag(s) };
     Some(format!(
-        "{},station_id={},point_id={} value={},raw=\"{}\",quality=\"{}\",name=\"{}\",category=\"{}\" {}",
+        "{},station_id={},point_id={},protocol={},link_id={},name={},unit={} value={},raw=\"{}\",quality=\"{}\" {}",
         measurement,
         escape_tag(station_id),
         p.point_id,
+        nil(&p.protocol),
+        nil(&p.link_id),
+        nil(&p.name),
+        nil(&p.unit),
         value_field,
         escape_field_str(&p.raw),
         escape_field_str(&p.quality),
-        escape_field_str(&p.name),
-        escape_field_str(&p.category),
         ts_ms,
     ))
 }
 
 fn soe_line(station_id: &str, r: &SoeRecord, ts_ms: i64) -> Option<String> {
+    // 空 tag 值用 "-" 占位;含逗号/等号/空格转义。name 用 target_name。
+    let nil = |s: &str| if s.is_empty() { "-".to_string() } else { escape_tag(s) };
     Some(format!(
-        "scada_soe,station_id={},point_id={},source_link={} old_value=\"{}\",new_value=\"{}\",quality=\"{}\",name=\"{}\",category=\"{}\" {}",
+        "scada_soe,station_id={},point_id={},source_link={},protocol={},name={} old_value=\"{}\",new_value=\"{}\",quality=\"{}\" {}",
         escape_tag(station_id),
         r.point_id,
         escape_tag(&r.source_link),
+        nil(&r.protocol),
+        nil(&r.target_name),
         escape_field_str(&r.old_value),
         escape_field_str(&r.new_value),
         escape_field_str(&r.quality),
-        escape_field_str(&r.target_name),
-        escape_field_str(&r.category),
         ts_ms,
     ))
 }
@@ -437,6 +443,7 @@ mod tests {
             quality_bad: false,
             timestamp: None,
             link_id: "L1".into(),
+            protocol: "iec104".into(),
             transient: None,
             counter_carry: None,
             counter_sequence: None,
@@ -449,7 +456,7 @@ mod tests {
         let l = point_line("RTU001", &sample_point(), 1752300000000).unwrap();
         assert_eq!(
             l,
-            "scada_yc,station_id=RTU001,point_id=1 value=50,raw=\"100.000\",quality=\"OK\",name=\"有功功率\",category=\"YC\" 1752300000000"
+            "scada_yc,station_id=RTU001,point_id=1,protocol=iec104,link_id=L1,name=有功功率,unit=MW value=50,raw=\"100.000\",quality=\"OK\" 1752300000000"
         );
     }
 
@@ -489,7 +496,36 @@ mod tests {
         let mut p = sample_point();
         p.point_id = 7;
         let l = point_line("ST,1=2", &p, 1).unwrap();
-        assert!(l.starts_with("scada_yc,station_id=ST\\,1\\=2,point_id=7 "), "got {l}");
+        assert!(l.starts_with("scada_yc,station_id=ST\\,1\\=2,point_id=7,protocol=iec104"), "got {l}");
+    }
+
+    /// 行协议 tag 转义: 中文点名含逗号/空格,protocol/link_id/name/unit 均作 tag 转义。
+    #[test]
+    fn point_line_tag_name_protocol_escaping() {
+        let mut p = sample_point();
+        p.name = "有功,功率 主".into();
+        p.protocol = "iec104".into();
+        p.link_id = "L1".into();
+        p.unit = "MW".into();
+        let l = point_line("RTU001", &p, 1752300000000).unwrap();
+        // 含逗号 / 空格的 name 转义为 tag;protocol/link_id/unit 作 tag 照常输出。
+        assert!(l.starts_with(
+            "scada_yc,station_id=RTU001,point_id=1,protocol=iec104,link_id=L1,name=有功\\,功率\\ 主,unit=MW "
+        ), "got {l}");
+    }
+
+    /// 空 tag 值用 "-" 占位,避免出现空 tag 值。
+    #[test]
+    fn point_line_empty_tag_values_placeholder() {
+        let mut p = sample_point();
+        p.protocol = String::new();
+        p.link_id = String::new();
+        p.name = String::new();
+        p.unit = String::new();
+        let l = point_line("RTU001", &p, 1).unwrap();
+        assert!(l.starts_with(
+            "scada_yc,station_id=RTU001,point_id=1,protocol=-,link_id=-,name=-,unit=- "
+        ), "got {l}");
     }
 
     #[test]
@@ -513,11 +549,12 @@ mod tests {
             new_value: "1".into(),
             quality: "OK".into(),
             source_link: "L1".into(),
+            protocol: "iec104".into(),
         };
         let l = soe_line("RTU001", &rec, 1752300000123).unwrap();
         assert_eq!(
             l,
-            "scada_soe,station_id=RTU001,point_id=1,source_link=L1 old_value=\"0\",new_value=\"1\",quality=\"OK\",name=\"断路器\",category=\"YX\" 1752300000123"
+            "scada_soe,station_id=RTU001,point_id=1,source_link=L1,protocol=iec104,name=断路器 old_value=\"0\",new_value=\"1\",quality=\"OK\" 1752300000123"
         );
     }
 
@@ -606,7 +643,7 @@ mod tests {
 
         assert!(req.starts_with("POST /write?db=scada&precision=ms HTTP/1.1"), "got {req}");
         assert!(req.contains("Authorization: Basic YWRtaW46c2VjcmV0"), "got {req}");
-        assert!(req.contains("scada_yc,station_id=RTU001,point_id=1 value=50,"), "got {req}");
+        assert!(req.contains("scada_yc,station_id=RTU001,point_id=1,protocol=iec104,link_id=L1,name=有功功率,unit=MW value=50,"), "got {req}");
 
         let stats = sink.stats();
         assert_eq!(stats.ok_batches, 1);

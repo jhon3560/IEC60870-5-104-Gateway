@@ -319,6 +319,8 @@ export interface EngineeredPoint {
   qualityBad: boolean
   timestamp: string | null
   linkId: string
+  /** 链路协议(iec104/iec102/modbus_tcp/modbus_rtu/modbus_udp)。 */
+  protocol: string
   // 协议保真度元数据(仅对应类型存在)
   transient?: boolean | null
   counterCarry?: boolean | null
@@ -338,6 +340,8 @@ export interface SoeRecord {
   newValue: string
   quality: string
   sourceLink: string
+  /** 链路协议(iec104/iec102/modbus_tcp/modbus_rtu/modbus_udp)。 */
+  protocol?: string
 }
 
 export interface StationDetail {

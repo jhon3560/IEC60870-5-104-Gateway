@@ -47,4 +47,19 @@ scada_yc,station_id=RTU001,point_id=1,protocol=iec104,link_id=L1,name=有功功�
 
 ## pi 修复记录(pi 填写)
 
-(待 pi 填写)
+- 提交: `refactor(storage): 步骤1 行协议 tag/field 修正(protocol 溯源)`,单提交合入 main。
+- 变更文件: `crates/iec104master-app/src/scada_runtime.rs`、`scada_db.rs`、`scada_influx.rs`、`scada_mqtt.rs`、`master-frontend/src/api/scada.ts`。
+
+### 修复内容
+
+1. **EngineeredPoint 补 protocol**: 新增 `pub protocol: String`;`engineer()` / `dispatch()` / `placeholder_point()` 增加 protocol 参数并填充;`dispatch` 从 link 的 `cfg.protocol` 传入;`scada_influx.rs`/`scada_mqtt.rs` 的 `sample_point()` 测试构造补 `protocol`。
+2. **SoeRecord 补 protocol**: 新增 `pub protocol: String`;dispatch 的 SOE 事件构造填入;`soe_archive` 表加 `protocol` 列(SCHEMA_VERSION 11→12,幂等 ALTER),insert/query/soe_from_row 同步。
+3. **行协议编码修正**: `point_line` 的 tag 增加 `protocol`/`link_id`/`name`/`unit`(escape_tag,空值用 `-` 占位),`category` 从 field 移除(measurement 已隐含),`value`/`raw`/`quality` 保持 field;`soe_line` 的 tag 增加 `protocol`/`name`(用 target_name),移除 `category` field。
+4. **前端类型**: `master-frontend/src/api/scada.ts` 的 `EngineeredPoint`(必填)与 `SoeRecord`(可选)补 `protocol`。
+
+### 验证
+
+- `cargo test -p iec104master-app` → 71 passed / 0 failed。
+- `cargo test --workspace` → 全绿(104/102/Modbus/OPCUA/MQTT 无回归)。
+- `cd master-frontend && npx vue-tsc -b` → EXIT 0;`npm test` → 14 文件 / 73 用例全绿。
+- 新增单测: `point_line_tag_name_protocol_escaping`(中文点名含逗号/空格转义)、`point_line_empty_tag_values_placeholder`(空值用 `-`)。

@@ -155,13 +155,15 @@ pub struct SoeRecord {
     pub new_value: String,
     pub quality: String,
     pub source_link: String,
+    /// 链路协议(iec104 | iec102 | modbus_tcp | modbus_rtu | modbus_udp)。
+    pub protocol: String,
 }
 
 // ---------------------------------------------------------------------------
 // 数据库
 // ---------------------------------------------------------------------------
 
-const SCHEMA_VERSION: i32 = 11;
+const SCHEMA_VERSION: i32 = 12;
 
 pub struct Database {
     pub conn: Mutex<Connection>,
@@ -444,6 +446,25 @@ impl Database {
                 }
             }
             conn.execute_batch("PRAGMA user_version = 11;")?;
+        }
+        // v11 → v12: soe_archive 增加 protocol 列 —— SOE 事件带上溯源协议
+        // (与 EngineeredPoint.protocol 对齐,soe_line 写出 protocol tag)。
+        // 幂等: 探测列是否存在,已存在则跳过 ALTER(迁移中途崩溃可重跑)。
+        {
+            let mut has_col = false;
+            let mut stmt = conn.prepare("PRAGMA table_info(soe_archive)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for name in rows.flatten() {
+                if name == "protocol" {
+                    has_col = true;
+                }
+            }
+            if !has_col {
+                conn.execute_batch(
+                    "ALTER TABLE soe_archive ADD COLUMN protocol TEXT NOT NULL DEFAULT '';",
+                )?;
+            }
+            conn.execute_batch("PRAGMA user_version = 12;")?;
         }
         Ok(())
     }
@@ -943,10 +964,10 @@ impl Database {
         let conn = self.conn.lock()?;
         conn.execute(
             "INSERT INTO soe_archive (station_id, ts, point_id, target_name, category, old_value, \
-             new_value, quality, source_link) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+             new_value, quality, source_link, protocol) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![
                 r.station_id, r.ts, r.point_id, r.target_name, r.category, r.old_value,
-                r.new_value, r.quality, r.source_link,
+                r.new_value, r.quality, r.source_link, r.protocol,
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -959,10 +980,10 @@ impl Database {
         for r in rs {
             tx.execute(
                 "INSERT INTO soe_archive (station_id, ts, point_id, target_name, category, \
-                 old_value, new_value, quality, source_link) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                 old_value, new_value, quality, source_link, protocol) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                 params![
                     r.station_id, r.ts, r.point_id, r.target_name, r.category, r.old_value,
-                    r.new_value, r.quality, r.source_link,
+                    r.new_value, r.quality, r.source_link, r.protocol,
                 ],
             )?;
         }
@@ -983,7 +1004,7 @@ impl Database {
             (Some(s), Some(b)) => {
                 let mut stmt = conn.prepare(
                     "SELECT id, station_id, ts, point_id, target_name, category, old_value, \
-                     new_value, quality, source_link FROM soe_archive WHERE station_id=?1 AND id<?2 \
+                     new_value, quality, source_link, protocol FROM soe_archive WHERE station_id=?1 AND id<?2 \
                      ORDER BY id DESC LIMIT ?3",
                 )?;
                 let rows = stmt.query_map(params![s, b, limit], |row| soe_from_row(row))?;
@@ -992,7 +1013,7 @@ impl Database {
             (Some(s), None) => {
                 let mut stmt = conn.prepare(
                     "SELECT id, station_id, ts, point_id, target_name, category, old_value, \
-                     new_value, quality, source_link FROM soe_archive WHERE station_id=?1 \
+                     new_value, quality, source_link, protocol FROM soe_archive WHERE station_id=?1 \
                      ORDER BY id DESC LIMIT ?2",
                 )?;
                 let rows = stmt.query_map(params![s, limit], |row| soe_from_row(row))?;
@@ -1001,7 +1022,7 @@ impl Database {
             (None, Some(b)) => {
                 let mut stmt = conn.prepare(
                     "SELECT id, station_id, ts, point_id, target_name, category, old_value, \
-                     new_value, quality, source_link FROM soe_archive WHERE id<?1 \
+                     new_value, quality, source_link, protocol FROM soe_archive WHERE id<?1 \
                      ORDER BY id DESC LIMIT ?2",
                 )?;
                 let rows = stmt.query_map(params![b, limit], |row| soe_from_row(row))?;
@@ -1010,7 +1031,7 @@ impl Database {
             (None, None) => {
                 let mut stmt = conn.prepare(
                     "SELECT id, station_id, ts, point_id, target_name, category, old_value, \
-                     new_value, quality, source_link FROM soe_archive ORDER BY id DESC LIMIT ?1",
+                     new_value, quality, source_link, protocol FROM soe_archive ORDER BY id DESC LIMIT ?1",
                 )?;
                 let rows = stmt.query_map(params![limit], |row| soe_from_row(row))?;
                 rows.collect::<std::result::Result<Vec<_>, _>>()?
@@ -1032,6 +1053,7 @@ fn soe_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SoeRecord> {
         new_value: row.get(7)?,
         quality: row.get(8)?,
         source_link: row.get(9)?,
+        protocol: row.get(10)?,
     })
 }
 
@@ -1219,7 +1241,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 11, "重跑迁移后 user_version 应为 11(当前 SCHEMA_VERSION)");
+        assert_eq!(ver, 12, "重跑迁移后 user_version 应为 12(当前 SCHEMA_VERSION)");
         // category 列仍可正常写入/查询。
         let g = db.create_group("g", None).unwrap();
         let s = db.create_station(g.id, "RTU001", "a").unwrap();
@@ -1234,6 +1256,7 @@ mod tests {
             new_value: "1".into(),
             quality: "OK".into(),
             source_link: "L1".into(),
+            protocol: "iec104".into(),
         };
         db.insert_soe(&rec).unwrap();
         let q = db.query_soe(Some(&s.station_id), None, 10).unwrap();
@@ -1258,7 +1281,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 11, "重跑迁移后 user_version 应为 11");
+        assert_eq!(ver, 12, "重跑迁移后 user_version 应为 12");
         // protocol 列可读写,默认 'iec104'。
         let g = db.create_group("g", None).unwrap();
         let s = db.create_station(g.id, "RTU001", "a").unwrap();
@@ -1290,7 +1313,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 11, "重跑迁移后 user_version 应为 11");
+        assert_eq!(ver, 12, "重跑迁移后 user_version 应为 12");
         let g = db.create_group("g", None).unwrap();
         let s = db.create_station(g.id, "RTU001", "a").unwrap();
         let mut p = sample_point(&s.station_id, 1);
@@ -1325,7 +1348,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 11, "重跑迁移后 user_version 应为 11");
+        assert_eq!(ver, 12, "重跑迁移后 user_version 应为 12");
         let g = db.create_group("g", None).unwrap();
         let s = db.create_station(g.id, "RTU001", "a").unwrap();
         let mut l = sample_link(&s.station_id, "L1");
@@ -1361,6 +1384,7 @@ mod tests {
                 new_value: "1".into(),
                 quality: "OK".into(),
                 source_link: "L1".into(),
+                protocol: "iec104".into(),
             })
             .collect();
         db.bulk_insert_soe(&recs).unwrap();
