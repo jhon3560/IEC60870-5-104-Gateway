@@ -1,5 +1,5 @@
-# HANDOFF: DONE
+# HANDOFF: PI
 
 > 交接信号文件。第一行关键词: PI / DSH / DONE。
 
-- 结论: 阶段0 加固(4项+1补遗)全部通过,多协议打底完成,闭环收工。
+- 任务: Modbus 步骤1(modbus-core 基础 + TCP),见 docs/PI_FIX_AGREEMENT.md + docs/MODBUS_SPEC.md
