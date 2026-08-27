@@ -6,11 +6,13 @@
 //!   单次读失败 quality 不变(步骤1 简化: 读失败直接计失败),连续 3 次失败判 Failed。
 
 use super::{rtu::RtuTransport, tcp::TcpTransport, udp::UdpTransport, ModbusTransport};
+use crate::scada_db::Point;
 use crate::scada_runtime::ProtocolMaster;
 use iec104sim_core::data_point::{DataPoint, DataPointValue};
 use iec104sim_core::log_collector::LogCollector;
 use iec104sim_core::master::{MasterError, MasterState, SharedReceivedData};
 use iec104sim_core::types::{AsduTypeId, QualityFlags};
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -33,7 +35,7 @@ pub enum TransportConfig {
     },
 }
 
-/// Modbus 主站配置(轮询周期 + 从站号 + CA + 寄存器读范围 + 传输层)。
+/// Modbus 主站配置(轮询周期 + 从站号 + CA + 点表 + 传输层)。
 #[derive(Debug, Clone)]
 pub struct ModbusConfig {
     /// 传输层(TCP / UDP / RTU)。
@@ -44,10 +46,8 @@ pub struct ModbusConfig {
     pub poll_interval: Duration,
     /// 写入 received_data 时使用的公共地址(CA)。
     pub ca: u16,
-    /// 保持寄存器读范围 [start, end](含)。None = 不读。
-    pub holding_range: Option<(u16, u16)>,
-    /// 输入寄存器读范围 [start, end](含)。None = 不读。
-    pub input_range: Option<(u16, u16)>,
+    /// Modbus 点表(轮询引擎据此按区批量读 + 数据类型/字节序解码映射)。
+    pub points: Vec<Point>,
 }
 
 struct ModbusInner {
@@ -217,40 +217,161 @@ impl ProtocolMaster for ModbusMaster {
     }
 }
 
-/// 单次全量轮询: 读保持/输入寄存器区,映射成 DataPoint 写入 received_data。
+/// 数据宽度(寄存器数): u32/i32/f32 占 2 个寄存器,其余 1 个。
+fn reg_width(data_type: &str) -> usize {
+    match data_type {
+        "u32" | "i32" | "f32" => 2,
+        _ => 1,
+    }
+}
+
+/// 双寄存器 → u32(按字节序)。big=高字在前(reg[0] 高),little/word_swap=低字在前。
+fn regs_to_u32(regs: &[u16], byte_order: &str) -> u32 {
+    let (hi, lo) = match byte_order {
+        "little" | "word_swap" => (regs[1], regs[0]),
+        _ => (regs[0], regs[1]),
+    };
+    ((hi as u32) << 16) | lo as u32
+}
+
+/// 按数据类型 + 字节序把寄存器解码为数值。
+fn decode_num(regs: &[u16], data_type: &str, byte_order: &str) -> f64 {
+    match data_type {
+        "i16" => (regs[0] as i16) as f64,
+        "u32" => regs_to_u32(regs, byte_order) as f64,
+        "i32" => regs_to_u32(regs, byte_order) as i32 as f64,
+        "f32" => f32::from_bits(regs_to_u32(regs, byte_order)) as f64,
+        _ => regs[0] as f64, // u16 默认
+    }
+}
+
+/// 按 category 映射 DataPointValue。
+fn map_value(category: &str, val: f64) -> DataPointValue {
+    match category {
+        "KWH" => DataPointValue::IntegratedTotal {
+            value: val as i32,
+            carry: false,
+            sequence: 0,
+            adjusted: false,
+        },
+        "YX" => DataPointValue::SinglePoint { value: val != 0.0 },
+        _ => DataPointValue::ShortFloat { value: val as f32 },
+    }
+}
+
+/// 按 category 映射 ASDU 类型。
+fn asdu_for(category: &str) -> AsduTypeId {
+    match category {
+        "KWH" => AsduTypeId::MItNa1,
+        "YX" => AsduTypeId::MSpNa1,
+        _ => AsduTypeId::MMeNc1,
+    }
+}
+
+/// 读线圈/离散输入区(位打包,连续地址合并批量读),映射 SinglePoint。
+async fn read_bits_area(
+    transport: &mut (dyn ModbusTransport + Send),
+    pts: &[&Point],
+    discrete: bool,
+) -> Result<Vec<(Point, DataPointValue)>, String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < pts.len() {
+        let start = pts[i].point_id as u16;
+        let mut cnt = 1u16;
+        let mut j = i + 1;
+        while j < pts.len() && pts[j].point_id as u16 == start + cnt {
+            cnt += 1;
+            j += 1;
+        }
+        let bits = if discrete {
+            transport.read_discrete_inputs(start, cnt).await?
+        } else {
+            transport.read_coils(start, cnt).await?
+        };
+        for k in 0..cnt as usize {
+            let p = pts[i + k].clone();
+            out.push((p, DataPointValue::SinglePoint { value: bits[k] }));
+        }
+        i = j;
+    }
+    Ok(out)
+}
+
+/// 读寄存器区(输入/保持,连续地址合并批量读,按数据类型+字节序解码)。
+async fn read_regs_area(
+    transport: &mut (dyn ModbusTransport + Send),
+    pts: &[&Point],
+    input: bool,
+) -> Result<Vec<(Point, DataPointValue)>, String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < pts.len() {
+        let start = pts[i].point_id as u16;
+        let mut end = start + reg_width(&pts[i].modbus_data_type) as u16 - 1;
+        let mut j = i + 1;
+        while j < pts.len() {
+            let addr = pts[j].point_id as u16;
+            if addr <= end + 1 {
+                end = end.max(addr + reg_width(&pts[j].modbus_data_type) as u16 - 1);
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        let cnt = end - start + 1;
+        let regs = if input {
+            transport.read_input_registers(start, cnt).await?
+        } else {
+            transport.read_holding_registers(start, cnt).await?
+        };
+        for k in i..j {
+            let p = pts[k].clone();
+            let offset = (p.point_id as u16 - start) as usize;
+            let width = reg_width(&p.modbus_data_type);
+            let v = decode_num(&regs[offset..offset + width], &p.modbus_data_type, &p.modbus_byte_order);
+            let val = map_value(&p.category, v);
+            out.push((p, val));
+        }
+        i = j;
+    }
+    Ok(out)
+}
+
+/// 单次全量轮询: 按点表四区分组批量读,解码映射写入 received_data。
 async fn poll_once(inner: &Arc<ModbusInner>) -> Result<(), String> {
     let mut guard = inner.transport.lock().await;
     let transport = guard.as_mut().ok_or("transport 未建立")?;
     let cfg = &inner.config;
-    let mut vals: Vec<(u16, u16)> = Vec::new();
 
-    if let Some((start, end)) = cfg.holding_range {
-        if end >= start {
-            let cnt = end - start + 1;
-            let regs = transport.read_holding_registers(start, cnt).await?;
-            for (i, v) in regs.into_iter().enumerate() {
-                vals.push((start + i as u16, v));
-            }
-        }
-    }
-    if let Some((start, end)) = cfg.input_range {
-        if end >= start {
-            let cnt = end - start + 1;
-            let regs = transport.read_input_registers(start, cnt).await?;
-            for (i, v) in regs.into_iter().enumerate() {
-                vals.push((start + i as u16, v));
-            }
-        }
+    // 按 Modbus 区分组(空 area 默认 holding_reg,兼容旧点表)。
+    let mut by_area: HashMap<&str, Vec<&Point>> = HashMap::new();
+    for p in &cfg.points {
+        let area = if p.modbus_area.is_empty() { "holding_reg" } else { p.modbus_area.as_str() };
+        by_area.entry(area).or_default().push(p);
     }
 
-    // 写回 received_data(ioa=寄存器地址,ShortFloat 值)。
+    let mut mapped: Vec<(Point, DataPointValue)> = Vec::new();
+    for (area, pts) in by_area.iter_mut() {
+        pts.sort_by_key(|p| p.point_id);
+        let t: &mut (dyn ModbusTransport + Send) = &mut **transport;
+        match *area {
+            "coil" => mapped.extend(read_bits_area(t, pts, false).await?),
+            "discrete" => mapped.extend(read_bits_area(t, pts, true).await?),
+            "input_reg" => mapped.extend(read_regs_area(t, pts, true).await?),
+            "holding_reg" => mapped.extend(read_regs_area(t, pts, false).await?),
+            _ => {}
+        }
+    }
+
+    // 写回 received_data(ioa=寄存器地址,按 category 映射 asdu_type/value)。
     {
         let mut rd = inner.received_data.write().await;
-        for (ioa, v) in vals {
+        for (p, value) in mapped {
             let dp = DataPoint {
-                ioa: ioa as u32,
-                asdu_type: AsduTypeId::MMeNc1,
-                value: DataPointValue::ShortFloat { value: v as f32 },
+                ioa: p.point_id as u32,
+                asdu_type: asdu_for(&p.category),
+                value,
                 quality: QualityFlags::good(),
                 timestamp: Some(chrono::Utc::now()),
                 update_seq: 0,
@@ -290,12 +411,34 @@ async fn poll_loop(inner: Arc<ModbusInner>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scada_db::Point;
     use std::collections::HashMap;
     use std::future::{ready, Ready};
     use std::sync::Mutex as StdMutex;
     use tokio::net::TcpListener;
     use tokio_modbus::server::{self, Service};
     use tokio_modbus::{ExceptionCode, Request, Response};
+
+    /// 构造一个 Modbus 测点(简化默认值)。
+    fn mk_point(point_id: i32, category: &str, area: &str, data_type: &str) -> Point {
+        Point {
+            id: 0,
+            station_id: "RTU001".into(),
+            point_id,
+            target_name: format!("P{point_id}"),
+            category: category.into(),
+            asdu_type_id: 0,
+            unit: String::new(),
+            scale: None,
+            offset: None,
+            invert: false,
+            range_lo: None,
+            range_hi: None,
+            modbus_area: area.into(),
+            modbus_data_type: data_type.into(),
+            modbus_byte_order: "big".into(),
+        }
+    }
 
     /// 内存保持/输入寄存器从站。
     struct MemRegService {
@@ -385,8 +528,11 @@ mod tests {
             slave_id: 1,
             poll_interval: Duration::from_millis(20),
             ca: 1,
-            holding_range: Some((100, 101)),
-            input_range: Some((200, 200)),
+            points: vec![
+                mk_point(100, "YC", "holding_reg", "u16"),
+                mk_point(101, "YC", "holding_reg", "u16"),
+                mk_point(200, "YC", "input_reg", "u16"),
+            ],
         });
         m.connect().await.unwrap();
         assert_eq!(m.state(), MasterState::Connected);
@@ -438,8 +584,7 @@ mod tests {
             slave_id: 1,
             poll_interval: Duration::from_millis(30),
             ca: 1,
-            holding_range: Some((100, 101)),
-            input_range: None,
+            points: vec![mk_point(100, "YC", "holding_reg", "u16")],
         });
         m.connect().await.unwrap();
         assert_eq!(m.state(), MasterState::Connected);
@@ -559,5 +704,183 @@ mod step2_tests {
         let mut t = UdpTransport::connect(addr, 1).await.unwrap();
         let r = t.read_holding_registers(100, 1).await;
         assert!(r.is_err(), "无从站响应应返回错误(超时/无响应)");
+    }
+}
+
+#[cfg(test)]
+mod step3_tests {
+    use super::*;
+    use crate::scada_db::Point;
+    use std::collections::HashMap;
+    use std::future::{ready, Ready};
+    use std::sync::Mutex as StdMutex;
+    use tokio::net::TcpListener;
+    use tokio_modbus::server::{self, Service};
+    use tokio_modbus::{ExceptionCode, Request, Response};
+
+    /// 四区内存从站(线圈/离散输入/保持/输入寄存器)。
+    struct FourAreaService {
+        coils: StdMutex<HashMap<u16, bool>>,
+        discrete: StdMutex<HashMap<u16, bool>>,
+        holding: StdMutex<HashMap<u16, u16>>,
+        input: StdMutex<HashMap<u16, u16>>,
+    }
+
+    impl Service for FourAreaService {
+        type Request = Request<'static>;
+        type Response = Response;
+        type Exception = ExceptionCode;
+        type Future = Ready<Result<Response, ExceptionCode>>;
+
+        fn call(&self, req: Self::Request) -> Self::Future {
+            let bits = |m: &StdMutex<HashMap<u16, bool>>, addr: u16, cnt: u16| -> Vec<bool> {
+                let g = m.lock().unwrap();
+                (0..cnt).map(|i| *g.get(&(addr + i)).unwrap_or(&false)).collect()
+            };
+            let regs = |m: &StdMutex<HashMap<u16, u16>>, addr: u16, cnt: u16| -> Vec<u16> {
+                let g = m.lock().unwrap();
+                (0..cnt).map(|i| *g.get(&(addr + i)).unwrap_or(&0)).collect()
+            };
+            match req {
+                Request::ReadCoils(addr, cnt) => {
+                    ready(Ok(Response::ReadCoils(bits(&self.coils, addr, cnt))))
+                }
+                Request::ReadDiscreteInputs(addr, cnt) => {
+                    ready(Ok(Response::ReadDiscreteInputs(bits(&self.discrete, addr, cnt))))
+                }
+                Request::ReadHoldingRegisters(addr, cnt) => {
+                    ready(Ok(Response::ReadHoldingRegisters(regs(&self.holding, addr, cnt))))
+                }
+                Request::ReadInputRegisters(addr, cnt) => {
+                    ready(Ok(Response::ReadInputRegisters(regs(&self.input, addr, cnt))))
+                }
+                _ => ready(Err(ExceptionCode::IllegalFunction)),
+            }
+        }
+    }
+
+    fn four_area_service() -> Arc<FourAreaService> {
+        let mut coils = HashMap::new();
+        coils.insert(10, true);
+        let mut discrete = HashMap::new();
+        discrete.insert(20, false);
+        let mut holding = HashMap::new();
+        holding.insert(100, 1234);
+        let mut input = HashMap::new();
+        input.insert(200, 42);
+        Arc::new(FourAreaService {
+            coils: StdMutex::new(coils),
+            discrete: StdMutex::new(discrete),
+            holding: StdMutex::new(holding),
+            input: StdMutex::new(input),
+        })
+    }
+
+    async fn spawn_four_area_server(svc: Arc<FourAreaService>) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = server::tcp::Server::new(listener);
+        let svc = {
+            let s = svc.clone();
+            move |_a: std::net::SocketAddr| -> std::io::Result<Option<Arc<FourAreaService>>> {
+                Ok(Some(s.clone()))
+            }
+        };
+        let on_connected = move |stream, addr| {
+            let svc = svc.clone();
+            async move { server::tcp::accept_tcp_connection(stream, addr, svc) }
+        };
+        tokio::spawn(async move {
+            let _ = server.serve(&on_connected, |_| {}).await;
+        });
+        addr
+    }
+
+    fn mk_point(point_id: i32, category: &str, area: &str, data_type: &str) -> Point {
+        Point {
+            id: 0,
+            station_id: "RTU001".into(),
+            point_id,
+            target_name: format!("P{point_id}"),
+            category: category.into(),
+            asdu_type_id: 0,
+            unit: String::new(),
+            scale: None,
+            offset: None,
+            invert: false,
+            range_lo: None,
+            range_hi: None,
+            modbus_area: area.into(),
+            modbus_data_type: data_type.into(),
+            modbus_byte_order: "big".into(),
+        }
+    }
+
+    /// 数据类型 + 字节序解码断言。
+    #[test]
+    fn decode_data_types_and_byte_orders() {
+        assert_eq!(decode_num(&[1234], "u16", "big"), 1234.0);
+        assert_eq!(decode_num(&[0xFFFF], "i16", "big"), -1.0);
+        // u32 big: reg[0]=高字, reg[1]=低字。
+        assert_eq!(decode_num(&[0x1234, 0x5678], "u32", "big"), 0x1234_5678 as f64);
+        // little / word_swap: reg[0]=低字。
+        assert_eq!(decode_num(&[0x1234, 0x5678], "u32", "little"), 0x5678_1234 as f64);
+        assert_eq!(decode_num(&[0x1234, 0x5678], "u32", "word_swap"), 0x5678_1234 as f64);
+        // i32 big 负数。
+        assert_eq!(decode_num(&[0xFFFF, 0xFFFF], "i32", "big"), -1.0);
+        // f32 big: 1.0f32 = 0x3F800000。
+        assert_eq!(decode_num(&[0x3F80, 0x0000], "f32", "big"), 1.0);
+    }
+
+    /// 四区 + category 映射断言。
+    #[test]
+    fn map_value_and_asdu_by_category() {
+        assert!(matches!(map_value("YX", 1.0), DataPointValue::SinglePoint { value: true }));
+        assert!(matches!(map_value("YC", 3.5), DataPointValue::ShortFloat { value } if value == 3.5));
+        assert!(matches!(map_value("KWH", 100.0), DataPointValue::IntegratedTotal { value: 100, .. }));
+        assert_eq!(asdu_for("YX"), AsduTypeId::MSpNa1);
+        assert_eq!(asdu_for("YC"), AsduTypeId::MMeNc1);
+        assert_eq!(asdu_for("KWH"), AsduTypeId::MItNa1);
+    }
+
+    /// 四区端到端: 线圈→SinglePoint(YX), 离散→SinglePoint(YX),
+    /// 保持/输入寄存器→ShortFloat(YC)。
+    #[tokio::test]
+    async fn four_area_poll_maps_all_areas() {
+        let svc = four_area_service();
+        let addr = spawn_four_area_server(svc).await;
+        let mut m = ModbusMaster::new(ModbusConfig {
+            transport: TransportConfig::Tcp { addr },
+            slave_id: 1,
+            poll_interval: Duration::from_millis(20),
+            ca: 1,
+            points: vec![
+                mk_point(10, "YX", "coil", "u16"),
+                mk_point(20, "YX", "discrete", "u16"),
+                mk_point(100, "YC", "holding_reg", "u16"),
+                mk_point(200, "YC", "input_reg", "u16"),
+            ],
+        });
+        m.connect().await.unwrap();
+
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if m.received_data().read().await.total_len() >= 4 {
+                break;
+            }
+        }
+        let pts: HashMap<u32, (AsduTypeId, DataPointValue)> = {
+            let rd = m.received_data().read().await;
+            rd.all_sorted()
+                .into_iter()
+                .map(|(_, p)| (p.ioa, (p.asdu_type, p.value.clone())))
+                .collect()
+        };
+        assert_eq!(pts.len(), 4);
+        assert!(matches!(&pts[&10], (AsduTypeId::MSpNa1, DataPointValue::SinglePoint { value: true })));
+        assert!(matches!(&pts[&20], (AsduTypeId::MSpNa1, DataPointValue::SinglePoint { value: false })));
+        assert!(matches!(&pts[&100], (AsduTypeId::MMeNc1, DataPointValue::ShortFloat { value }) if *value == 1234.0));
+        assert!(matches!(&pts[&200], (AsduTypeId::MMeNc1, DataPointValue::ShortFloat { value }) if *value == 42.0));
+        m.disconnect().await.unwrap();
     }
 }

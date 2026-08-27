@@ -202,6 +202,9 @@ fn seed(db_path: Option<String>) {
         invert: false,
         range_lo: None,
         range_hi: None,
+        modbus_area: String::new(),
+        modbus_data_type: String::new(),
+        modbus_byte_order: "big".into(),
     };
     db.create_point(&mk_point(1, "断路器合位", "YX", 1, "", None, None)).unwrap();
     db.create_point(&mk_point(2, "隔离开关", "YX", 1, "", None, None)).unwrap();

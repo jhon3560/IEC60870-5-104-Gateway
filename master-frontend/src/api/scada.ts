@@ -222,6 +222,12 @@ export interface PointConfig {
   invert: boolean
   rangeLo: number | null
   rangeHi: number | null
+  /** Modbus 区(coil/discrete/input_reg/holding_reg),空=非 Modbus。 */
+  modbusArea?: string
+  /** Modbus 数据类型(u16/i16/u32/i32/f32 等),空=非 Modbus。 */
+  modbusDataType?: string
+  /** Modbus 字节序(big/little/word_swap),默认 big。 */
+  modbusByteOrder?: string
 }
 
 export interface PointArgs {
@@ -236,6 +242,9 @@ export interface PointArgs {
   invert: boolean
   rangeLo: number | null
   rangeHi: number | null
+  modbusArea?: string
+  modbusDataType?: string
+  modbusByteOrder?: string
 }
 
 export interface StationParams {

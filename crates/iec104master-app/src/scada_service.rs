@@ -157,6 +157,19 @@ pub struct PointArgs {
     pub invert: bool,
     pub range_lo: Option<f64>,
     pub range_hi: Option<f64>,
+    /// Modbus 区(coil/discrete/input_reg/holding_reg),空=非 Modbus。
+    #[serde(default)]
+    pub modbus_area: String,
+    /// Modbus 数据类型(u16/i16/u32/i32/f32 等),空=非 Modbus。
+    #[serde(default)]
+    pub modbus_data_type: String,
+    /// Modbus 字节序(big/little/word_swap),默认 big。
+    #[serde(default = "default_byte_order")]
+    pub modbus_byte_order: String,
+}
+
+fn default_byte_order() -> String {
+    "big".to_string()
 }
 
 impl PointArgs {
@@ -174,6 +187,9 @@ impl PointArgs {
             invert: self.invert,
             range_lo: self.range_lo,
             range_hi: self.range_hi,
+            modbus_area: self.modbus_area.clone(),
+            modbus_data_type: self.modbus_data_type.clone(),
+            modbus_byte_order: self.modbus_byte_order.clone(),
         }
     }
 }
@@ -824,6 +840,9 @@ pub fn import_points_csv(
             invert,
             range_lo: None,
             range_hi: None,
+            modbus_area: String::new(),
+            modbus_data_type: String::new(),
+            modbus_byte_order: "big".into(),
         });
     }
     if args.is_empty() {
@@ -1137,6 +1156,9 @@ mod csv_import_tests {
                 invert: false,
                 range_lo: None,
                 range_hi: None,
+                modbus_area: String::new(),
+                modbus_data_type: String::new(),
+                modbus_byte_order: "big".into(),
             })
             .collect();
 

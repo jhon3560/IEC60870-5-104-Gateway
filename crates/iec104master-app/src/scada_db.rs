@@ -100,6 +100,12 @@ pub struct Point {
     pub invert: bool,
     pub range_lo: Option<f64>,
     pub range_hi: Option<f64>,
+    /// Modbus 区(coil/discrete/input_reg/holding_reg),空=非 Modbus。
+    pub modbus_area: String,
+    /// Modbus 数据类型(u16/i16/u32/i32/f32 等),空=非 Modbus。
+    pub modbus_data_type: String,
+    /// Modbus 字节序(big/little/word_swap),默认 big。
+    pub modbus_byte_order: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,7 +150,7 @@ pub struct SoeRecord {
 // 数据库
 // ---------------------------------------------------------------------------
 
-const SCHEMA_VERSION: i32 = 9;
+const SCHEMA_VERSION: i32 = 10;
 
 pub struct Database {
     pub conn: Mutex<Connection>,
@@ -375,6 +381,31 @@ impl Database {
                 )?;
             }
             conn.execute_batch("PRAGMA user_version = 9;")?;
+        }
+        // v9 → v10: points 增加 Modbus 点表三列(area/数据类型/字节序)。
+        // 幂等: 逐列探测,已存在则跳过 ALTER。
+        {
+            let cols = [
+                ("modbus_area", "TEXT NOT NULL DEFAULT ''"),
+                ("modbus_data_type", "TEXT NOT NULL DEFAULT ''"),
+                ("modbus_byte_order", "TEXT NOT NULL DEFAULT 'big'"),
+            ];
+            for (name, ddl) in cols {
+                let mut has_col = false;
+                let mut stmt = conn.prepare("PRAGMA table_info(points)")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                for n in rows.flatten() {
+                    if n == name {
+                        has_col = true;
+                    }
+                }
+                if !has_col {
+                    conn.execute_batch(&format!(
+                        "ALTER TABLE points ADD COLUMN {name} {ddl};",
+                    ))?;
+                }
+            }
+            conn.execute_batch("PRAGMA user_version = 10;")?;
         }
         Ok(())
     }
@@ -676,7 +707,7 @@ impl Database {
         let conn = self.conn.lock()?;
         let mut stmt = conn.prepare(
             "SELECT id, station_id, point_id, target_name, category, asdu_type_id, unit, \
-             scale, offset, invert, range_lo, range_hi \
+             scale, offset, invert, range_lo, range_hi, modbus_area, modbus_data_type, modbus_byte_order \
              FROM points WHERE station_id=?1 ORDER BY point_id",
         )?;
         let rows = stmt.query_map(params![station_id], |row| {
@@ -693,6 +724,9 @@ impl Database {
                 invert: row.get::<_, i32>(9)? != 0,
                 range_lo: row.get(10)?,
                 range_hi: row.get(11)?,
+                modbus_area: row.get(12)?,
+                modbus_data_type: row.get(13)?,
+                modbus_byte_order: row.get(14)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -702,11 +736,12 @@ impl Database {
         let conn = self.conn.lock()?;
         conn.execute(
             "INSERT INTO points (station_id, point_id, target_name, category, asdu_type_id, unit, \
-             scale, offset, invert, range_lo, range_hi) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+             scale, offset, invert, range_lo, range_hi, modbus_area, modbus_data_type, modbus_byte_order) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             params![
                 p.station_id, p.point_id, p.target_name, p.category, p.asdu_type_id, p.unit,
                 p.scale, p.offset, p.invert as i32, p.range_lo, p.range_hi,
+                p.modbus_area, p.modbus_data_type, p.modbus_byte_order,
             ],
         )?;
         let id = conn.last_insert_rowid();
@@ -716,10 +751,12 @@ impl Database {
     pub fn update_point(&self, p: &Point) -> Result<()> {
         let n = self.conn.lock()?.execute(
             "UPDATE points SET point_id=?1, target_name=?2, category=?3, asdu_type_id=?4, unit=?5, \
-             scale=?6, offset=?7, invert=?8, range_lo=?9, range_hi=?10 WHERE id=?11",
+             scale=?6, offset=?7, invert=?8, range_lo=?9, range_hi=?10, \
+             modbus_area=?11, modbus_data_type=?12, modbus_byte_order=?13 WHERE id=?14",
             params![
                 p.point_id, p.target_name, p.category, p.asdu_type_id, p.unit,
-                p.scale, p.offset, p.invert as i32, p.range_lo, p.range_hi, p.id,
+                p.scale, p.offset, p.invert as i32, p.range_lo, p.range_hi,
+                p.modbus_area, p.modbus_data_type, p.modbus_byte_order, p.id,
             ],
         )?;
         if n == 0 { return Err(ScadaError::NotFound(format!("测点 {}", p.id))); }
@@ -750,11 +787,13 @@ impl Database {
         for p in points {
             let res = tx.execute(
                 "INSERT OR IGNORE INTO points (station_id, point_id, target_name, category, \
-                 asdu_type_id, unit, scale, offset, invert, range_lo, range_hi) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                 asdu_type_id, unit, scale, offset, invert, range_lo, range_hi, \
+                 modbus_area, modbus_data_type, modbus_byte_order) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                 params![
                     p.station_id, p.point_id, p.target_name, p.category, p.asdu_type_id, p.unit,
                     p.scale, p.offset, p.invert as i32, p.range_lo, p.range_hi,
+                    p.modbus_area, p.modbus_data_type, p.modbus_byte_order,
                 ],
             )?;
             if res > 0 { added += 1; } else { skipped += 1; }
@@ -773,11 +812,13 @@ impl Database {
         for p in points {
             let res = tx.execute(
                 "INSERT OR IGNORE INTO points (station_id, point_id, target_name, category, \
-                 asdu_type_id, unit, scale, offset, invert, range_lo, range_hi) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                 asdu_type_id, unit, scale, offset, invert, range_lo, range_hi, \
+                 modbus_area, modbus_data_type, modbus_byte_order) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                 params![
                     p.station_id, p.point_id, p.target_name, p.category, p.asdu_type_id, p.unit,
                     p.scale, p.offset, p.invert as i32, p.range_lo, p.range_hi,
+                    p.modbus_area, p.modbus_data_type, p.modbus_byte_order,
                 ],
             )?;
             if res > 0 { added += 1; } else { skipped += 1; }
@@ -983,6 +1024,9 @@ mod tests {
             invert: false,
             range_lo: None,
             range_hi: None,
+            modbus_area: String::new(),
+            modbus_data_type: String::new(),
+            modbus_byte_order: "big".into(),
         }
     }
 
@@ -1118,7 +1162,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 9, "重跑迁移后 user_version 应为 9(当前 SCHEMA_VERSION)");
+        assert_eq!(ver, 10, "重跑迁移后 user_version 应为 10(当前 SCHEMA_VERSION)");
         // category 列仍可正常写入/查询。
         let g = db.create_group("g", None).unwrap();
         let s = db.create_station(g.id, "RTU001", "a").unwrap();
@@ -1157,7 +1201,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 9, "重跑迁移后 user_version 应为 9");
+        assert_eq!(ver, 10, "重跑迁移后 user_version 应为 10");
         // protocol 列可读写,默认 'iec104'。
         let g = db.create_group("g", None).unwrap();
         let s = db.create_station(g.id, "RTU001", "a").unwrap();
@@ -1171,6 +1215,41 @@ mod tests {
         l.protocol = "modbus_tcp".into();
         db.update_link(&l).unwrap();
         assert_eq!(db.list_links(&s.station_id).unwrap()[0].protocol, "modbus_tcp");
+    }
+
+    /// v9→v10 迁移幂等性: 模拟「modbus 三列已 ALTER 但 user_version 未落盘」后重跑,
+    /// 不应因 duplicate column 报错,且三列正常读写(默认空/"big")。
+    #[test]
+    fn migrate_v9_to_v10_is_idempotent() {
+        let db = Database::open_in_memory().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch("PRAGMA user_version = 9;").unwrap();
+        }
+        db.migrate().unwrap();
+        let ver: i32 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 10, "重跑迁移后 user_version 应为 10");
+        let g = db.create_group("g", None).unwrap();
+        let s = db.create_station(g.id, "RTU001", "a").unwrap();
+        let mut p = sample_point(&s.station_id, 1);
+        assert_eq!(p.modbus_area, "");
+        assert_eq!(p.modbus_byte_order, "big");
+        db.create_point(&p).unwrap();
+        // 更新三字段贯通。
+        p.id = db.list_points(&s.station_id).unwrap()[0].id;
+        p.modbus_area = "holding_reg".into();
+        p.modbus_data_type = "f32".into();
+        p.modbus_byte_order = "word_swap".into();
+        db.update_point(&p).unwrap();
+        let got = db.list_points(&s.station_id).unwrap();
+        assert_eq!(got[0].modbus_area, "holding_reg");
+        assert_eq!(got[0].modbus_data_type, "f32");
+        assert_eq!(got[0].modbus_byte_order, "word_swap");
     }
 
     #[test]

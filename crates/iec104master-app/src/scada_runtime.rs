@@ -1723,6 +1723,9 @@ mod tests {
             invert: false,
             range_lo: None,
             range_hi: None,
+            modbus_area: String::new(),
+            modbus_data_type: String::new(),
+            modbus_byte_order: "big".into(),
         };
         let dp = DataPoint {
             ioa: 7,
@@ -1752,6 +1755,9 @@ mod tests {
             invert: true,
             range_lo: None,
             range_hi: None,
+            modbus_area: String::new(),
+            modbus_data_type: String::new(),
+            modbus_byte_order: "big".into(),
         };
         let dp_yx = DataPoint {
             ioa: 1,
@@ -1796,6 +1802,9 @@ mod tests {
             invert: false,
             range_lo: None,
             range_hi: None,
+            modbus_area: String::new(),
+            modbus_data_type: String::new(),
+            modbus_byte_order: "big".into(),
         };
         db.create_point(&p_sp).unwrap();
         p_sp.point_id = 2;
@@ -1906,6 +1915,9 @@ mod tests {
             invert: false,
             range_lo: None,
             range_hi: None,
+            modbus_area: String::new(),
+            modbus_data_type: String::new(),
+            modbus_byte_order: "big".into(),
         };
         *st.point_table.write().unwrap() = std::collections::HashMap::from([((9, "YX"), pt)]);
         *st.active_link.write().unwrap() = Some("L1".into());
@@ -1945,6 +1957,9 @@ mod tests {
             invert: false,
             range_lo: None,
             range_hi: None,
+            modbus_area: String::new(),
+            modbus_data_type: String::new(),
+            modbus_byte_order: "big".into(),
         };
         let mut pt_yc = base.clone();
         pt_yc.target_name = "电压".into();
