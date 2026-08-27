@@ -5,7 +5,7 @@
 //!   DataPoint(ioa=地址, asdu_type=MMeNc1, value=ShortFloat)写入 received_data;
 //!   单次读失败 quality 不变(步骤1 简化: 读失败直接计失败),连续 3 次失败判 Failed。
 
-use super::{tcp::TcpTransport, ModbusTransport};
+use super::{rtu::RtuTransport, tcp::TcpTransport, udp::UdpTransport, ModbusTransport};
 use crate::scada_runtime::ProtocolMaster;
 use iec104sim_core::data_point::{DataPoint, DataPointValue};
 use iec104sim_core::log_collector::LogCollector;
@@ -19,11 +19,25 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
 
-/// Modbus 主站配置(步骤1 最小版: TCP + 轮询周期 + 从站号 + 寄存器读范围)。
+/// 传输层配置: TCP/UDP/RTU 三选一。
+#[derive(Debug, Clone)]
+pub enum TransportConfig {
+    Tcp { addr: SocketAddr },
+    Udp { addr: SocketAddr },
+    Rtu {
+        path: String,
+        baud_rate: u32,
+        data_bits: u8,
+        stop_bits: u8,
+        parity: String,
+    },
+}
+
+/// Modbus 主站配置(轮询周期 + 从站号 + CA + 寄存器读范围 + 传输层)。
 #[derive(Debug, Clone)]
 pub struct ModbusConfig {
-    /// 从站 TCP 地址。
-    pub addr: SocketAddr,
+    /// 传输层(TCP / UDP / RTU)。
+    pub transport: TransportConfig,
     /// Modbus unit id(从站号)。
     pub slave_id: u8,
     /// 轮询周期。
@@ -94,10 +108,37 @@ impl ProtocolMaster for ModbusMaster {
     ) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>> {
         let inner = self.inner.clone();
         Box::pin(async move {
-            let transport = TcpTransport::connect(inner.config.addr, inner.config.slave_id)
-                .await
-                .map_err(MasterError::ConnectionError)?;
-            *inner.transport.lock().await = Some(Box::new(transport));
+            // 按传输层枚举构造 transport: Tcp / Udp / Rtu。
+            let transport: Box<dyn ModbusTransport + Send> = match &inner.config.transport {
+                TransportConfig::Tcp { addr } => Box::new(
+                    TcpTransport::connect(*addr, inner.config.slave_id)
+                        .await
+                        .map_err(MasterError::ConnectionError)?,
+                ),
+                TransportConfig::Udp { addr } => Box::new(
+                    UdpTransport::connect(*addr, inner.config.slave_id)
+                        .await
+                        .map_err(MasterError::ConnectionError)?,
+                ),
+                TransportConfig::Rtu {
+                    path,
+                    baud_rate,
+                    data_bits,
+                    stop_bits,
+                    parity,
+                } => Box::new(
+                    RtuTransport::open(
+                        path,
+                        *baud_rate,
+                        *data_bits,
+                        *stop_bits,
+                        parity,
+                        inner.config.slave_id,
+                    )
+                    .map_err(MasterError::ConnectionError)?,
+                ),
+            };
+            *inner.transport.lock().await = Some(transport);
             inner.stop_flag.store(false, Ordering::SeqCst);
             inner.fail_count.store(0, Ordering::SeqCst);
             inner.state_tx.send_replace(MasterState::Connected);
@@ -340,7 +381,7 @@ mod tests {
         let svc = mem_service();
         let addr = spawn_mem_server(svc).await;
         let mut m = ModbusMaster::new(ModbusConfig {
-            addr,
+            transport: TransportConfig::Tcp { addr },
             slave_id: 1,
             poll_interval: Duration::from_millis(20),
             ca: 1,
@@ -393,7 +434,7 @@ mod tests {
         });
 
         let mut m = ModbusMaster::new(ModbusConfig {
-            addr,
+            transport: TransportConfig::Tcp { addr },
             slave_id: 1,
             poll_interval: Duration::from_millis(30),
             ca: 1,
@@ -413,5 +454,110 @@ mod tests {
             }
         }
         assert!(got_error, "连续 3 次读失败后应判 Failed(Error)");
+    }
+}
+
+#[cfg(test)]
+mod step2_tests {
+    use crate::modbus::rtu::RtuTransport;
+    use crate::modbus::udp::UdpTransport;
+    use crate::modbus::ModbusTransport;
+    use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::Arc;
+    use tokio::net::UdpSocket;
+
+    /// RTU: 串口打开失败返回明确错误(不 panic)。
+    #[test]
+    fn rtu_open_nonexistent_port_errors() {
+        let r = RtuTransport::open("/dev/nonexistent_modbus_xyz", 9600, 8, 1, "none", 1);
+        assert!(r.is_err(), "打开不存在的串口应返回错误");
+        let e = r.err().unwrap();
+        assert!(e.contains("串口打开失败"), "错误信息应明确: {e}");
+    }
+
+    /// RTU: 构造 + 委托逻辑编译可用(通过打开失败路径验证 open 分支执行到 SerialStream::open)。
+    #[test]
+    fn rtu_builder_accepts_params() {
+        // 不真实打开设备,仅验证参数转换不 panic(坏参数也走默认值)。
+        let r = RtuTransport::open("/dev/nonexistent_modbus_xyz", 115200, 8, 2, "even", 7);
+        assert!(r.is_err());
+    }
+
+    /// UDP: loopback 回环从站验证 read_holding_registers / write_single_register 往返。
+    #[tokio::test]
+    async fn udp_read_holding_and_write_register_roundtrip() {
+        let holding = Arc::new(StdMutex::new(HashMap::<u16, u16>::new()));
+        holding.lock().unwrap().insert(100, 1234);
+        holding.lock().unwrap().insert(101, 5678);
+
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = server.local_addr().unwrap();
+
+        let h = holding.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let (n, from) = match server.recv_from(&mut buf).await {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                let req = &buf[..n];
+                if n < 8 {
+                    continue;
+                }
+                let tx = req[0..2].to_vec();
+                let unit = req[6];
+                let func = req[7];
+                let resp_pdu: Vec<u8> = match func {
+                    0x03 => {
+                        let addr = u16::from_be_bytes([req[8], req[9]]);
+                        let cnt = u16::from_be_bytes([req[10], req[11]]);
+                        let mut pdu = vec![0x03, (cnt * 2) as u8];
+                        let h = h.lock().unwrap();
+                        for i in 0..cnt {
+                            let v = *h.get(&(addr + i)).unwrap_or(&0);
+                            pdu.extend_from_slice(&v.to_be_bytes());
+                        }
+                        pdu
+                    }
+                    0x06 => {
+                        // write single register: echo PDU
+                        req[7..12].to_vec()
+                    }
+                    other => vec![other | 0x80, 0x01], // IllegalFunction
+                };
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&tx);
+                resp.extend_from_slice(&[0x00, 0x00]);
+                let len = (1 + resp_pdu.len()) as u16;
+                resp.extend_from_slice(&len.to_be_bytes());
+                resp.push(unit);
+                resp.extend_from_slice(&resp_pdu);
+                let _ = server.send_to(&resp, from).await;
+            }
+        });
+
+        let mut t = UdpTransport::connect(srv_addr, 1).await.unwrap();
+        let vals = t.read_holding_registers(100, 2).await.unwrap();
+        assert_eq!(vals, vec![1234, 5678]);
+
+        // 写寄存器: 从站 echo 响应,客户端校验功能码匹配即可成功。
+        t.write_single_register(100, 999).await.unwrap();
+        // 再读回验证从站侧已被写入(从站简化实现不真正改内存,这里只验证往返不报错)。
+        let _ = t.read_holding_registers(100, 2).await.unwrap();
+    }
+
+    /// UDP: 事务 ID 递增 + 超时重传路径(连不存在的地址,应返回超时错误)。
+    #[tokio::test]
+    async fn udp_timeout_returns_error() {
+        // 绑定一个本地 socket 但不运行任何从站,目标地址无监听 → 读超时。
+        let srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = srv.local_addr().unwrap();
+        drop(srv); // 关闭,后续数据报无人接收
+
+        let mut t = UdpTransport::connect(addr, 1).await.unwrap();
+        let r = t.read_holding_registers(100, 1).await;
+        assert!(r.is_err(), "无从站响应应返回错误(超时/无响应)");
     }
 }
