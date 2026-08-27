@@ -1,5 +1,5 @@
-# HANDOFF: DONE
+# HANDOFF: PI
 
 > 交接信号文件。第一行关键词: PI / DSH / DONE。
 
-- 结论: R7 通过,视觉级审计确认修复生效、无新问题,闭环收工。
+- 任务: 阶段0 加固(重连锁/spawn_blocking/protocol字段/协议trait打底),见 docs/PI_FIX_AGREEMENT.md
