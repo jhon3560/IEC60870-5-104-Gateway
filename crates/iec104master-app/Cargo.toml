@@ -42,6 +42,9 @@ argon2 = "0.5"
 aes-gcm = "0.10"
 sha2 = "0.10"
 log4rs = { version = "1", features = ["rolling_file_appender"] }
+tokio-modbus = { version = "0.17", features = ["tcp", "rtu"] }
+tokio-serial = "5.5"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+tokio-modbus = { version = "0.17", features = ["tcp-server"] }
