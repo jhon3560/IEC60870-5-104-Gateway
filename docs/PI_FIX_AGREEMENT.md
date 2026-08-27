@@ -73,4 +73,32 @@ TCP 实现: 内部持 tokio_modbus::client::Context,方法委托(注意 Context 
 
 ## pi 修复记录(pi 填写)
 
-(待 pi 填写)
+### Modbus 步骤1 编码结果(2026-08-27)
+
+**1. modbus-core 模块(置于 iec104master-app 内)**
+- 选型理由: 放 `iec104master-app/src/modbus/` 模块而非新 crate —— 避免新 crate 的 workspace 编排成本(步骤5 需接入 scada_runtime 的 link_supervisor 与 ProtocolMaster trait,同 crate 内模块互相引用零成本),后续规模成熟再拆。
+- `mod.rs`: 定义 `ModbusTransport` trait(6 个读写方法,boxed future 保持 dyn 兼容);`tcp.rs`: TcpTransport(tokio-modbus client::tcp 委托);`master.rs`: ModbusMaster。
+
+**2. ModbusTransport trait + TCP 实现**
+- 6 方法(read_coils/read_discrete_inputs/read_input_registers/read_holding_registers/write_single_coil/write_single_register)全部返回 boxed future;TCP 实现持 tokio_modbus Context,方法委托(注意 tokio_modbus 的 Result<T> 是两层 Result,外层 Error/内层 ExceptionCode,已正确展平)。
+
+**3. ModbusMaster 实现 ProtocolMaster**
+- 字段: transport(Box<dyn ModbusTransport + Send>)、received_data(SharedReceivedData)、log(Arc<LogCollector>)、state_tx(watch::Sender<MasterState>)、配置(轮询周期/从站号/CA/寄存器读范围)。
+- connect: 建立 TCP transport,state=Connected,启动轮询任务;disconnect: 释放 transport,state=Disconnected;refresh_all: 触发一次全量轮询;refresh_counters/sync_clock: 返回 Ok(不支持不报错);send_control: single → write_single_register;received_data: 返回 shared 槽。
+
+**4. 点表映射(步骤1 最小版)**
+- 读回 u16 → f32(u16 as f32)→ DataPointValue::ShortFloat;ioa=寄存器地址;ca=从站号;asdu_type=MMeNc1;先支持 YC(保持/输入寄存器)。
+
+**5. 单元测试(3 个)**
+- tcp_transport_read_holding_roundtrip: tokio_modbus 内存从站 loopback 验证 read_holding/input 往返;
+- master_poll_writes_shortfloat_points: 轮询一轮后 received_data 出现对应 IOA 的 ShortFloat 点;
+- master_fails_after_3_consecutive_errors: 连续读失败 → Failed(Error) 状态迁移。
+
+**测试**
+- `cargo test -p iec104master-app`: **45 用例,0 失败**(新增 3 个 modbus 测试)。
+- `cargo test --workspace`: **37 套件,0 失败**(104 不回归)。
+
+**提交**
+- `d766198` feat(modbus): 步骤1 — modbus-core 基础(TCP transport + ModbusMaster 轮询读寄存器→YC)
+
+已合入 main,`docs/HANDSHAKE.md` 置 `# HANDOFF: DSH`,`docs/REVIEW_LOOP.md` 状态置 WAITING_REVIEW,等待 dsh 复核。
