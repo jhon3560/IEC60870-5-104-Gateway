@@ -41,6 +41,7 @@
 
 | 轮次 | 反馈文件 | 状态 | 结果 | 日期 |
 |---|---|---|---|---|
+| OPCUA-2+Mqtt-3 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | OPC UA send_control Write(单/设点) + MQTT 北向 MqttSink(rumqttc,变位点→broker),69 用例,38 套件 0 失败 | 2026-08-28 |
 | OPCUA-1 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 复用rust-opcua南向采集(spawn_blocking+独立线程+mpsc桥接),布尔/数值/累计三映射,38 套件 0 失败 | 2026-08-28 |
 | IEC102-2 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 从站模拟器(slave102),修复 read_to_end 卡死→read_apdu 定帧,主从端到端,38 套件 0 失败 | 2026-08-27 |
 | IEC102-1 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 复用104APCI + 累计量ASDU(M_IT_*_2/C_CI_*_2),端到端召唤→KWH快照,38 套件 0 失败 | 2026-08-27 |
