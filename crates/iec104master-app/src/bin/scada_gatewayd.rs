@@ -457,6 +457,11 @@ fn router(scada: AppState, token: String, auth: Arc<AuthManager>, require_pwd_ch
         .route("/influx/config", post(|State(s): State<AppState>, Json(c): Json<iec104master_app_lib::scada_influx::InfluxConfig>| async move { result(svc::save_influx_config(&s, c)) }))
         .route("/influx/stats", get(|State(s): State<AppState>| async move { ok(svc::get_influx_stats(&s)) }))
         .route("/influx/test", post(|Json(c): Json<iec104master_app_lib::scada_influx::InfluxConfig>| async move { result(svc::test_influx(c)) }))
+        // MQTT
+        .route("/mqtt/config", get(|State(s): State<AppState>| async move { ok(svc::get_mqtt_config(&s)) }))
+        .route("/mqtt/config", post(|State(s): State<AppState>, Json(c): Json<iec104master_app_lib::scada_mqtt::MqttConfig>| async move { result(svc::save_mqtt_config(&s, c)) }))
+        .route("/mqtt/stats", get(|State(s): State<AppState>| async move { ok(svc::get_mqtt_stats(&s)) }))
+        .route("/mqtt/test", post(|Json(c): Json<iec104master_app_lib::scada_mqtt::MqttConfig>| async move { result(svc::test_mqtt(c)) }))
         // 集群
         .route("/cluster/status", get(|State(s): State<AppState>| async move { ok(svc::cluster_report(&s)) }))
         .route("/cluster/config", get(|State(s): State<AppState>| async move { ok(svc::get_cluster_config(&s)) }))

@@ -45,6 +45,7 @@ log4rs = { version = "1", features = ["rolling_file_appender"] }
 tokio-modbus = { version = "0.17", features = ["tcp", "rtu"] }
 tokio-serial = "5.5"
 opcua = { version = "0.12", features = ["client", "server"] }
+rumqttc = { version = "0.25" }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

@@ -69,15 +69,20 @@
 
 ## 七、当前状态
 
-# STATUS: WAITING_PI
+# STATUS: WAITING_REVIEW
 
-OPC UA 步骤1(南向采集,复用 rust-opcua)已审计通过:
-- OpcUaMaster 实现 ProtocolMaster,同步阻塞 API 走独立线程 + tokio mpsc 桥接 received_data;
-- 点表映射 YX/SOE→SinglePoint、YC→ShortFloat、KWH→IntegratedTotal;
-- 内嵌 server 端到端测试通过,cargo test --workspace 38 套件 0 失败。
+OPC UA 步骤2(send_control Write 遥控)+ MQTT 步骤3(北向输出)已由 pi 完成,待人工审计:
+- OPC UA 步骤2: send_control 用 Session::write(WriteValue) 写节点值(single→布尔 YX 点、
+  setpoint→数值 YC 点),经 spawn_blocking 不阻塞 tokio;内嵌 server 可写节点测试写后读回值变化;
+- MQTT 步骤3: 新增 scada_mqtt.rs MqttSink(rumqttc AsyncClient+EventLoop,独立写线程+有界缓冲,
+  broker 不可用丢弃计数),主题 scada/{station_id}/{point_id} 发布 EngineeredPoint JSON;
+  配置存 app_settings,RuntimeManager 增加 mqtt 字段,dispatch 变位点与 influx 平行 push;
+  最小 MQTT broker mock 端到端验证 publish;
+- cargo test -p iec104master-app 69 项全绿,cargo test --workspace 全绿(104/102/Modbus/OPCUA 不回归),
+  前端 vue-tsc 全绿。
 
-目标进度: Modbus 三方式 + IEC102 主从已达成;OPC UA 步骤1 已达成;
-剩余: OPC UA 步骤2(send_control Write)+ MQTT 北向输出(步骤3-4)。
+目标进度: Modbus 三方式 + IEC102 主从 + OPC UA(步骤1 采集/步骤2 遥控)已达成;MQTT 北向(步骤3)已达成;
+剩余: 步骤4 前端 MQTT 配置 UI + 视觉审查。
 
 遗留说明(均按用户要求不触碰):
 - TSDB 存储模式(row/column)与 InfluxDB name 字段(P2-3「串名」);

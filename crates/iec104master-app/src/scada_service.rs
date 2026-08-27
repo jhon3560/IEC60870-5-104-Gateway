@@ -697,6 +697,42 @@ pub fn test_influx(cfg: crate::scada_influx::InfluxConfig) -> Result<String, Str
 }
 
 // ---------------------------------------------------------------------------
+// MQTT
+// ---------------------------------------------------------------------------
+
+const MQTT_SETTING_KEY: &str = "mqtt_config";
+
+pub fn get_mqtt_config(scada: &Arc<ScadaState>) -> crate::scada_mqtt::MqttConfig {
+    let mut cfg = scada.runtime.mqtt.config();
+    // 脱敏: 密码不回显;前端约定"密码留空=保持不变"。
+    cfg.password = String::new();
+    cfg
+}
+
+pub fn get_mqtt_stats(scada: &Arc<ScadaState>) -> crate::scada_mqtt::MqttStats {
+    scada.runtime.mqtt.stats()
+}
+
+pub fn save_mqtt_config(
+    scada: &Arc<ScadaState>,
+    mut cfg: crate::scada_mqtt::MqttConfig,
+) -> Result<(), String> {
+    cfg.validate()?;
+    // 密码留空 = 保持不变(脱敏回显后的正常保存路径)。
+    if cfg.password.is_empty() {
+        cfg.password = scada.runtime.mqtt.config().password;
+    }
+    let json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
+    err(scada.db.set_setting(MQTT_SETTING_KEY, &json))?;
+    scada.runtime.mqtt.update_config(cfg);
+    Ok(())
+}
+
+pub fn test_mqtt(cfg: crate::scada_mqtt::MqttConfig) -> Result<String, String> {
+    crate::scada_mqtt::MqttSink::test(&cfg)
+}
+
+// ---------------------------------------------------------------------------
 // 集群
 // ---------------------------------------------------------------------------
 

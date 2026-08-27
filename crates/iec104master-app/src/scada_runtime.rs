@@ -209,6 +209,8 @@ pub struct RuntimeManager {
     soe_tx: mpsc::UnboundedSender<SoeRecord>,
     /// InfluxDB 1.x 时序存储 sink(可热开关)。
     pub influx: Arc<crate::scada_influx::InfluxSink>,
+    /// MQTT 北向输出 sink(可热开关)。
+    pub mqtt: Arc<crate::scada_mqtt::MqttSink>,
     /// 集群门控(可选): 启用后仅"本节点拥有"的子站允许拉起链路。
     pub cluster: RwLock<Option<Arc<crate::scada_cluster::ClusterManager>>>,
 }
@@ -216,6 +218,15 @@ pub struct RuntimeManager {
 /// 从 DB 设置读取 Influx 配置(缺省用默认值)。
 pub fn load_influx_config(db: &Database) -> crate::scada_influx::InfluxConfig {
     db.get_setting("influx_config")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// 从 DB 设置读取 MQTT 配置(缺省用默认值)。
+pub fn load_mqtt_config(db: &Database) -> crate::scada_mqtt::MqttConfig {
+    db.get_setting("mqtt_config")
         .ok()
         .flatten()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -256,6 +267,8 @@ impl RuntimeManager {
             .expect("failed to spawn SOE archive thread");
         let influx_cfg = load_influx_config(&db);
         let influx = crate::scada_influx::InfluxSink::new(influx_cfg);
+        let mqtt_cfg = load_mqtt_config(&db);
+        let mqtt = crate::scada_mqtt::MqttSink::new(mqtt_cfg);
         let (events, _) = tokio::sync::broadcast::channel::<ScadaEvent>(2048);
         Arc::new(Self {
             events,
@@ -263,6 +276,7 @@ impl RuntimeManager {
             stations: RwLock::new(HashMap::new()),
             soe_tx,
             influx,
+            mqtt,
             cluster: RwLock::new(None),
         })
     }
@@ -821,6 +835,13 @@ impl StationRuntime {
                     .filter(|&t| t > 0)
                     .unwrap_or(now_ms);
                 mgr.influx.push_point(&self.station_id, p.clone(), ts_ms);
+            }
+        }
+
+        // MQTT 北向输出(变位,与 InfluxSink 平行 push)。
+        if let Some(mgr) = &mgr {
+            for p in &changed {
+                mgr.mqtt.push_point(&self.station_id, p);
             }
         }
 
