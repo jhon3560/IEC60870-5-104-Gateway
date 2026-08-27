@@ -573,6 +573,11 @@ mod tests {
     use opcua::server::address_space::{AccessLevel, UserAccessLevel};
     use opcua::server::builder::ServerBuilder;
 
+    /// 串行化两个内嵌 OPC UA server 的集成测试,消除 `free_port` 的 TOCTOU 竞态:
+    /// 释放端口后到 server 绑定前的窗口内,并行跑的另一个测试可能抢到同一端口,
+    /// 导致 AddrInUse(workspace 并行时偶发)。两个测试串行后,任一时刻只绑定一个端口。
+    static OPCUA_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn free_port() -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
@@ -691,6 +696,7 @@ mod tests {
     /// received_data 出现布尔/数值/累计量三映射点。
     #[tokio::test]
     async fn opcua_poll_reads_points_from_embedded_server() {
+        let _guard = OPCUA_TEST_LOCK.lock().await;
         let port = free_port();
         let pki_dir = std::env::temp_dir().join(format!("iec104sim-opcua-test-{}", std::process::id()));
         std::fs::create_dir_all(&pki_dir).ok();
@@ -770,6 +776,7 @@ mod tests {
     /// send_control(single/setpoint) → 读回值变化。
     #[tokio::test]
     async fn opcua_write_remote_control() {
+        let _guard = OPCUA_TEST_LOCK.lock().await;
         let port = free_port();
         let pki_dir = std::env::temp_dir().join(format!(
             "iec104sim-opcua-test-{}-w",

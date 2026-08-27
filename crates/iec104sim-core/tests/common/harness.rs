@@ -16,9 +16,28 @@ use iec104sim_core::slave::{
 use super::helpers::{wait_for_master_connected, DEFAULT_TIMEOUT};
 
 /// 分配一个空闲的 TCP 端口供测试 server 使用。
+///
+/// 不用 `bind(0)` 直接返回(释放后 server 再绑的 TOCTOU): 同进程并行测试可能
+/// 在释放窗口抢到同一端口,导致偶发 AddrInUse。改为**进程内单调递增计数**分配
+/// 互不相同的端口,基址随 PID 偏移以降低跨进程(不同测试二进制并行)争抢概率;
+/// 每次分配先探测端口可用性,占用则递增继续,确保返回的端口此刻可绑定。
 pub fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::OnceLock;
+    static COUNTER: OnceLock<AtomicU32> = OnceLock::new();
+    let counter = COUNTER.get_or_init(|| {
+        // 基址: 进程 PID 取模偏移,避免同机并行进程都从同一高位端口开始。
+        let pid_seed = ((std::process::id() as u32) % 400) * 100;
+        AtomicU32::new(20000 + pid_seed)
+    });
+    loop {
+        let p = counter.fetch_add(1, Ordering::Relaxed);
+        let port = ((p % 30000) + 20000) as u16; // 20000..49999
+        // 探测该端口此刻是否为(可被本进程)绑定;占用则换下一个。
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 /// 构造 Slave 端的可配参数。所有字段都有默认,链式调用按需覆盖。

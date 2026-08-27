@@ -89,19 +89,6 @@ impl InfluxConfig {
         Ok(())
     }
 
-    fn write_endpoint(&self) -> String {
-        let path = if self.storage_type == "victoria" && self.vm_cluster {
-            "/insert/0/influx/write"
-        } else {
-            "/write"
-        };
-        format!("{}{}?db={}&precision=ms", self.url.trim_end_matches('/'), path, self.database)
-    }
-
-    fn ping_endpoint(&self) -> String {
-        format!("{}/ping", self.url.trim_end_matches('/'))
-    }
-
     pub fn auth_header(&self) -> Option<String> {
         if self.username.is_empty() {
             None
@@ -113,6 +100,142 @@ impl InfluxConfig {
                 base64::engine::general_purpose::STANDARD.encode(cred.as_bytes())
             ))
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 存储后端抽象(StorageBackend trait + 具体后端)
+// ---------------------------------------------------------------------------
+
+/// 存储后端抽象。行协议编码(line protocol)由上层负责,此处只管把一批行协议
+/// body 写到目标后端,以及测试连通性。为未来 TimescaleDB/PostgreSQL 等留扩展点。
+/// 后端由 `InfluxConfig.storage_type` 选择,运行时热切换(改配置即换后端对象)。
+///
+/// 说明: 配置仍沿用 `InfluxConfig`(其已包含 storage_type / vm_cluster / 维多利亚选项),
+/// 作为全局存储配置传入后端,避免破坏前/后端既有 API 契约。
+pub trait StorageBackend: Send + Sync {
+    /// 后端标识: "influx" | "victoria" | ...
+    fn kind(&self) -> &'static str;
+    /// 写一批行协议 body。
+    fn write(&self, agent: &ureq::Agent, cfg: &InfluxConfig, body: &str) -> Result<(), String>;
+    /// 测试连通性,返回诊断串。
+    fn test(&self, agent: &ureq::Agent, cfg: &InfluxConfig) -> Result<String, String>;
+}
+
+/// InfluxDB 1.x 后端: POST /write?db={db}&precision=ms;test 用 /ping 读版本串。
+pub struct Influx1xBackend;
+
+impl Influx1xBackend {
+    pub fn write_url(&self, cfg: &InfluxConfig) -> String {
+        format!("{}/write?db={}&precision=ms", cfg.url.trim_end_matches('/'), cfg.database)
+    }
+    pub fn test_url(&self, cfg: &InfluxConfig) -> String {
+        format!("{}/ping", cfg.url.trim_end_matches('/'))
+    }
+}
+
+impl StorageBackend for Influx1xBackend {
+    fn kind(&self) -> &'static str {
+        "influx"
+    }
+    fn write(&self, agent: &ureq::Agent, cfg: &InfluxConfig, body: &str) -> Result<(), String> {
+        let mut req = agent.post(&self.write_url(cfg));
+        if let Some(auth) = cfg.auth_header() {
+            req = req.set("Authorization", &auth);
+        }
+        let resp = req
+            .set("Content-Type", "text/plain")
+            .send_string(body)
+            .map_err(|e| format!("写入失败: {e}"))?;
+        let status = resp.status();
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            let detail = resp
+                .into_string()
+                .unwrap_or_default()
+                .chars()
+                .take(300)
+                .collect::<String>();
+            Err(format!("InfluxDB 返回 HTTP {status}: {detail}"))
+        }
+    }
+    fn test(&self, agent: &ureq::Agent, cfg: &InfluxConfig) -> Result<String, String> {
+        let mut req = agent.get(&self.test_url(cfg));
+        if let Some(auth) = cfg.auth_header() {
+            req = req.set("Authorization", &auth);
+        }
+        let resp = req.call().map_err(|e| format!("连接失败: {e}"))?;
+        // 1.8 返回 X-Influxdb-Version;1.11+ 改返 X-Influxdb-Build。
+        let version = resp
+            .header("X-Influxdb-Version")
+            .or_else(|| resp.header("X-Influxdb-Build"))
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "1.x".into());
+        Ok(version)
+    }
+}
+
+/// VictoriaMetrics 后端: 单机同 /write,集群走 /insert/0/influx/write;test 用 /health。
+pub struct VictoriaBackend;
+
+impl VictoriaBackend {
+    pub fn write_url(&self, cfg: &InfluxConfig) -> String {
+        let path = if cfg.vm_cluster { "/insert/0/influx/write" } else { "/write" };
+        format!("{}{}?db={}&precision=ms", cfg.url.trim_end_matches('/'), path, cfg.database)
+    }
+    pub fn test_url(&self, cfg: &InfluxConfig) -> String {
+        format!("{}/health", cfg.url.trim_end_matches('/'))
+    }
+}
+
+impl StorageBackend for VictoriaBackend {
+    fn kind(&self) -> &'static str {
+        "victoria"
+    }
+    fn write(&self, agent: &ureq::Agent, cfg: &InfluxConfig, body: &str) -> Result<(), String> {
+        let mut req = agent.post(&self.write_url(cfg));
+        if let Some(auth) = cfg.auth_header() {
+            req = req.set("Authorization", &auth);
+        }
+        let resp = req
+            .set("Content-Type", "text/plain")
+            .send_string(body)
+            .map_err(|e| format!("写入失败: {e}"))?;
+        let status = resp.status();
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            let detail = resp
+                .into_string()
+                .unwrap_or_default()
+                .chars()
+                .take(300)
+                .collect::<String>();
+            Err(format!("VictoriaMetrics 返回 HTTP {status}: {detail}"))
+        }
+    }
+    fn test(&self, agent: &ureq::Agent, cfg: &InfluxConfig) -> Result<String, String> {
+        let mut req = agent.get(&self.test_url(cfg));
+        if let Some(auth) = cfg.auth_header() {
+            req = req.set("Authorization", &auth);
+        }
+        let resp = req.call().map_err(|e| format!("连接失败: {e}"))?;
+        let body = resp.into_string().unwrap_or_default();
+        if body.trim() == "OK" {
+            Ok("VictoriaMetrics (OK)".into())
+        } else {
+            Err(format!("VictoriaMetrics 异常: {body}"))
+        }
+    }
+}
+
+/// 按 storage_type 选择后端对象(运行时热切换: 改配置即换后端)。
+pub fn make_backend(cfg: &InfluxConfig) -> Box<dyn StorageBackend> {
+    if cfg.storage_type == "victoria" {
+        Box::new(VictoriaBackend)
+    } else {
+        Box::new(Influx1xBackend)
     }
 }
 
@@ -160,29 +283,40 @@ pub struct InfluxStats {
 
 pub struct InfluxSink {
     cfg: Arc<RwLock<InfluxConfig>>,
+    /// 当前存储后端(按 storage_type 选择,热切换时重建)。
+    backend: Arc<RwLock<Box<dyn StorageBackend>>>,
     tx: SyncSender<InfluxItem>,
     stats: Arc<RwLock<InfluxStats>>,
 }
 
 impl InfluxSink {
     pub fn new(cfg: InfluxConfig) -> Arc<Self> {
+        let backend = make_backend(&cfg);
+        Self::new_with_backend(cfg, backend)
+    }
+
+    fn new_with_backend(cfg: InfluxConfig, backend: Box<dyn StorageBackend>) -> Arc<Self> {
         let cfg = Arc::new(RwLock::new(cfg));
+        let backend = Arc::new(RwLock::new(backend));
         let stats = Arc::new(RwLock::new(InfluxStats::default()));
         let (tx, rx) = sync_channel::<InfluxItem>(CHANNEL_CAP);
-        let sink = Arc::new(Self { cfg: cfg.clone(), tx, stats: stats.clone() });
+        let sink = Arc::new(Self { cfg: cfg.clone(), backend: backend.clone(), tx, stats: stats.clone() });
 
         let cfg_t = cfg.clone();
+        let backend_t = backend.clone();
         let stats_t = stats.clone();
         std::thread::Builder::new()
             .name("scada-influx-sink".into())
-            .spawn(move || sink_loop(rx, cfg_t, stats_t))
+            .spawn(move || sink_loop(rx, cfg_t, backend_t, stats_t))
             .expect("failed to spawn influx sink thread");
         sink
     }
 
-    /// 热更新配置。
+    /// 热更新配置;storage_type 变化时重建后端对象(运行时热切换)。
     pub fn update_config(&self, cfg: InfluxConfig) {
+        let backend = make_backend(&cfg);
         *self.cfg.write().unwrap() = cfg;
+        *self.backend.write().unwrap() = backend;
     }
 
     pub fn config(&self) -> InfluxConfig {
@@ -218,40 +352,20 @@ impl InfluxSink {
     }
 
     /// 测试连接: InfluxDB 返回版本串;VictoriaMetrics 返回健康状态。
+    /// 按 storage_type 选择后端并调用其 test()。
     pub fn test(cfg: &InfluxConfig) -> Result<String, String> {
         cfg.validate()?;
         let agent = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build();
-        if cfg.storage_type == "victoria" {
-            let mut req = agent.get(&format!("{}/health", cfg.url.trim_end_matches('/')));
-            if let Some(auth) = cfg.auth_header() {
-                req = req.set("Authorization", &auth);
-            }
-            let resp = req.call().map_err(|e| format!("连接失败: {e}"))?;
-            let body = resp.into_string().unwrap_or_default();
-            return if body.trim() == "OK" {
-                Ok("VictoriaMetrics (OK)".into())
-            } else {
-                Err(format!("VictoriaMetrics 异常: {body}"))
-            };
-        }
-        let mut req = agent.get(&cfg.ping_endpoint());
-        if let Some(auth) = cfg.auth_header() {
-            req = req.set("Authorization", &auth);
-        }
-        let resp = req
-            .call()
-            .map_err(|e| format!("连接失败: {e}"))?;
-        // 1.8 返回 X-Influxdb-Version;1.11+ 改返 X-Influxdb-Build。
-        let version = resp
-            .header("X-Influxdb-Version")
-            .or_else(|| resp.header("X-Influxdb-Build"))
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "1.x".into());
-        Ok(version)
+        make_backend(cfg).test(&agent, cfg)
     }
 }
 
-fn sink_loop(rx: Receiver<InfluxItem>, cfg: Arc<RwLock<InfluxConfig>>, stats: Arc<RwLock<InfluxStats>>) {
+fn sink_loop(
+    rx: Receiver<InfluxItem>,
+    cfg: Arc<RwLock<InfluxConfig>>,
+    backend: Arc<RwLock<Box<dyn StorageBackend>>>,
+    stats: Arc<RwLock<InfluxStats>>,
+) {
     let agent = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build();
     let mut buf: Vec<String> = Vec::with_capacity(BATCH_LINES);
     let mut last_flush = Instant::now();
@@ -275,12 +389,12 @@ fn sink_loop(rx: Receiver<InfluxItem>, cfg: Arc<RwLock<InfluxConfig>>, stats: Ar
                     buf.push(l);
                 }
                 if buf.len() >= BATCH_LINES || last_flush.elapsed() >= FLUSH_INTERVAL {
-                    flush(&agent, &cfg_now, &stats, &mut buf, &mut last_flush);
+                    flush(&agent, &cfg_now, &backend, &stats, &mut buf, &mut last_flush);
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if !buf.is_empty() && last_flush.elapsed() >= FLUSH_INTERVAL {
-                    flush(&agent, &cfg_now, &stats, &mut buf, &mut last_flush);
+                    flush(&agent, &cfg_now, &backend, &stats, &mut buf, &mut last_flush);
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -289,13 +403,14 @@ fn sink_loop(rx: Receiver<InfluxItem>, cfg: Arc<RwLock<InfluxConfig>>, stats: Ar
     // 退出前最后一冲。
     let cfg_now = cfg.read().unwrap().clone();
     if !buf.is_empty() && cfg_now.enabled {
-        flush(&agent, &cfg_now, &stats, &mut buf, &mut last_flush);
+        flush(&agent, &cfg_now, &backend, &stats, &mut buf, &mut last_flush);
     }
 }
 
 fn flush(
     agent: &ureq::Agent,
     cfg: &InfluxConfig,
+    backend: &Arc<RwLock<Box<dyn StorageBackend>>>,
     stats: &Arc<RwLock<InfluxStats>>,
     buf: &mut Vec<String>,
     last_flush: &mut Instant,
@@ -304,28 +419,8 @@ fn flush(
         return;
     }
     let body = buf.join("\n");
-    let result = (|| -> Result<(), String> {
-        let mut req = agent.post(&cfg.write_endpoint());
-        if let Some(auth) = cfg.auth_header() {
-            req = req.set("Authorization", &auth);
-        }
-        let resp = req
-            .set("Content-Type", "text/plain")
-            .send_string(&body)
-            .map_err(|e| format!("写入失败: {e}"))?;
-        let status = resp.status();
-        if (200..300).contains(&status) {
-            Ok(())
-        } else {
-            let detail = resp
-                .into_string()
-                .unwrap_or_default()
-                .chars()
-                .take(300)
-                .collect::<String>();
-            Err(format!("InfluxDB 返回 HTTP {status}: {detail}"))
-        }
-    })();
+    // 取当前后端(热切换后立即生效)。
+    let result = backend.read().unwrap().write(agent, cfg, &body);
 
     let n = buf.len();
     buf.clear();
@@ -649,5 +744,118 @@ mod tests {
         assert_eq!(stats.ok_batches, 1);
         assert_eq!(stats.ok_lines, 1);
         assert!(stats.last_ok_at.is_some());
+    }
+
+    /// 后端切换: Influx(单机/集群)与 Victoria 的 write 端点拼接正确,
+    /// 以及 storage_type 从 influx → victoria 时端点从 /write 切到 /insert/0/influx/write。
+    #[test]
+    fn backend_switch_endpoint() {
+        let mut cfg = InfluxConfig {
+            storage_type: "influx".into(),
+            enabled: true,
+            url: "http://127.0.0.1:8086".into(),
+            query_url: None,
+            vm_cluster: false,
+            sync_storage: false,
+            database: "scada".into(),
+            username: String::new(),
+            password: String::new(),
+            snapshot_interval_s: 0,
+        };
+
+        let influx = Influx1xBackend;
+        assert_eq!(influx.kind(), "influx");
+        // Influx 恒为 /write,不论 vm_cluster。
+        assert_eq!(influx.write_url(&cfg), "http://127.0.0.1:8086/write?db=scada&precision=ms");
+
+        // Victoria 单机 = /write。
+        cfg.storage_type = "victoria".into();
+        cfg.vm_cluster = false;
+        let victoria = VictoriaBackend;
+        assert_eq!(victoria.kind(), "victoria");
+        assert_eq!(victoria.write_url(&cfg), "http://127.0.0.1:8086/write?db=scada&precision=ms");
+
+        // Victoria 集群 = /insert/0/influx/write。
+        cfg.vm_cluster = true;
+        assert_eq!(victoria.write_url(&cfg), "http://127.0.0.1:8086/insert/0/influx/write?db=scada&precision=ms");
+
+        // make_backend 按 storage_type 选择后端(热切换)。
+        let b = make_backend(&cfg);
+        assert_eq!(b.kind(), "victoria");
+        cfg.storage_type = "influx".into();
+        assert_eq!(make_backend(&cfg).kind(), "influx");
+    }
+
+    /// 注入 mock 后端验证 sink 循环把行协议 body 交给 trait.write(不再内联 HTTP)。
+    #[test]
+    fn sink_loop_calls_trait_write_mock_backend() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MockBackend {
+            write_calls: Arc<AtomicUsize>,
+            last_body: Arc<std::sync::Mutex<String>>,
+        }
+        impl StorageBackend for MockBackend {
+            fn kind(&self) -> &'static str { "mock" }
+            fn write(&self, _agent: &ureq::Agent, _cfg: &InfluxConfig, body: &str) -> Result<(), String> {
+                self.write_calls.fetch_add(1, Ordering::SeqCst);
+                *self.last_body.lock().unwrap() = body.to_string();
+                Ok(())
+            }
+            fn test(&self, _agent: &ureq::Agent, _cfg: &InfluxConfig) -> Result<String, String> {
+                Ok("mock (OK)".into())
+            }
+        }
+
+        let write_calls = Arc::new(AtomicUsize::new(0));
+        let last_body = Arc::new(std::sync::Mutex::new(String::new()));
+        let backend = Box::new(MockBackend { write_calls: write_calls.clone(), last_body: last_body.clone() });
+        let cfg = InfluxConfig {
+            storage_type: "influx".into(),
+            enabled: true,
+            url: "http://127.0.0.1:8086".into(),
+            query_url: None,
+            vm_cluster: false,
+            sync_storage: false,
+            database: "scada".into(),
+            username: String::new(),
+            password: String::new(),
+            snapshot_interval_s: 0,
+        };
+        let sink = InfluxSink::new_with_backend(cfg, backend);
+        sink.push_point("RTU001", sample_point(), 1752300000000);
+        // 等 sink 线程按 1s 间隔冲一批。
+        std::thread::sleep(Duration::from_millis(1500));
+
+        assert!(write_calls.load(Ordering::SeqCst) >= 1, "sink 应调用 trait.write 至少 1 次");
+        let body = last_body.lock().unwrap().clone();
+        assert!(body.contains("scada_yc,station_id=RTU001,point_id=1,protocol=iec104,link_id=L1,name=有功功率,unit=MW value=50,"), "got {body}");
+        let stats = sink.stats();
+        assert_eq!(stats.ok_batches, 1);
+    }
+
+    /// 单元测试: Influx1x / Victoria 后端测试端点 + 鉴权头拼接。
+    #[test]
+    fn backend_test_endpoint_and_auth() {
+        let cfg = InfluxConfig {
+            storage_type: "influx".into(),
+            enabled: true,
+            url: "http://127.0.0.1:8086".into(),
+            query_url: None,
+            vm_cluster: true,
+            sync_storage: false,
+            database: "scada".into(),
+            username: "admin".into(),
+            password: "secret".into(),
+            snapshot_interval_s: 0,
+        };
+        let influx = Influx1xBackend;
+        assert_eq!(influx.test_url(&cfg), "http://127.0.0.1:8086/ping");
+        let victoria = VictoriaBackend;
+        assert_eq!(victoria.test_url(&cfg), "http://127.0.0.1:8086/health");
+        // auth 头: Basic base64(admin:secret)。
+        use base64::Engine;
+        let expect = base64::engine::general_purpose::STANDARD.encode("admin:secret");
+        assert_eq!(cfg.auth_header(), Some(format!("Basic {expect}")));
     }
 }
