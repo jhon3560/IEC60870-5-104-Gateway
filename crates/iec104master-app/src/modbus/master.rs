@@ -200,17 +200,94 @@ impl ProtocolMaster for ModbusMaster {
     ) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>> {
         let inner = self.inner.clone();
         Box::pin(async move {
+            // 在点表里找目标点,取 area/data_type/byte_order。
+            let pt = inner
+                .config
+                .points
+                .iter()
+                .find(|p| p.point_id as u32 == ioa)
+                .cloned();
+            let Some(pt) = pt else {
+                return Err(MasterError::SendError(format!("测点 {ioa} 未配置")));
+            };
+            let addr = ioa as u16;
+            let area = if pt.modbus_area.is_empty() { "holding_reg" } else { pt.modbus_area.as_str() };
+            let dtype = if pt.modbus_data_type.is_empty() { "u16" } else { pt.modbus_data_type.as_str() };
+            let byte_order = if pt.modbus_byte_order.is_empty() { "big" } else { pt.modbus_byte_order.as_str() };
+
+            let mut guard = inner.transport.lock().await;
+            let t = guard.as_mut().ok_or(MasterError::NotConnected)?;
+
             match kind.as_str() {
-                // 步骤1: single 分支写保持寄存器(线圈写留给步骤4,含 area 区分)。
-                "single" => {
-                    let mut guard = inner.transport.lock().await;
-                    let t = guard.as_mut().ok_or(MasterError::NotConnected)?;
-                    t.write_single_register(ioa as u16, value as u16)
+                "single" => match area {
+                    "coil" => {
+                        t.write_single_coil(addr, value != 0.0)
+                            .await
+                            .map_err(MasterError::SendError)?;
+                        Ok(())
+                    }
+                    "holding_reg" => {
+                        let v = encode_u16(dtype, value).map_err(MasterError::SendError)?;
+                        t.write_single_register(addr, v)
+                            .await
+                            .map_err(MasterError::SendError)?;
+                        let back = t
+                            .read_holding_registers(addr, 1)
+                            .await
+                            .map_err(MasterError::SendError)?;
+                        if back.first().copied() != Some(v) {
+                            return Err(MasterError::SendError("写回校验失败".into()));
+                        }
+                        Ok(())
+                    }
+                    _ => Err(MasterError::SendError(format!("区 {area} 不支持写命令"))),
+                },
+                "double" | "step" => {
+                    // 步位/双点命令: holding_reg 写 0..3 值。
+                    if area != "holding_reg" {
+                        return Err(MasterError::SendError(format!("区 {area} 不支持写命令")));
+                    }
+                    let v = (value as u8).min(3) as u16;
+                    t.write_single_register(addr, v)
                         .await
-                        .map_err(MasterError::SendError)
+                        .map_err(MasterError::SendError)?;
+                    Ok(())
+                }
+                "setpoint" => {
+                    if area != "holding_reg" {
+                        return Err(MasterError::SendError(format!("区 {area} 不支持写命令")));
+                    }
+                    let width = reg_width(dtype);
+                    if width == 1 {
+                        let v = encode_u16(dtype, value).map_err(MasterError::SendError)?;
+                        t.write_single_register(addr, v)
+                            .await
+                            .map_err(MasterError::SendError)?;
+                        let back = t
+                            .read_holding_registers(addr, 1)
+                            .await
+                            .map_err(MasterError::SendError)?;
+                        if back.first().copied() != Some(v) {
+                            return Err(MasterError::SendError("写回校验失败".into()));
+                        }
+                    } else {
+                        let words = encode_words(dtype, value, byte_order)
+                            .map_err(MasterError::SendError)?;
+                        t.write_multiple_registers(addr, &words)
+                            .await
+                            .map_err(MasterError::SendError)?;
+                        let back = t
+                            .read_holding_registers(addr, 2)
+                            .await
+                            .map_err(MasterError::SendError)?;
+                        if back != words {
+                            return Err(MasterError::SendError("写回校验失败".into()));
+                        }
+                    }
+                    Ok(())
                 }
                 other => Err(MasterError::SendError(format!(
-                    "Modbus 暂不支持命令类型: {other}"
+                    "Modbus 不支持命令类型: {other}"
                 ))),
             }
         })
@@ -266,6 +343,33 @@ fn asdu_for(category: &str) -> AsduTypeId {
         "YX" => AsduTypeId::MSpNa1,
         _ => AsduTypeId::MMeNc1,
     }
+}
+
+/// 单寄存器写值编码(逆向 decode_num)。
+fn encode_u16(data_type: &str, value: f64) -> Result<u16, String> {
+    match data_type {
+        "u32" | "i32" | "f32" => {
+            Err(format!("{data_type} 需双寄存器写入,不能写单寄存器"))
+        }
+        "i16" => Ok((value as i16) as u16),
+        _ => Ok(value as u16), // u16 默认
+    }
+}
+
+/// 双寄存器写值拆字(逆向 regs_to_u32): big=高字在前, little/word_swap=低字在前。
+fn encode_words(data_type: &str, value: f64, byte_order: &str) -> Result<Vec<u16>, String> {
+    let v32: u32 = match data_type {
+        "u32" => value as u32,
+        "i32" => value as i32 as u32,
+        "f32" => (value as f32).to_bits(),
+        _ => return Err(format!("{data_type} 非双寄存器类型")),
+    };
+    let hi = (v32 >> 16) as u16;
+    let lo = v32 as u16;
+    Ok(match byte_order {
+        "little" | "word_swap" => vec![lo, hi],
+        _ => vec![hi, lo],
+    })
 }
 
 /// 读线圈/离散输入区(位打包,连续地址合并批量读),映射 SinglePoint。
@@ -881,6 +985,210 @@ mod step3_tests {
         assert!(matches!(&pts[&20], (AsduTypeId::MSpNa1, DataPointValue::SinglePoint { value: false })));
         assert!(matches!(&pts[&100], (AsduTypeId::MMeNc1, DataPointValue::ShortFloat { value }) if *value == 1234.0));
         assert!(matches!(&pts[&200], (AsduTypeId::MMeNc1, DataPointValue::ShortFloat { value }) if *value == 42.0));
+        m.disconnect().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod step4_tests {
+    use super::*;
+    use crate::scada_db::Point;
+    use crate::scada_runtime::ProtocolMaster;
+    use std::collections::HashMap;
+    use std::future::{ready, Ready};
+    use std::sync::Mutex as StdMutex;
+    use tokio::net::TcpListener;
+    use tokio_modbus::server::{self, Service};
+    use tokio_modbus::{ExceptionCode, Request, Response};
+
+    /// 支持读 + 写的内存从站(线圈 + 保持寄存器)。broken_addrs 里的地址写后不生效。
+    struct WriteService {
+        coils: Arc<StdMutex<HashMap<u16, bool>>>,
+        holding: Arc<StdMutex<HashMap<u16, u16>>>,
+        broken_addrs: Vec<u16>,
+    }
+
+    impl Service for WriteService {
+        type Request = Request<'static>;
+        type Response = Response;
+        type Exception = ExceptionCode;
+        type Future = Ready<Result<Response, ExceptionCode>>;
+
+        fn call(&self, req: Self::Request) -> Self::Future {
+            match req {
+                Request::ReadCoils(addr, cnt) => {
+                    let g = self.coils.lock().unwrap();
+                    let v = (0..cnt).map(|i| *g.get(&(addr + i)).unwrap_or(&false)).collect();
+                    ready(Ok(Response::ReadCoils(v)))
+                }
+                Request::ReadHoldingRegisters(addr, cnt) => {
+                    let g = self.holding.lock().unwrap();
+                    let v = (0..cnt).map(|i| *g.get(&(addr + i)).unwrap_or(&0)).collect();
+                    ready(Ok(Response::ReadHoldingRegisters(v)))
+                }
+                Request::WriteSingleCoil(addr, coil) => {
+                    self.coils.lock().unwrap().insert(addr, coil);
+                    ready(Ok(Response::WriteSingleCoil(addr, coil)))
+                }
+                Request::WriteSingleRegister(addr, word) => {
+                    if !self.broken_addrs.contains(&addr) {
+                        self.holding.lock().unwrap().insert(addr, word);
+                    }
+                    ready(Ok(Response::WriteSingleRegister(addr, word)))
+                }
+                Request::WriteMultipleRegisters(addr, words) => {
+                    let mut g = self.holding.lock().unwrap();
+                    for (i, w) in words.iter().enumerate() {
+                        if !self.broken_addrs.contains(&(addr + i as u16)) {
+                            g.insert(addr + i as u16, *w);
+                        }
+                    }
+                    ready(Ok(Response::WriteMultipleRegisters(addr, words.len() as u16)))
+                }
+                _ => ready(Err(ExceptionCode::IllegalFunction)),
+            }
+        }
+    }
+
+    fn write_service(broken: Vec<u16>) -> (Arc<WriteService>, Arc<StdMutex<HashMap<u16, bool>>>, Arc<StdMutex<HashMap<u16, u16>>>) {
+        let coils = Arc::new(StdMutex::new(HashMap::new()));
+        let holding = Arc::new(StdMutex::new(HashMap::new()));
+        holding.lock().unwrap().insert(100, 0);
+        let svc = Arc::new(WriteService {
+            coils: coils.clone(),
+            holding: holding.clone(),
+            broken_addrs: broken,
+        });
+        (svc, coils, holding)
+    }
+
+    async fn spawn_write_server(svc: Arc<WriteService>) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = server::tcp::Server::new(listener);
+        let svc = {
+            let s = svc.clone();
+            move |_a: std::net::SocketAddr| -> std::io::Result<Option<Arc<WriteService>>> {
+                Ok(Some(s.clone()))
+            }
+        };
+        let on_connected = move |stream, addr| {
+            let svc = svc.clone();
+            async move { server::tcp::accept_tcp_connection(stream, addr, svc) }
+        };
+        tokio::spawn(async move {
+            let _ = server.serve(&on_connected, |_| {}).await;
+        });
+        addr
+    }
+
+    fn mk_point(point_id: i32, category: &str, area: &str, data_type: &str) -> Point {
+        Point {
+            id: 0,
+            station_id: "RTU001".into(),
+            point_id,
+            target_name: format!("P{point_id}"),
+            category: category.into(),
+            asdu_type_id: 0,
+            unit: String::new(),
+            scale: None,
+            offset: None,
+            invert: false,
+            range_lo: None,
+            range_hi: None,
+            modbus_area: area.into(),
+            modbus_data_type: data_type.into(),
+            modbus_byte_order: "big".into(),
+        }
+    }
+
+    /// 双寄存器拆字(逆向 regs_to_u32)。
+    #[test]
+    fn encode_words_splits_by_byte_order() {
+        // f32 1.0 = 0x3F800000。
+        assert_eq!(encode_words("f32", 1.0, "big").unwrap(), vec![0x3F80, 0x0000]);
+        assert_eq!(encode_words("f32", 1.0, "little").unwrap(), vec![0x0000, 0x3F80]);
+        assert_eq!(encode_words("f32", 1.0, "word_swap").unwrap(), vec![0x0000, 0x3F80]);
+        assert_eq!(encode_words("u32", 0x1234_5678u32 as f64, "big").unwrap(), vec![0x1234, 0x5678]);
+        assert_eq!(encode_words("u32", 0x1234_5678u32 as f64, "little").unwrap(), vec![0x5678, 0x1234]);
+        assert!(encode_words("u16", 1.0, "big").is_err(), "单寄存器类型应拒绝拆字");
+    }
+
+    /// 写线圈: single + area=coil → write_single_coil,从站线圈翻转,read_coils 读回一致。
+    #[tokio::test]
+    async fn write_single_coil_flips_and_reads_back() {
+        let (svc, coils, _) = write_service(vec![]);
+        let addr = spawn_write_server(svc).await;
+        let mut m = ModbusMaster::new(ModbusConfig {
+            transport: TransportConfig::Tcp { addr },
+            slave_id: 1,
+            poll_interval: Duration::from_millis(1000),
+            ca: 1,
+            points: vec![mk_point(10, "YX", "coil", "u16")],
+        });
+        m.connect().await.unwrap();
+        m.send_control("single".into(), 10, 1.0, false, 0, 1).await.unwrap();
+        assert_eq!(*coils.lock().unwrap().get(&10).unwrap_or(&false), true);
+        m.send_control("single".into(), 10, 0.0, false, 0, 1).await.unwrap();
+        assert_eq!(*coils.lock().unwrap().get(&10).unwrap_or(&true), false);
+        m.disconnect().await.unwrap();
+    }
+
+    /// 写保持寄存器 + read-back 校验通过(从站正常写)。
+    #[tokio::test]
+    async fn write_single_register_readback_ok() {
+        let (svc, _, holding) = write_service(vec![]);
+        let addr = spawn_write_server(svc).await;
+        let mut m = ModbusMaster::new(ModbusConfig {
+            transport: TransportConfig::Tcp { addr },
+            slave_id: 1,
+            poll_interval: Duration::from_millis(1000),
+            ca: 1,
+            points: vec![mk_point(100, "YC", "holding_reg", "u16")],
+        });
+        m.connect().await.unwrap();
+        m.send_control("single".into(), 100, 777.0, false, 0, 1).await.unwrap();
+        assert_eq!(*holding.lock().unwrap().get(&100).unwrap(), 777);
+        m.disconnect().await.unwrap();
+    }
+
+    /// 写后读回不一致(从站写不生效)→ 返回「写回校验失败」。
+    #[tokio::test]
+    async fn write_register_readback_mismatch_errors() {
+        let (svc, _, _) = write_service(vec![100]); // 地址 100 写后不生效
+        let addr = spawn_write_server(svc).await;
+        let mut m = ModbusMaster::new(ModbusConfig {
+            transport: TransportConfig::Tcp { addr },
+            slave_id: 1,
+            poll_interval: Duration::from_millis(1000),
+            ca: 1,
+            points: vec![mk_point(100, "YC", "holding_reg", "u16")],
+        });
+        m.connect().await.unwrap();
+        let r = m.send_control("single".into(), 100, 777.0, false, 0, 1).await;
+        assert!(r.is_err(), "读回不一致应返回错误");
+        assert!(r.unwrap_err().to_string().contains("写回校验失败"));
+        m.disconnect().await.unwrap();
+    }
+
+    /// setpoint 双寄存器 f32: write_multiple_registers 拆字 + read-back 校验。
+    #[tokio::test]
+    async fn setpoint_f32_writes_two_registers() {
+        let (svc, _, holding) = write_service(vec![]);
+        let addr = spawn_write_server(svc).await;
+        let mut m = ModbusMaster::new(ModbusConfig {
+            transport: TransportConfig::Tcp { addr },
+            slave_id: 1,
+            poll_interval: Duration::from_millis(1000),
+            ca: 1,
+            points: vec![mk_point(100, "YC", "holding_reg", "f32")],
+        });
+        m.connect().await.unwrap();
+        m.send_control("setpoint".into(), 100, 1.0, false, 0, 1).await.unwrap();
+        let h = holding.lock().unwrap();
+        // big 字节序: 1.0f32 = 0x3F800000 → [0x3F80, 0x0000]。
+        assert_eq!(*h.get(&100).unwrap(), 0x3F80);
+        assert_eq!(*h.get(&101).unwrap(), 0x0000);
         m.disconnect().await.unwrap();
     }
 }

@@ -74,4 +74,19 @@ impl ModbusTransport for TcpTransport {
                 .map_err(|e| e.to_string())
         })
     }
+
+    fn write_multiple_registers(
+        &mut self,
+        addr: u16,
+        values: &[u16],
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        let values = values.to_vec();
+        Box::pin(async move {
+            self.ctx
+                .write_multiple_registers(addr, &values)
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())
+        })
+    }
 }

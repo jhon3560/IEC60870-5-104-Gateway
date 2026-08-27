@@ -183,4 +183,27 @@ impl ModbusTransport for UdpTransport {
             Ok(())
         })
     }
+
+    fn write_multiple_registers(
+        &mut self,
+        addr: u16,
+        values: &[u16],
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        let cnt = values.len() as u16;
+        let mut pdu = vec![
+            0x10,
+            (addr >> 8) as u8,
+            addr as u8,
+            (cnt >> 8) as u8,
+            cnt as u8,
+            (cnt * 2) as u8,
+        ];
+        for v in values {
+            pdu.extend_from_slice(&v.to_be_bytes());
+        }
+        Box::pin(async move {
+            self.request(&pdu, 0x10).await?;
+            Ok(())
+        })
+    }
 }

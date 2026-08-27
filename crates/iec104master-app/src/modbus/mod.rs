@@ -46,4 +46,9 @@ pub trait ModbusTransport: Send {
         addr: u16,
         v: u16,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
+    fn write_multiple_registers(
+        &mut self,
+        addr: u16,
+        values: &[u16],
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
 }
