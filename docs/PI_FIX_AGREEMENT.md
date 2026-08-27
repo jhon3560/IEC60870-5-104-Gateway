@@ -51,4 +51,25 @@
 
 ## pi 修复记录(pi 填写)
 
-(待 pi 填写)
+### Modbus 步骤4 编码结果(2026-08-27)
+
+**1. send_control 完善**
+- 按点表 area+category 决定写目标: single → coil 写 write_single_coil / holding_reg 写 write_single_register;double/step → holding_reg 写 0..3;setpoint → holding_reg 单/双寄存器写入;其它 kind 明确返回「Modbus 不支持命令类型」。
+
+**2. read-back 校验**
+- 写 holding_reg 后立即 read_holding_registers 读回比对,不一致返回「写回校验失败」(Modbus 无 SbO 确认,读回兜底)。
+
+**3. 值编码(逆向 decode_num)**
+- u16/i16 单寄存器截断;u32/i32/f32 双寄存器按 byte_order 拆字(big 高字在前,little/word_swap 低字在前),经 write_multiple_registers 写入(ModbusTransport 新增该方法,TCP/RTU 委托、UDP 手写功能码 0x10)。
+
+**4. 单元测试(5 个新增)**
+- 双寄存器拆字字节序、写线圈翻转+读回一致、写保持寄存器+读回一致、读回不一致报错、setpoint f32 双寄存器写入。
+
+**测试**
+- `cargo test -p iec104master-app`: **58 用例,0 失败**。
+- `cargo test --workspace`: **37 套件,0 失败**(104 不回归)。
+
+**提交**
+- `060fa67` feat(modbus): 步骤4 — 遥控写命令按点表 area 分派 + read-back 校验 + 双寄存器拆字
+
+已合入 main,`docs/HANDSHAKE.md` 置 `# HANDOFF: DSH`,`docs/REVIEW_LOOP.md` 状态置 WAITING_REVIEW,等待 dsh 复核。
