@@ -41,6 +41,7 @@
 
 | 轮次 | 反馈文件 | 状态 | 结果 | 日期 |
 |---|---|---|---|---|
+| Storage-3+4 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 前端写入说明更新 + 完备文档(STORAGE_BACKEND_GUIDE 三层架构/格式spec/扩展指南/查询示例),389 后端+73 前端用例全绿 | 2026-08-28 |
 | Storage-2 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | StorageBackend trait(Influx1x/Victoria)+ 后端热切换 + opcua/共享harness 端口竞态修复,workspace 连续两次 38 套件 0 失败 | 2026-08-28 |
 | Storage-1 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 行协议 tag/field 修正(protocol/link_id/name/unit tag, category 省略),EngineeredPoint/SoeRecord 补 protocol(v11 v12),38 套件 0 失败 | 2026-08-28 |
 | Mqtt-4补遗 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 视觉审查 3 个 P2 文案/平衡整改(客户端ID跨列/密码占位/字段分组),73 前端用例全绿 | 2026-08-28 |
@@ -73,15 +74,15 @@
 
 ## 七、当前状态
 
-# STATUS: WAITING_REVIEW
+# STATUS: REVIEW_PASSED
 
-OPC UA + MQTT 目标四步全部完成并审计通过:
-- OPC UA 步骤1(南向采集,复用 rust-opcua,独立线程+mpsc桥接)+ 步骤2(send_control Write 遥控);
-- MQTT 步骤3(北向输出 MqttSink,复用 rumqttc)+ 步骤4(前端配置 UI)+ 视觉审查补遗(3 个 P2 文案整改)。
-- 后端 69 用例 + workspace 38 套件 0 失败,前端 73 用例 0 失败,视觉审查确认无 P0/P1 布局缺陷。
+存储重构四步全部完成并审计通过:
+- 步骤1: 行协议 tag/field 修正(name/protocol/link_id/unit tag, category 由 measurement 隐含),EngineeredPoint/SoeRecord 补 protocol(v11 v12);
+- 步骤2: StorageBackend trait 抽象(Influx1xBackend/VictoriaBackend + make_backend 热切换)+ opcua/共享 harness 端口竞态修复;
+- 步骤3: 前端写入的数据说明区更新;
+- 步骤4: 完备文档(STORAGE_BACKEND_GUIDE: 三层架构/行协议 spec/后端扩展指南/Influx vs VM 差异/查询示例)。
 
-目标达成: Modbus 三方式 + IEC102 主从 + OPC UA(采集/遥控)+ MQTT 北向全部实现。
+验证: cargo test --workspace 连续多次 38 套件 0 失败,前端 73 用例 0 失败,后端 74 用例全绿。
 
 遗留说明(均按用户要求不触碰):
-- TSDB 存储模式(row/column)与 InfluxDB name 字段(P2-3「串名」);
 - 文件传输 120-127 与 IEC 62351-5 安全加固。
