@@ -1,0 +1,714 @@
+//! OPC UA 主站驱动(步骤1: 南向采集)。
+//!
+//! opcua 0.12(locka99/rust-opcua)是**同步阻塞** API(`Session::read` 阻塞当前线程),
+//! 不能直接放进 tokio async;因此:
+//!
+//! - `connect` 用 `spawn_blocking` 建立 `ClientBuilder → Client → Session`(匿名/用户名密码),
+//!   会话常驻独立线程(`Session::run` 阻塞运行);
+//! - 后台轮询线程(同步): 周期 `read` 点表每个数值 nodeId(`NodeId::new(2, point_id)`) →
+//!   原始 `DataValue` → tokio mpsc channel 发回;
+//! - 桥接线程(tokio): 从 mpsc Receiver 收值,按点表分类映射
+//!   `DataPoint`(ioa=point_id; YX→MSpNa1、SOE→MSpTb1、YC→MMeNc1、KWH→MItNa1) →
+//!   `received_data.insert`;
+//! - `refresh_all` 经 channel 通知后台线程立即再读一轮;`send_control` 步骤1 返回「不支持」。
+//!
+//! 值类型映射: 布尔 → SinglePoint(YX/SOE); 数值(f64/i32)→ ShortFloat(YC);
+//! 整型累计 → IntegratedTotal(KWH)。分类缺失时按 Variant 类型回退。
+
+use crate::scada_db::Point;
+use crate::scada_runtime::ProtocolMaster;
+use iec104sim_core::data_point::{DataPoint, DataPointValue};
+use iec104sim_core::log_collector::LogCollector;
+use iec104sim_core::master::{MasterError, MasterState, SharedReceivedData};
+use iec104sim_core::types::{AsduTypeId, QualityFlags};
+use opcua::client::prelude::*;
+use opcua::sync::RwLock;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
+
+/// OPC UA 数据命名空间(步骤1 约定: 数值 nodeId = `NodeId::new(2, point_id)`)。
+const OPC_UA_NS: u16 = 2;
+
+/// OPC UA 主站配置。
+#[derive(Debug, Clone)]
+pub struct OpcUaConfig {
+    /// 端点 URL,如 `opc.tcp://127.0.0.1:4840/`。
+    pub endpoint_url: String,
+    /// 用户名密码认证(Some/Some);否则匿名。
+    pub username: Option<String>,
+    pub password: Option<String>,
+    /// 轮询周期。
+    pub poll_interval: Duration,
+    /// 连接建立超时(秒)。
+    pub connect_timeout: Duration,
+    /// 写入 received_data 时使用的公共地址(CA)。
+    pub ca: u16,
+    /// 点表(步骤1: nodeId 用数值与 point_id 对应)。
+    pub points: Vec<Point>,
+}
+
+/// 后台轮询线程 → 桥接线程的原始读数(保持 opcua 类型,映射放在 tokio 侧)。
+struct OpcUaReading {
+    point_id: u32,
+    category: String,
+    value: Option<Variant>,
+    status: Option<StatusCode>,
+    timestamp: Option<DateTime>,
+}
+
+struct OpcUaInner {
+    config: OpcUaConfig,
+    received_data: SharedReceivedData,
+    #[allow(dead_code)]
+    log: Arc<LogCollector>,
+    state_tx: watch::Sender<MasterState>,
+    stop_flag: AtomicBool,
+    /// 后台轮询线程 → 桥接线程的值通道(每次 connect 重建)。
+    value_tx: Mutex<Option<mpsc::Sender<OpcUaReading>>>,
+    /// refresh_all/refresh_counters 触发全量读(std 通道,轮询线程 try_recv)。
+    refresh_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    /// OPC UA 会话(disconnect 主动断链用)。
+    session: Mutex<Option<Arc<RwLock<Session>>>>,
+    session_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    poll_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    bridge_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+/// OPC UA 主站驱动(步骤1)。
+pub struct OpcUaMaster {
+    inner: Arc<OpcUaInner>,
+}
+
+impl OpcUaMaster {
+    pub fn new(config: OpcUaConfig) -> Self {
+        let (state_tx, _) = watch::channel(MasterState::Disconnected);
+        let log = Arc::new(LogCollector::new());
+        log.set_enabled(true);
+        Self {
+            inner: Arc::new(OpcUaInner {
+                config,
+                received_data: SharedReceivedData::default(),
+                log,
+                state_tx,
+                stop_flag: AtomicBool::new(false),
+                value_tx: Mutex::new(None),
+                refresh_tx: Mutex::new(None),
+                session: Mutex::new(None),
+                session_thread: Mutex::new(None),
+                poll_thread: Mutex::new(None),
+                bridge_handle: Mutex::new(None),
+            }),
+        }
+    }
+}
+
+impl ProtocolMaster for OpcUaMaster {
+    fn state(&self) -> MasterState {
+        *self.inner.state_tx.borrow()
+    }
+
+    fn subscribe_state(&self) -> watch::Receiver<MasterState> {
+        self.inner.state_tx.subscribe()
+    }
+
+    fn is_initialized(&self) -> bool {
+        // OPC UA 会话建立即就绪。
+        *self.inner.state_tx.borrow() == MasterState::Connected
+    }
+
+    fn received_data(&self) -> &SharedReceivedData {
+        &self.inner.received_data
+    }
+
+    fn connect(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>> {
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            if *inner.state_tx.borrow() == MasterState::Connected {
+                return Err(MasterError::AlreadyConnected);
+            }
+            inner.stop_flag.store(false, Ordering::SeqCst);
+            inner.state_tx.send_replace(MasterState::Connecting);
+
+            // 1) 桥接线程(先起): mpsc 收值 → received_data。
+            let (value_tx, value_rx) = mpsc::channel::<OpcUaReading>(256);
+            *inner.value_tx.lock().unwrap() = Some(value_tx);
+            let bridge_inner = inner.clone();
+            let bridge = tokio::spawn(async move { bridge_loop(bridge_inner, value_rx).await });
+
+            // 2) spawn_blocking 建立 Client → Session(匿名/用户名密码)→ connect_and_activate。
+            let cfg = inner.config.clone();
+            let setup = tokio::task::spawn_blocking(move || establish_session(&cfg));
+            let session = match tokio::time::timeout(inner.config.connect_timeout, setup).await {
+                Ok(Ok(Ok(session))) => session,
+                Ok(Ok(Err(e))) => {
+                    bridge.abort();
+                    inner.state_tx.send_replace(MasterState::Error);
+                    return Err(MasterError::ConnectionError(e));
+                }
+                Ok(Err(_)) => {
+                    bridge.abort();
+                    inner.state_tx.send_replace(MasterState::Error);
+                    return Err(MasterError::ConnectionError("OPC UA 会话建立线程异常退出".into()));
+                }
+                Err(_) => {
+                    bridge.abort();
+                    inner.state_tx.send_replace(MasterState::Error);
+                    return Err(MasterError::ConnectionError(format!(
+                        "OPC UA 连接超时({}s)",
+                        inner.config.connect_timeout.as_secs()
+                    )));
+                }
+            };
+
+            // 3) 起后台会话线程(Session::run 阻塞,常驻)。
+            *inner.session.lock().unwrap() = Some(session.clone());
+            let s = session.clone();
+            let session_thread = std::thread::spawn(move || {
+                let _ = Session::run(s);
+            });
+            *inner.session_thread.lock().unwrap() = Some(session_thread);
+
+            // 4) 起后台轮询线程(同步 read → mpsc)。
+            let (refresh_tx, refresh_rx) = std::sync::mpsc::channel::<()>();
+            *inner.refresh_tx.lock().unwrap() = Some(refresh_tx);
+            let value_tx = inner.value_tx.lock().unwrap().clone().unwrap();
+            let poll_inner = inner.clone();
+            let poll_thread = std::thread::spawn(move || {
+                poll_loop(poll_inner, session, value_tx, refresh_rx);
+            });
+            *inner.poll_thread.lock().unwrap() = Some(poll_thread);
+            *inner.bridge_handle.lock().unwrap() = Some(bridge);
+
+            inner.state_tx.send_replace(MasterState::Connected);
+            Ok(())
+        })
+    }
+
+    fn disconnect(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>> {
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            inner.stop_flag.store(true, Ordering::SeqCst);
+
+            // 会话主动断链(阻塞,放 spawn_blocking 避免占住 tokio worker)。
+            let session = inner.session.lock().unwrap().take();
+            if let Some(session) = session {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let s = session.write();
+                    if s.is_connected() {
+                        s.disconnect();
+                    }
+                })
+                .await;
+            }
+            // 桥接任务停止。
+            if let Some(h) = inner.bridge_handle.lock().unwrap().take() {
+                h.abort();
+            }
+            // 等待线程退出(轮询线程最多 ~10s 请求超时后退出)。
+            if let Some(h) = inner.poll_thread.lock().unwrap().take() {
+                let _ = h.join();
+            }
+            if let Some(h) = inner.session_thread.lock().unwrap().take() {
+                let _ = h.join();
+            }
+            inner.state_tx.send_replace(MasterState::Disconnected);
+            Ok(())
+        })
+    }
+
+    fn refresh_all(
+        &self,
+        _ca: u16,
+    ) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>> {
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            if *inner.state_tx.borrow() != MasterState::Connected {
+                return Err(MasterError::NotConnected);
+            }
+            if let Some(tx) = inner.refresh_tx.lock().unwrap().as_ref() {
+                let _ = tx.send(());
+            }
+            Ok(())
+        })
+    }
+
+    fn refresh_counters(
+        &self,
+        ca: u16,
+    ) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>> {
+        // OPC UA 无累计量召唤语义;触发一次全量读即可拿到 KWH 点。
+        self.refresh_all(ca)
+    }
+
+    fn sync_clock(
+        &self,
+        _ca: u16,
+    ) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>> {
+        // OPC UA 无时钟同步命令。
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn send_control(
+        &self,
+        kind: String,
+        _ioa: u32,
+        _value: f64,
+        _select: bool,
+        _qu: u8,
+        _ca: u16,
+    ) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>> {
+        Box::pin(async move {
+            Err(MasterError::SendError(format!(
+                "OPC UA 遥控命令(Write)步骤2实现,当前不支持 {kind}"
+            )))
+        })
+    }
+}
+
+/// 建立 OPC UA 会话(阻塞)。安全策略步骤1 固定 None(匿名/用户名密码)。
+fn establish_session(cfg: &OpcUaConfig) -> Result<Arc<RwLock<Session>>, String> {
+    let (identity, user_token_policy) = match (&cfg.username, &cfg.password) {
+        (Some(u), Some(p)) => (
+            IdentityToken::UserName(u.clone(), p.clone()),
+            UserTokenPolicy {
+                policy_id: UAString::from("username"),
+                token_type: opcua::types::UserTokenType::UserName,
+                issued_token_type: UAString::null(),
+                issuer_endpoint_url: UAString::null(),
+                security_policy_uri: UAString::null(),
+            },
+        ),
+        _ => (IdentityToken::Anonymous, UserTokenPolicy::anonymous()),
+    };
+
+    let endpoint = ClientEndpoint {
+        url: cfg.endpoint_url.clone(),
+        security_policy: SecurityPolicy::None.to_str().to_string(),
+        security_mode: MessageSecurityMode::None.to_string(),
+        user_token_id: match identity {
+            IdentityToken::UserName(ref u, _) => u.clone(),
+            _ => ANONYMOUS_USER_TOKEN_ID.to_string(),
+        },
+    };
+
+    let mut client = ClientBuilder::new()
+        .application_name("IEC104Sim OPC UA Master")
+        .application_uri("urn:iec104sim:opcua-master")
+        .pki_dir(std::env::temp_dir().join("iec104sim-opcua-pki"))
+        .endpoints(vec![("default", endpoint)])
+        .default_endpoint("default")
+        .create_sample_keypair(true)
+        .trust_server_certs(true)
+        .session_retry_limit(0) // 重连由网关 supervisor 负责
+        .client()
+        .ok_or_else(|| "OPC UA 客户端配置无效".to_string())?;
+
+    let endpoint_desc: EndpointDescription = (
+        cfg.endpoint_url.as_str(),
+        SecurityPolicy::None.to_str(),
+        MessageSecurityMode::None,
+        user_token_policy,
+    )
+        .into();
+    client
+        .connect_to_endpoint(endpoint_desc, identity)
+        .map_err(|e| format!("OPC UA 连接/会话建立失败: {e}"))
+}
+
+/// 后台轮询线程(同步): 周期 read 点表 → mpsc 发回 → 桥接线程写 received_data。
+fn poll_loop(
+    inner: Arc<OpcUaInner>,
+    session: Arc<RwLock<Session>>,
+    value_tx: mpsc::Sender<OpcUaReading>,
+    refresh_rx: std::sync::mpsc::Receiver<()>,
+) {
+    let points: Vec<(u32, String, NodeId)> = inner
+        .config
+        .points
+        .iter()
+        .map(|p| {
+            (
+                p.point_id as u32,
+                p.category.clone(),
+                NodeId::new(OPC_UA_NS, p.point_id as u32),
+            )
+        })
+        .collect();
+    let poll_interval = inner.config.poll_interval;
+
+    loop {
+        if inner.stop_flag.load(Ordering::SeqCst) {
+            return;
+        }
+        // 读一轮(全量)。
+        let mut read_err: Option<String> = None;
+        let values = {
+            let nodes: Vec<ReadValueId> = points
+                .iter()
+                .map(|(_, _, node_id)| ReadValueId {
+                    node_id: node_id.clone(),
+                    attribute_id: AttributeId::Value as u32,
+                    index_range: UAString::null(),
+                    data_encoding: QualifiedName::null(),
+                })
+                .collect();
+            if nodes.is_empty() {
+                Vec::new()
+            } else {
+                match session.read().read(&nodes, TimestampsToReturn::Both, 0.0) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        read_err = Some(format!("OPC UA 读失败: {e}"));
+                        Vec::new()
+                    }
+                }
+            }
+        };
+        if values.len() == points.len() {
+            for ((point_id, category, _), dv) in points.iter().zip(values.into_iter()) {
+                // 通道满时阻塞等桥接线程消费(有界缓冲)。
+                let _ = value_tx.blocking_send(OpcUaReading {
+                    point_id: *point_id,
+                    category: category.clone(),
+                    value: dv.value,
+                    status: dv.status,
+                    timestamp: dv.source_timestamp,
+                });
+            }
+        }
+        if let Some(e) = read_err {
+            log::warn!("{e}");
+            inner.state_tx.send_replace(MasterState::Error);
+            return; // 等 supervisor 重连
+        }
+        // 睡眠(100ms 分片,响应 stop_flag 与 refresh 触发)。
+        let mut slept = 0u64;
+        let total = poll_interval.as_millis() as u64;
+        while slept < total {
+            if inner.stop_flag.load(Ordering::SeqCst) {
+                return;
+            }
+            if refresh_rx.try_recv().is_ok() {
+                break; // 触发全量读: 立即进入下一轮。
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            slept += 100;
+        }
+    }
+}
+
+/// 桥接线程(tokio): mpsc 收值 → 映射 DataPoint → received_data.insert。
+async fn bridge_loop(inner: Arc<OpcUaInner>, mut rx: mpsc::Receiver<OpcUaReading>) {
+    while let Some(reading) = rx.recv().await {
+        if let Some(dp) = map_reading(&reading) {
+            inner.received_data.write().await.insert(inner.config.ca, dp);
+        }
+    }
+}
+
+/// 布尔读数(含数值→非零)。
+fn variant_bool(value: &Option<Variant>) -> bool {
+    match value {
+        Some(Variant::Boolean(b)) => *b,
+        Some(v) => v.as_f64().map(|f| f != 0.0).unwrap_or(false),
+        None => false,
+    }
+}
+
+/// 整型读数(i32 截断;非整数返回 None)。
+fn variant_int(value: &Option<Variant>) -> Option<i32> {
+    match value {
+        Some(Variant::SByte(v)) => Some(*v as i32),
+        Some(Variant::Byte(v)) => Some(*v as i32),
+        Some(Variant::Int16(v)) => Some(*v as i32),
+        Some(Variant::UInt16(v)) => Some(*v as i32),
+        Some(Variant::Int32(v)) => Some(*v),
+        Some(Variant::UInt32(v)) => Some(*v as i32),
+        Some(Variant::Int64(v)) => Some(*v as i32),
+        Some(Variant::UInt64(v)) => Some(*v as i32),
+        Some(v) => v.as_f64().map(|f| f as i32),
+        None => None,
+    }
+}
+
+/// 是否整型 Variant。
+fn is_integer_variant(value: &Option<Variant>) -> bool {
+    matches!(
+        value,
+        Some(
+            Variant::SByte(_)
+                | Variant::Byte(_)
+                | Variant::Int16(_)
+                | Variant::UInt16(_)
+                | Variant::Int32(_)
+                | Variant::UInt32(_)
+                | Variant::Int64(_)
+                | Variant::UInt64(_)
+        )
+    )
+}
+
+/// 原始读数 → DataPoint。按点表分类映射:
+/// YX→MSpNa1/SinglePoint、SOE→MSpTb1/SinglePoint、YC→MMeNc1/ShortFloat、KWH→MItNa1/IntegratedTotal;
+/// 分类缺失时按 Variant 类型回退(布尔→YX、整数→KWH、浮点→YC)。
+fn map_reading(r: &OpcUaReading) -> Option<DataPoint> {
+    let category = r.category.trim();
+    let (asdu_type, value) = match category {
+        "YX" => (
+            AsduTypeId::MSpNa1,
+            DataPointValue::SinglePoint { value: variant_bool(&r.value) },
+        ),
+        "SOE" => (
+            AsduTypeId::MSpTb1,
+            DataPointValue::SinglePoint { value: variant_bool(&r.value) },
+        ),
+        "YC" => {
+            let v = r.value.as_ref().and_then(|v| v.as_f64())? as f32;
+            (AsduTypeId::MMeNc1, DataPointValue::ShortFloat { value: v })
+        }
+        "KWH" => {
+            let v = variant_int(&r.value)?;
+            (
+                AsduTypeId::MItNa1,
+                DataPointValue::IntegratedTotal { value: v, carry: false, sequence: 0, adjusted: false },
+            )
+        }
+        _ => match &r.value {
+            Some(Variant::Boolean(_)) => (
+                AsduTypeId::MSpNa1,
+                DataPointValue::SinglePoint { value: variant_bool(&r.value) },
+            ),
+            Some(v) if is_integer_variant(&r.value) => (
+                AsduTypeId::MItNa1,
+                DataPointValue::IntegratedTotal {
+                    value: variant_int(&r.value)?,
+                    carry: false,
+                    sequence: 0,
+                    adjusted: false,
+                },
+            ),
+            Some(v) if v.as_f64().is_some() => (
+                AsduTypeId::MMeNc1,
+                DataPointValue::ShortFloat { value: v.as_f64().unwrap_or(0.0) as f32 },
+            ),
+            _ => return None,
+        },
+    };
+    let quality = match r.status {
+        Some(s) if s.is_good() => QualityFlags::good(),
+        Some(_) => QualityFlags::invalid(),
+        None => QualityFlags::good(),
+    };
+    let timestamp = r
+        .timestamp
+        .and_then(|t| {
+            chrono::DateTime::parse_from_rfc3339(&t.to_rfc3339())
+                .ok()
+                .map(|d| d.with_timezone(&chrono::Utc))
+        })
+        .or_else(|| Some(chrono::Utc::now()));
+    Some(DataPoint {
+        ioa: r.point_id,
+        asdu_type,
+        value,
+        quality,
+        timestamp,
+        update_seq: 0,
+        test: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opcua::server::address_space::variable::Variable;
+    use opcua::server::builder::ServerBuilder;
+
+    fn free_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    /// 起内嵌 OPC UA server(ServerBuilder::new_sample,独立线程)。
+    /// 数据命名空间 ns=2,变量: 100=布尔(true)、200=浮点(25.5)、300=整型(1234)。
+    fn start_sample_server(port: u16, pki_dir: &std::path::Path) -> std::thread::JoinHandle<()> {
+        let server = ServerBuilder::new_sample()
+            .host_and_port("127.0.0.1", port)
+            .pki_dir(pki_dir)
+            .discovery_server_url(None)
+            .server()
+            .expect("内嵌 server 应可构建");
+        {
+            let address_space_ref = server.address_space();
+            let mut address_space = address_space_ref.write();
+            let ns = address_space
+                .register_namespace("urn:test:data")
+                .expect("注册数据命名空间应成功");
+            assert_eq!(ns, OPC_UA_NS, "数据命名空间应为 2(与 OpcUaMaster 默认一致)");
+            let folder = address_space
+                .add_folder("Test", "Test", &NodeId::objects_folder_id())
+                .expect("添加文件夹应成功");
+            let vars = vec![
+                Variable::new(&NodeId::new(ns, 100), "v100", "v100", true),
+                Variable::new(&NodeId::new(ns, 200), "v200", "v200", 25.5f64),
+                Variable::new(&NodeId::new(ns, 300), "v300", "v300", 1234i32),
+            ];
+            let _ = address_space.add_variables(vars, &folder);
+        }
+        std::thread::spawn(move || server.run())
+    }
+
+    fn test_point(point_id: i32, category: &str) -> Point {
+        Point {
+            id: 0,
+            station_id: "RTU001".into(),
+            point_id,
+            target_name: format!("p{point_id}"),
+            category: category.into(),
+            asdu_type_id: 0,
+            unit: String::new(),
+            scale: None,
+            offset: None,
+            invert: false,
+            range_lo: None,
+            range_hi: None,
+            modbus_area: String::new(),
+            modbus_data_type: String::new(),
+            modbus_byte_order: "big".into(),
+        }
+    }
+
+    #[test]
+    fn map_reading_categories() {
+        let dp = map_reading(&OpcUaReading {
+            point_id: 100,
+            category: "YX".into(),
+            value: Some(Variant::Boolean(true)),
+            status: Some(StatusCode::Good),
+            timestamp: None,
+        })
+        .unwrap();
+        assert_eq!(dp.ioa, 100);
+        assert_eq!(dp.asdu_type, AsduTypeId::MSpNa1);
+        assert!(matches!(dp.value, DataPointValue::SinglePoint { value: true }));
+
+        let dp = map_reading(&OpcUaReading {
+            point_id: 200,
+            category: "YC".into(),
+            value: Some(Variant::Double(25.5)),
+            status: Some(StatusCode::Good),
+            timestamp: None,
+        })
+        .unwrap();
+        assert_eq!(dp.asdu_type, AsduTypeId::MMeNc1);
+        assert!(matches!(dp.value, DataPointValue::ShortFloat { value } if (value - 25.5).abs() < 1e-4));
+
+        let dp = map_reading(&OpcUaReading {
+            point_id: 300,
+            category: "KWH".into(),
+            value: Some(Variant::Int32(1234)),
+            status: Some(StatusCode::Good),
+            timestamp: None,
+        })
+        .unwrap();
+        assert_eq!(dp.asdu_type, AsduTypeId::MItNa1);
+        assert!(matches!(dp.value, DataPointValue::IntegratedTotal { value: 1234, .. }));
+
+        // YC 读失败(无值)→ None。
+        assert!(map_reading(&OpcUaReading {
+            point_id: 200,
+            category: "YC".into(),
+            value: None,
+            status: Some(StatusCode::BadUnexpectedError),
+            timestamp: None,
+        })
+        .is_none());
+    }
+
+    /// 端到端: 内嵌 OPC UA server → OpcUaMaster connect → 轮询 →
+    /// received_data 出现布尔/数值/累计量三映射点。
+    #[tokio::test]
+    async fn opcua_poll_reads_points_from_embedded_server() {
+        let port = free_port();
+        let pki_dir = std::env::temp_dir().join(format!("iec104sim-opcua-test-{}", std::process::id()));
+        std::fs::create_dir_all(&pki_dir).ok();
+        let server_thread = start_sample_server(port, &pki_dir);
+
+        // 等待内嵌 server 完成建链监听(首次会生成样例密钥,耗时较长)。
+        let ready = {
+            let mut ok = false;
+            for _ in 0..150 {
+                if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                    ok = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            ok
+        };
+        assert!(ready, "内嵌 OPC UA server 应在 30s 内就绪");
+
+        let mut master = OpcUaMaster::new(OpcUaConfig {
+            endpoint_url: format!("opc.tcp://127.0.0.1:{port}/"),
+            username: None,
+            password: None,
+            poll_interval: Duration::from_millis(200),
+            connect_timeout: Duration::from_secs(30),
+            ca: 1,
+            points: vec![
+                test_point(100, "YX"),
+                test_point(200, "YC"),
+                test_point(300, "KWH"),
+            ],
+        });
+        master.connect().await.expect("连接内嵌 server 应成功");
+        assert_eq!(master.state(), MasterState::Connected);
+
+        // 轮询等待三映射点出现(周期 200ms,上限 15s)。
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let (mut yx, mut yc, mut kwh) = (false, false, false);
+        while std::time::Instant::now() < deadline {
+            let rd = master.received_data().read().await;
+            let map = rd.ca_map(1).cloned().unwrap_or_default();
+            if let Some(p) = map.get(100, AsduTypeId::MSpNa1) {
+                assert!(matches!(p.value, DataPointValue::SinglePoint { value: true }));
+                yx = true;
+            }
+            if let Some(p) = map.get(200, AsduTypeId::MMeNc1) {
+                assert!(matches!(p.value, DataPointValue::ShortFloat { value } if (value - 25.5).abs() < 1e-3));
+                yc = true;
+            }
+            if let Some(p) = map.get(300, AsduTypeId::MItNa1) {
+                assert!(matches!(p.value, DataPointValue::IntegratedTotal { value: 1234, .. }));
+                kwh = true;
+            }
+            if yx && yc && kwh {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(yx, "YX 点(布尔→SinglePoint)应被轮询到");
+        assert!(yc, "YC 点(浮点→ShortFloat)应被轮询到");
+        assert!(kwh, "KWH 点(整型→IntegratedTotal)应被轮询到");
+
+        // refresh_all 触发一次全量读,不报错。
+        master.refresh_all(1).await.expect("refresh_all 应成功");
+        // send_control 步骤1 不支持。
+        assert!(master.send_control("single".into(), 100, 1.0, false, 0, 1).await.is_err());
+
+        master.disconnect().await.expect("断开应成功");
+        assert_eq!(master.state(), MasterState::Disconnected);
+
+        // 内嵌 server 常驻运行(无 abort 接口),不 join,进程退出时随之回收。
+        drop(server_thread);
+        let _ = pki_dir;
+    }
+}

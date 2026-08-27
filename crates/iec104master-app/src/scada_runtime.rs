@@ -1279,6 +1279,24 @@ async fn link_supervisor(link: Arc<LinkRuntime>, station: Weak<StationRuntime>) 
                 });
                 Box::new(m)
             }
+            "opcua" => {
+                // OPC UA 南向采集(步骤1): 端点 URL = opc.tcp://{ip}:{port},匿名认证,
+                // nodeId 用数值与点表 point_id 对应(NodeId::new(2, point_id))。
+                let points: Vec<Point> = match station.upgrade() {
+                    Some(st) => st.point_table.read().unwrap().values().cloned().collect(),
+                    None => break,
+                };
+                let m = crate::opcua::OpcUaMaster::new(crate::opcua::OpcUaConfig {
+                    endpoint_url: format!("opc.tcp://{}:{}/", cfg.ip, cfg.port),
+                    username: None,
+                    password: None,
+                    poll_interval: std::time::Duration::from_secs(1),
+                    connect_timeout: std::time::Duration::from_secs(30),
+                    ca: cfg.common_addr,
+                    points,
+                });
+                Box::new(m)
+            }
             other => {
                 link.set_state(LinkState::Failed, format!("协议暂不支持: {other}"));
                 emit_link_state(&link, &station, &station_id);

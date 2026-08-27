@@ -61,4 +61,31 @@
 
 ## pi 修复记录(pi 填写)
 
-(待 pi 填写)
+### 2026-08-27 OPC UA 步骤1(南向采集,复用 rust-opcua)完成
+
+**交付**: 单提交 `feat(opcua): 步骤1 南向采集(复用 rust-opcua,轮询读值→received_data)`,已合入 main。
+
+**实现**:
+- `crates/iec104master-app/src/opcua/mod.rs`:`OpcUaMaster` 实现 `ProtocolMaster`。
+  - `connect`: `spawn_blocking` 建 `ClientBuilder→Client→Session`(安全策略 None,匿名/用户名密码),30s 连接超时;
+    会话常驻独立线程(`Session::run` 阻塞运行,retry_limit=0,重连交给 supervisor);
+  - 后台轮询线程(同步): 周期 `read` 点表数值 nodeId(`NodeId::new(2, point_id)`)→ tokio mpsc channel;
+  - 桥接线程(tokio): 收值映射 `DataPoint`(ioa=point_id; YX→MSpNa1、SOE→MSpTb1、YC→MMeNc1、KWH→MItNa1,
+    值类型回退: 布尔→SinglePoint、整型→IntegratedTotal、浮点→ShortFloat)→ `received_data.insert`;
+  - `refresh_all`/`refresh_counters`: 经 std channel 通知后台线程立即再读一轮;`sync_clock` 返回 Ok(());
+    `send_control`: 步骤1 返回「不支持」(步骤2 再实现 Write);`disconnect`: 主动断 session + 停线程 + 置 Disconnected。
+- `scada_runtime.rs` link_supervisor protocol match 增加 `"opcua"` 分支(端点 URL = `opc.tcp://{ip}:{port}`,
+  匿名认证,点表快照,CA=common_addr);`lib.rs` 注册 `pub mod opcua`。
+- 前端: `ConfigManager.vue` 协议下拉启用 OPC UA + 端点提示;`api/scada.ts` 注释更新。
+
+**测试**:
+- 内嵌 opcua server(`ServerBuilder::new_sample`,ns=2 变量 100=布尔/200=浮点/300=整型)→
+  `OpcUaMaster` connect → 轮询 → received_data 出现 YX/YC/KWH 三映射点(端到端);
+- `map_reading_categories` 单测覆盖三种映射与失败回退;
+- `cargo test -p iec104master-app` 63 项全绿;`cargo test --workspace` 全绿(104/102/Modbus 不回归);
+- 前端 `vue-tsc -b` 全绿。
+
+**备注**:
+- 安全策略固定 None(步骤1);用户名密码认证已在 `OpcUaConfig` 预留(username/password),链路配置未暴露字段;
+- workspace 全绿过程曾遇 `iec104sim-core/tests/command_deactivation.rs` 单测偶发 `addr_in_use`(free_port 竞态,
+  预存问题与本次改动无关,隔离重跑与整轮重跑均绿)。

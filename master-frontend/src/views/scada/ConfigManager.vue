@@ -172,8 +172,10 @@
                 { value: 'modbus_tcp', label: 'Modbus TCP' },
                 { value: 'modbus_udp', label: 'Modbus UDP' },
                 { value: 'modbus_rtu', label: 'Modbus RTU' },
+                { value: 'opcua', label: 'OPC UA' },
               ]" />
             </div>
+            <div v-if="dialog.protocol === 'opcua'" class="dim small" style="margin-bottom: 6px">端点: opc.tcp://{{ dialog.ip }}:{{ dialog.port }}(安全策略 None,匿名认证;nodeId 用数值与点号对应)</div>
             <div v-if="dialog.protocol === 'modbus_rtu'"><label>波特率</label><input v-model.number="dialog.modbusBaud" class="inp w100" type="number" /></div>
             <div v-if="dialog.protocol === 'modbus_rtu'"><label>数据位</label><ScSelect v-model="dialog.modbusDataBits" class="w100" :options="[{ value: 8, label: '8' }, { value: 7, label: '7' }]" /></div>
             <div v-if="dialog.protocol === 'modbus_rtu'"><label>停止位</label><ScSelect v-model="dialog.modbusStopBits" class="w100" :options="[{ value: 1, label: '1' }, { value: 2, label: '2' }]" /></div>

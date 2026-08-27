@@ -6,6 +6,7 @@ pub mod scada_db;
 pub mod scada_runtime;
 pub mod modbus;
 pub mod iec102;
+pub mod opcua;
 pub mod scada_influx;
 pub mod scada_service;
 pub mod scada_auth;

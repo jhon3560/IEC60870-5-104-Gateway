@@ -184,7 +184,7 @@ export interface LinkConfig {
   acceptInvalidCerts: boolean
   acceptInvalidHostnames: boolean
   tlsVersion: string
-  /** 链路协议(iec104 | iec102 | modbus_tcp | modbus_rtu)。 */
+  /** 链路协议(iec104 | iec102 | modbus_tcp | modbus_udp | modbus_rtu | opcua)。 */
   protocol: string
   /** Modbus 从站号(unit id)。 */
   modbusSlaveId: number

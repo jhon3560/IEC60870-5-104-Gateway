@@ -68,7 +68,14 @@
 
 ## 七、当前状态
 
-# STATUS: REVIEW_PASSED
+# STATUS: WAITING_REVIEW
+
+OPC UA 步骤1(南向采集,复用 rust-opcua)已由 pi 完成,待人工审计:
+- OpcUaMaster 实现 ProtocolMaster,同步阻塞 API 走独立线程 + tokio mpsc 桥接 received_data;
+- 点表映射 YX/SOE→SinglePoint、YC→ShortFloat、KWH→IntegratedTotal,nodeId 数值与 point_id 对应;
+- link_supervisor 增加 opcua 分支,前端协议下拉启用 OPC UA;
+- 测试: 内嵌 opcua server(ServerBuilder::new_sample)→ connect → 轮询 → received_data 三映射点,
+  cargo test -p iec104master-app 63 项全绿,cargo test --workspace 全绿,vue-tsc 全绿。
 
 多协议支持目标已全部达成:
 - Modbus(TCP/UDP/RTU)5 步全部完成并审计通过;
