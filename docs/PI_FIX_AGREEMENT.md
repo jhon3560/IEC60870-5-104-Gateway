@@ -1,85 +1,67 @@
-# pi agent 编码任务 · Modbus 步骤 2(RTU 串口 + UDP transport)
+# pi agent 编码任务 · Modbus 步骤 3(点表映射四区 + 数据类型/字节序 + schema v9→v10)
 
-> 背景: 步骤1 已打通 TCP transport + ModbusMaster 轮询读寄存器→YC。步骤2 补齐 Modbus RTU(串口) 与 UDP 两种 transport。
-> 复用步骤1 的 ModbusTransport trait(src/modbus/mod.rs)与 ModbusMaster 轮询引擎。
-> 禁止触碰 TSDB 存储模式、InfluxDB name 字段、104 现有逻辑、步骤1 已交付的 TCP 行为。
+> 背景: 步骤1/2 已交付三种 transport(TCP/UDP/RTU)与 ModbusMaster 轮询读寄存器→YC。
+> 步骤3 完善点表映射: 四区(线圈/离散输入/输入寄存器/保持寄存器)+ 数据类型 + 字节序 + schema 扩展。
+> 关键: 变位 SOE 已在 scada_runtime::dispatch 里协议无关地做了(比较 EngineeredPoint.value 变化),
+> Modbus 只要把 YX 类点值映射成 SinglePoint(MSpNa1)即自动触发 SOE,无需额外实现。
+> 禁止触碰 TSDB 存储模式、InfluxDB name 字段、104 逻辑。
 > 完成后填末尾「pi 修复记录」并把 docs/REVIEW_LOOP.md 顶部 # STATUS 改为 WAITING_REVIEW。
 > 版本: 2026-08-27
 
 ---
 
-## 一、步骤 2 任务(单提交 feat(modbus): 步骤2 ...)
+## 一、步骤 3 任务(单提交 feat(modbus): 步骤3 ...)
 
-### 1. RTU 串口 transport(src/modbus/rtu.rs)
+### 1. points 表 schema 扩展(v9→v10 幂等迁移)
 
-- 新增 RtuTransport,实现 ModbusTransport trait;
-- 构造: 打开串口 SerialStream::open(builder),builder 配 波特率/数据位/停止位/校验;
-- 用 tokio_modbus::client::rtu::attach_slave(SerialStream, Slave(slave_id)) 得 Context,
-  复用步骤1 tcp.rs 相同的 delegate 宏或等价委托(注意两层 Result 展平);
-- 构造参数: 串口设备路径(如 /dev/ttyUSB0 或 COM3)+ 波特率 + 数据位 + 停止位 + 校验 + 从站号;
-- 单元测试: 用 tokio-serial 的 pair(PTY/loopback)或 mock transport 验证 attach 委托逻辑
-  (串口无真实硬件,至少测试 RtuTransport 的构造与 read 委托能编译并返回错误码,不 panic)。
+新增三列(均 TEXT NOT NULL DEFAULT '',兼容存量 104 点表):
+- modbus_area —— 线圈区取值: coil / discrete / input_reg / holding_reg;空=非 Modbus
+- modbus_data_type —— u16 / i16 / u32 / i32 / f32 / f32_bcd 等;空=非 Modbus
+- modbus_byte_order —— big / little / word_swap;默认 big
 
-### 2. UDP transport(src/modbus/udp.rs)
+迁移幂等: 探测三列是否存在,已存在跳过 ALTER(参考 v8→v9 写法)。
 
-- 新增 UdpTransport,实现 ModbusTransport trait;
-- 手写 Modbus over UDP: tokio::net::UdpSocket,端口 502;
-- ADU 格式(Modbus over UDP,无完整 MBAP,简化头):
-  [事务ID(2B)][协议ID(2B)=0][长度(2B)][单元ID(1B)][PDU...]
-  (与 TCP MBAP 一致,仅传输层换 UDP;现场部分设备用简化版,先用标准 MBAP over UDP);
-- 读写方法: 构造请求 PDU → UDP send_to → recv_from → 解析响应;
-- 注意 UDP 无连接,需自行管理 事务ID 递增 + 超时重传(读超时默认 1s,重试 1 次);
-- 单元测试: 起 tokio UdpSocket 回环从站,回传固定寄存器值,验证 read_holding_registers 往返。
+### 2. Point 结构 + CRUD 贯通
 
-### 3. ModbusConfig 扩展
+- scada_db::Point 加三字段;list_points/get/create/update 全链路贯通;
+- scada_service::PointArgs 加三字段(serde default 空串),to_point 贯通;
+- 前端点表类型(api/scada.ts PointConfig)加三字段(可选,默认空)。
 
-- ModbusConfig 增加 transport 枚举(Tcp / Rtu / Udp),connect() 按枚举构造对应 transport;
-- 保持步骤1 Tcp 行为不变(默认 Tcp);Rtu/Udp 分支各自构造;
-- ModbusMaster::connect 根据枚举 dispatch。
+### 3. ModbusMaster 点表映射(四区 + 数据类型 + 字节序)
 
-### 4. 单元测试汇总
+轮询引擎按点表(而非固定范围)驱动:
+- ModbusConfig 改为持有点表(Vec<Point> 或点表快照),轮询按点的 area 分组:
+  - coil → read_coils
+  - discrete → read_discrete_inputs
+  - input_reg → read_input_registers
+  - holding_reg → read_holding_registers
+- 同 area 连续地址合并批量读(简单版: 按地址排序后相邻合并,间距<=某阈值);
+- 值解码按 data_type + byte_order:
+  - u16/i16: 单寄存器,byte_order 忽略(或 big);
+  - u32/i32/f32: 双寄存器,byte_order 决定字顺序(big=高字在前, little=低字在前, word_swap=交换);
+- 映射成 DataPoint:
+  - coil/discrete → asdu_type=MSpNa1, value=SinglePoint(bool), category=YX;
+  - input_reg/holding_reg 数值型 → asdu_type=MMeNc1, value=ShortFloat(f32), category=YC;
+  - holding_reg 累计量(KWH) → asdu_type=MItNa1, value=IntegratedTotal, category=KWH;
+- ioa = 寄存器地址(保持 step1 语义),ca = 从站号;
 
-- rtu: 构造/委托编译通过 + 串口打开失败返回明确错误(不 panic);
-- udp: loopback 回环从站验证 read_holding_registers / write_single_register 往返;
-- 既有 TCP 测试不回归。
+### 4. 单元测试
+
+- 数据类型解码: u16/i16/u32/i32/f32 + big/little/word_swap 字节序,各断言正确值;
+- 四区映射: coil/discrete→SinglePoint, input/holding→ShortFloat;
+- 变位 SOE: YX 点值翻转两次,断言 dispatch 产生 SoeRecord(若接入 dispatch 路径)。
 
 ---
 
 ## 二、完成标准
 
-1. cargo test -p iec104master-app 全绿(含 rtu/udp 新增测试);
+1. cargo test -p iec104master-app 全绿(含数据类型/字节序/四区映射测试);
 2. cargo test --workspace 全绿(104 不回归);
-3. 中文提交信息 feat(modbus): 步骤2 ...,单提交;
+3. 前端 vue-tsc(若动了 api/scada.ts)+ 中文提交信息 feat(modbus): 步骤3 ...,单提交;
 4. 填「pi 修复记录」并把 docs/REVIEW_LOOP.md 顶部 # STATUS 改为 WAITING_REVIEW。
 
 ---
 
 ## pi 修复记录(pi 填写)
 
-### Modbus 步骤2 编码结果(2026-08-27)
-
-**1. RTU 串口 transport(src/modbus/rtu.rs)**
-- 新增 `RtuTransport`: 构造用 `tokio_serial::SerialStream::open`(builder 配波特率/数据位/停止位/校验)+ `tokio_modbus::client::rtu::attach_slave(SerialStream, Slave(slave_id))` 得 Context;实现 ModbusTransport 6 方法(与 tcp.rs 等价委托,两层 Result 展平)。
-- 构造参数: 串口路径 + 波特率 + 数据位(5..8)+ 停止位(1/2)+ 校验(none/odd/even)+ 从站号。
-
-**2. UDP transport(src/modbus/udp.rs)**
-- 新增 `UdpTransport`: 手写 Modbus over UDP(标准 MBAP 头 7B + PDU,与 TCP 一致仅传输层换 UDP);事务 ID 递增 + 读超时 1s + 重试 1 次;校验响应事务/协议/单元ID/功能码,异常码区分。
-- 实现 6 方法: read_coils/discrete_inputs(位打包 LSB first)、read_input/holding_registers、write_single_coil/register(echo 校验)。
-
-**3. ModbusConfig 扩展**
-- 新增 `TransportConfig` 枚举(Tcp / Udp / Rtu),ModbusConfig 增 transport 字段;connect() 按枚举 dispatch 构造对应 transport;Tcp 默认行为不变(步骤1 测试仅适配 transport 字段)。
-
-**4. 单元测试(4 个新增)**
-- rtu_open_nonexistent_port_errors: 串口打开失败返回明确错误(不 panic);
-- rtu_builder_accepts_params: 构造参数转换不 panic;
-- udp_read_holding_and_write_register_roundtrip: UDP 回环从站验证读保持/写寄存器往返;
-- udp_timeout_returns_error: 无响应返回超时错误。
-
-**测试**
-- `cargo test -p iec104master-app`: **49 用例,0 失败**(步骤2 新增 4 个)。
-- `cargo test --workspace`: **37 套件,0 失败**(104 不回归)。
-
-**提交**
-- `a080415` feat(modbus): 步骤2 — RTU 串口 + UDP transport + ModbusConfig 传输层枚举
-
-已合入 main,`docs/HANDSHAKE.md` 置 `# HANDOFF: DSH`,`docs/REVIEW_LOOP.md` 状态置 WAITING_REVIEW,等待 dsh 复核。
+(待 pi 填写)
