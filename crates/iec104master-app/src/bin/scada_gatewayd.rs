@@ -47,6 +47,19 @@ fn result<T: serde::Serialize>(r: Result<T, String>) -> Response {
     }
 }
 
+/// 在阻塞线程池执行重写操作(持 std::sync::Mutex 的事务循环,如批量导入测点),
+/// 避免阻塞 Tokio worker 线程(R4/P2)。返回与 svc 层一致的 Result<T,String>。
+async fn spawn_blocking_result<T, F>(f: F) -> Result<T, String>
+where
+    T: serde::Serialize + Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(r) => r,
+        Err(e) => Err(format!("后台任务执行失败: {e}")),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 查询参数
 // ---------------------------------------------------------------------------
@@ -407,14 +420,14 @@ fn router(scada: AppState, token: String, auth: Arc<AuthManager>, require_pwd_ch
         .route("/links/{id}", axum::routing::delete(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(svc::delete_link(&s, id)) }))
         // 测点
         .route("/stations/{sid}/points", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::list_points(&s, &sid)) }))
-        .route("/stations/{sid}/points", axum::routing::delete(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::delete_station_points(&s, &sid)) }))
+        .route("/stations/{sid}/points", axum::routing::delete(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(spawn_blocking_result(move || svc::delete_station_points(&s, &sid)).await) }))
         .route("/stations/{sid}/points/csv", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::export_points_csv(&s, &sid)) }))
-        .route("/stations/{sid}/points/csv", post(|State(s): State<AppState>, Path(sid): Path<String>, Query(q): Query<ImportModeQuery>, body: String| async move { result(svc::import_points_csv(&s, &sid, &body, q.replace())) }))
+        .route("/stations/{sid}/points/csv", post(|State(s): State<AppState>, Path(sid): Path<String>, Query(q): Query<ImportModeQuery>, body: String| async move { result(spawn_blocking_result(move || svc::import_points_csv(&s, &sid, &body, q.replace())).await) }))
         .route("/points/csv/template", get(|| async move { ok(svc::points_csv_template()) }))
         .route("/points", post(|State(s): State<AppState>, Json(a): Json<svc::PointArgs>| async move { result(svc::create_point(&s, a)) }))
         .route("/points/{id}", post(|State(s): State<AppState>, Path(id): Path<i64>, Json(a): Json<svc::PointArgs>| async move { result(svc::update_point(&s, a, id)) }))
         .route("/points/{id}", axum::routing::delete(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(svc::delete_point(&s, id)) }))
-        .route("/points/bulk", post(|State(s): State<AppState>, Json(a): Json<Vec<svc::PointArgs>>| async move { result(svc::bulk_create_points(&s, a)) }))
+        .route("/points/bulk", post(|State(s): State<AppState>, Json(a): Json<Vec<svc::PointArgs>>| async move { result(spawn_blocking_result(move || svc::bulk_create_points(&s, a)).await) }))
         // 离线报文解析(服务端复用 iec104sim-core::decode)。
         .route("/tools/parse-frame", post(|Json(b): Json<ParseFrameReq>| async move { result(svc::parse_frame_hex(&b.hex)) }))
         // 参数

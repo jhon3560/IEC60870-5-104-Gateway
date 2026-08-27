@@ -1114,4 +1114,47 @@ mod csv_import_tests {
         assert_eq!(p8.scale, Some(0.1));
         assert_eq!(p8.offset, Some(2.0));
     }
+
+    /// 并发佐证: 批量导入 1000 点放在 spawn_blocking(与 gatewayd REST 处理器一致)
+    /// 里执行,当前 Tokio worker 仍能及时响应(不被同步 SQLite 事务循环阻塞)。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bulk_import_in_spawn_blocking_does_not_block_worker() {
+        use std::time::{Duration, Instant};
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let scada = Arc::new(ScadaState::new(db));
+        scada.db.create_group("g", None).unwrap();
+        scada.db.create_station(1, "RTU1", "站").unwrap();
+        let args: Vec<PointArgs> = (0..1000)
+            .map(|i| PointArgs {
+                station_id: "RTU1".into(),
+                point_id: i,
+                target_name: format!("P{i}"),
+                category: "YC".into(),
+                asdu_type_id: 13,
+                unit: "".into(),
+                scale: None,
+                offset: None,
+                invert: false,
+                range_lo: None,
+                range_hi: None,
+            })
+            .collect();
+
+        let sc = scada.clone();
+        let started = Instant::now();
+        // 模拟 gatewayd 的 spawn_blocking_result: 重写操作进阻塞线程池。
+        let handle = tokio::task::spawn_blocking(move || bulk_create_points(&sc, args));
+
+        // 当前 worker 立即能继续干活(若同步阻塞,这里会卡到导入结束)。
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let worker_free_elapsed = started.elapsed();
+
+        let (added, _) = handle.await.unwrap().unwrap();
+        assert_eq!(added, 1000);
+        // 佐证: worker 在导入进行期间即可响应(远小于导入耗时的量级)。
+        assert!(
+            worker_free_elapsed < Duration::from_secs(1),
+            "worker 被阻塞 {worker_free_elapsed:?}"
+        );
+    }
 }
