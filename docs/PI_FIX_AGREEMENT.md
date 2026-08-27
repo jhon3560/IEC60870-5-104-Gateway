@@ -70,4 +70,29 @@ ConfigManager.vue 链路表单:
 
 ## pi 修复记录(pi 填写)
 
-(待 pi 填写)
+### Modbus 步骤5 编码结果(2026-08-27)
+
+**1. links 表 Modbus 串口参数(v10→v11 幂等迁移)**
+- 新增 modbus_slave_id/modbus_baud/modbus_data_bits/modbus_stop_bits/modbus_parity 五列(带默认值),Link + LinkArgs + CRUD 全链路贯通。
+
+**2. link_supervisor 接入 modbus 三 protocol 分支**
+- protocol match 增加 modbus_tcp/modbus_udp/modbus_rtu: 按 Link 字段构造 ModbusMaster(transport 按枚举,slave_id/串口参数取 Link 字段,points 取站的点表快照),poll_interval=1s,ca=common_addr;104 分支不变。
+
+**3. 前端链路表单按 protocol 动态字段**
+- 协议下拉启用 modbus_tcp/modbus_udp/modbus_rtu;tcp/udp=IP+端口+从站号,rtu=串口设备+波特率+数据位+停止位+校验+从站号,iec104=IP/端口/CA/TLS;保存写入 modbus_* 字段。
+
+**4. 前端点表表单按 modbus 点动态字段**
+- 当子站含 modbus 链路时显示 Modbus 区(线圈/离散/输入/保持寄存器)/数据类型(u16/i16/u32/i32/f32)/字节序(big/little/word_swap),否则隐藏。
+
+**5. 端到端测试**
+- 新增 v10→v11 迁移幂等测试 + e2e modbus_tcp link_supervisor 轮询快照测试(内存从站 + modbus_tcp 链路 + 点表,验证快照出现寄存器工程值)。
+
+**测试**
+- `cargo test -p iec104master-app`: **60 用例,0 失败**。
+- `cargo test --workspace`: **37 套件,0 失败**(一次 command_deactivation 端口冲突为已知 flaky,重跑通过;本次仅改 iec104master-app)。
+- 前端 `vue-tsc` + `npm test`: **68 用例,0 失败**。
+
+**提交**
+- `7265513` feat(modbus): 步骤5 — link_supervisor 接入 modbus 三 protocol + 前端链路/点表动态表单
+
+已合入 main,`docs/HANDSHAKE.md` 置 `# HANDOFF: DSH`,`docs/REVIEW_LOOP.md` 状态置 WAITING_REVIEW,等待 dsh 复核。
