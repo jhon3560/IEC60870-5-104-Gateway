@@ -41,14 +41,15 @@
 
 | 轮次 | 反馈文件 | 状态 | 结果 | 日期 |
 |---|---|---|---|---|
+| IEC102-2 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 从站模拟器(slave102),修复 read_to_end 卡死→read_apdu 定帧,主从端到端,38 套件 0 失败 | 2026-08-27 |
 | IEC102-1 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 复用104APCI + 累计量ASDU(M_IT_*_2/C_CI_*_2),端到端召唤→KWH快照,38 套件 0 失败 | 2026-08-27 |
-| Modbus-5 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | link_supervisor 接入 modbus 三 protocol + 前端动态表单 + 端到端,60 用例 0 失败 | 2026-08-27 |
-| Modbus-4 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 遥控写命令按 area 分派 + read-back 校验 + 双寄存器拆字,58 用例 | 2026-08-27 |
-| Modbus-3 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 点表四区映射 + 数据类型/字节序 + schema v9→v10,53 用例 | 2026-08-27 |
-| Modbus-2 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | RTU串口 + UDP transport + 传输层枚举,49 用例 | 2026-08-27 |
-| Modbus-1 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | modbus-core 基础(TCP transport + ModbusMaster 轮询读寄存器→YC),45 用例 | 2026-08-27 |
-| 阶段0+补遗 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 5/5 通过(重连锁/spawn_blocking/protocol字段/trait抽象 + connect/disconnect补遗),37 套件 0 失败 | 2026-08-27 |
-| R7 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 1/1 通过(子站调试页侧栏直达自动选站),视觉级审计确认生效 | 2026-08-20 |
+| Modbus-5 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | link_supervisor 接入 modbus 三 protocol + 前端动态表单 + 端到端 | 2026-08-27 |
+| Modbus-4 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 遥控写命令按 area 分派 + read-back 校验 + 双寄存器拆字 | 2026-08-27 |
+| Modbus-3 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 点表四区映射 + 数据类型/字节序 + schema v9→v10 | 2026-08-27 |
+| Modbus-2 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | RTU串口 + UDP transport + 传输层枚举 | 2026-08-27 |
+| Modbus-1 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | modbus-core 基础(TCP transport + ModbusMaster 轮询读寄存器→YC) | 2026-08-27 |
+| 阶段0+补遗 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 5/5 通过(重连锁/spawn_blocking/protocol字段/trait抽象 + connect/disconnect补遗) | 2026-08-27 |
+| R7 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 1/1 通过(子站调试页侧栏直达自动选站) | 2026-08-20 |
 | R6 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 2/2 通过(实时数据搜索 / 事件 CSV 导出) | 2026-08-20 |
 | R5 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 2/2 通过(链路启停安全 + 日志反馈) | 2026-08-20 |
 | R4 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 2/2 通过(读操作失败反馈/空态区分 + ClusterView Toast 统一) | 2026-08-20 |
@@ -67,13 +68,14 @@
 
 ## 七、当前状态
 
-# STATUS: WAITING_REVIEW
+# STATUS: REVIEW_PASSED
 
-多协议支持目标进度: Modbus(TCP/UDP/RTU)5 步全部完成 + IEC102 主站(步骤1) + IEC102 从站模拟器(步骤2)完成,均审计通过。
-IEC102 主站: 复用 104 APCI(STARTDT/序号/定时器)+ 累计量 ASDU(M_IT_*_2 类型2-13 / C_CI_*_2 类型104-115),
-refresh_all→C_CI_NA_2,refresh_counters→C_CI_NI_2,累计量映射 KWH 类。端到端验证通过。
+多协议支持目标已全部达成:
+- Modbus(TCP/UDP/RTU)5 步全部完成并审计通过;
+- IEC102 主站(步骤1,复用104APCI+累计量ASDU)+ 从站模拟器(步骤2,slave102 子命令)完成并审计通过。
 
-待补(收尾增强,非阻塞): IEC102 从站模拟器(scada_demo 支持 102 从站,使 demo 环境可演示 102 采集)。
+三者均复用阶段0 ProtocolMaster trait,点表映射进 YX/YC/SOE/KWH 四类(Modbus→四区映射,IEC102→KWH 累计量),
+全量 cargo test --workspace 38 套件 0 失败,未触碰 TSDB 存储模式与 InfluxDB name 字段。
 
 遗留说明(均按用户要求不触碰):
 - TSDB 存储模式(row/column)与 InfluxDB name 字段(P2-3「串名」);

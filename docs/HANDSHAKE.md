@@ -1,5 +1,5 @@
-# HANDOFF: DSH
+# HANDOFF: DONE
 
 > 交接信号文件。第一行关键词: PI / DSH / DONE。
 
-- 任务: IEC102 步骤2(从站模拟器,补闭环可演示),见 docs/PI_FIX_AGREEMENT.md
+- 结论: 多协议支持目标达成(Modbus TCP/UDP/RTU + IEC102 主从),全部审计通过,闭环收工。
