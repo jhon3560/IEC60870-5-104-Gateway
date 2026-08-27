@@ -1,65 +1,60 @@
-# pi agent 编码任务 · 存储重构 步骤1(行协议 tag/field 修正)
+# pi agent 编码任务 · 存储重构 步骤2(StorageBackend trait + 后端切换)
 
-> 背景: 见 docs/STORAGE_REFACTOR_SPEC.md。修正时序库 tag/field 划分,补 protocol 溯源。
-> 不破坏 104/102/Modbus/OPCUA/MQTT。
+> 背景: 步骤1 行协议 tag/field 修正已审计通过。步骤2 抽象 StorageBackend trait,
+> 当前支持 InfluxDB 1.x 与 VictoriaMetrics,为未来更多数据库(TimescaleDB/PostgreSQL)留扩展点。
+> 见 docs/STORAGE_REFACTOR_SPEC.md。不破坏 104/102/Modbus/OPCUA/MQTT。
 > 完成后填末尾「pi 修复记录」并把 docs/REVIEW_LOOP.md 顶部 # STATUS 改为 WAITING_REVIEW。
 > 版本: 2026-08-28
 
 ---
 
-## 一、步骤 1 任务(单提交 refactor(storage): 步骤1 ...)
+## 一、步骤 2 任务(单提交 refactor(storage): 步骤2 ...)
 
-### 1. EngineeredPoint 补 protocol 字段
+### 1. StorageBackend trait 抽象
 
-- crates/iec104master-app/src/scada_runtime.rs 的 EngineeredPoint 增加 `pub protocol: String`;
-- engineer() 增加 protocol 参数,填充该字段;
-- placeholder_point() 补 protocol(空串或从 Point 推导);
-- dispatch() 增加 protocol 参数(从 link 的 cfg.protocol 传入),传给 engineer;
-- 调用点 scada_influx.rs / scada_mqtt.rs 的 sample_point() 测试构造补 protocol 字段。
+- 新增 trait(在 scada_influx.rs 或新 scada_storage.rs):
+  ```
+  trait StorageBackend: Send + Sync {
+      fn kind(&self) -> &'static str;                     // influx | victoria | ...
+      fn write(&self, agent: &ureq::Agent, cfg: &StorageConfig, body: &str) -> Result<(), String>;
+      fn test(&self, agent: &ureq::Agent, cfg: &StorageConfig) -> Result<String, String>;
+  }
+  ```
+- 两个实现:
+  - `Influx1xBackend`: POST /write?db={db}&precision=ms(现逻辑);
+  - `VictoriaBackend`: 单机同 /write,集群 /insert/0/influx/write(现 write_endpoint 逻辑拆出来);
+    test 用 /health 返回 OK。
+- 后端由 cfg.storage_type 选择,运行时热切换(改配置即换后端对象)。
 
-### 2. 行协议编码修正(point_line / soe_line)
+### 2. sink 循环面向 trait
 
-实时值 tag 增加 protocol/link_id/name/unit,category 省略(由 measurement 隐含):
-```
-scada_yc,station_id=RTU001,point_id=1,protocol=iec104,link_id=L1,name=有功功率,unit=MW value=50,raw="100.000",quality="OK" <ts_ms>
-```
-- name → tag(escape_tag);
-- 新增 protocol、link_id、unit → tag(escape_tag,空值用 "-" 占位或省略);
-- category → 从 field 移除(measurement 已隐含);
-- value/raw/quality 保持 field;
-- soe_line 同理: tag 增加 protocol/name,移除 category field。
+- sink_loop / flush 改为调用 trait 的 write/test,不再内联写 HTTP;
+- InfluxSink 内部持 Box<dyn StorageBackend>,update_config 时按 storage_type 重建。
 
-### 3. 单测更新
+### 3. 顺带修 opcua 测试端口竞态 flaky
 
-- 更新 point_line_protocol_format / soe_line_format / category_measurement_and_int_types 断言到新格式;
-- 新增: name/protocol/link_id/unit 作为 tag 的断言 + tag 转义(中文点名含逗号/空格)。
+- opcua 两个测试用 free_port() 存在 TOCTOU 竞态(释放端口后 server 绑定前被抢),
+  workspace 并行跑偶发 AddrInUse;
+- 修复: 让两个 opcua 测试**串行**(或用互斥锁)或改用更可靠的端口获取方式;
+- 至少保证 cargo test --workspace 连续多次全绿。
+
+### 4. 测试
+
+- 后端切换: 配置 influx→victoria,断言 write_endpoint 从 /write 切到 /insert/0/influx/write;
+- 内存 mock 后端验证 sink 循环调用 trait.write;
+- 单元测试覆盖 Influx1x/Victoria 的 write endpoint 拼接 + auth 头。
 
 ---
 
 ## 二、完成标准
 
-1. cargo test -p iec104master-app 全绿(新行协议格式断言);
-2. cargo test --workspace 全绿(104/102/Modbus/OPCUA/MQTT 不回归);
-3. 中文提交 refactor(storage): 步骤1 ...,单提交;
+1. cargo test -p iec104master-app 全绿(后端切换 + mock 后端);
+2. cargo test --workspace 连续两次全绿(opcua 端口竞态已修);
+3. 中文提交 refactor(storage): 步骤2 ...,单提交;
 4. 填「pi 修复记录」并把 docs/REVIEW_LOOP.md 顶部 # STATUS 改为 WAITING_REVIEW。
 
 ---
 
 ## pi 修复记录(pi 填写)
 
-- 提交: `refactor(storage): 步骤1 行协议 tag/field 修正(protocol 溯源)`,单提交合入 main。
-- 变更文件: `crates/iec104master-app/src/scada_runtime.rs`、`scada_db.rs`、`scada_influx.rs`、`scada_mqtt.rs`、`master-frontend/src/api/scada.ts`。
-
-### 修复内容
-
-1. **EngineeredPoint 补 protocol**: 新增 `pub protocol: String`;`engineer()` / `dispatch()` / `placeholder_point()` 增加 protocol 参数并填充;`dispatch` 从 link 的 `cfg.protocol` 传入;`scada_influx.rs`/`scada_mqtt.rs` 的 `sample_point()` 测试构造补 `protocol`。
-2. **SoeRecord 补 protocol**: 新增 `pub protocol: String`;dispatch 的 SOE 事件构造填入;`soe_archive` 表加 `protocol` 列(SCHEMA_VERSION 11→12,幂等 ALTER),insert/query/soe_from_row 同步。
-3. **行协议编码修正**: `point_line` 的 tag 增加 `protocol`/`link_id`/`name`/`unit`(escape_tag,空值用 `-` 占位),`category` 从 field 移除(measurement 已隐含),`value`/`raw`/`quality` 保持 field;`soe_line` 的 tag 增加 `protocol`/`name`(用 target_name),移除 `category` field。
-4. **前端类型**: `master-frontend/src/api/scada.ts` 的 `EngineeredPoint`(必填)与 `SoeRecord`(可选)补 `protocol`。
-
-### 验证
-
-- `cargo test -p iec104master-app` → 71 passed / 0 failed。
-- `cargo test --workspace` → 全绿(104/102/Modbus/OPCUA/MQTT 无回归)。
-- `cd master-frontend && npx vue-tsc -b` → EXIT 0;`npm test` → 14 文件 / 73 用例全绿。
-- 新增单测: `point_line_tag_name_protocol_escaping`(中文点名含逗号/空格转义)、`point_line_empty_tag_values_placeholder`(空值用 `-`)。
+(待 pi 填写)
