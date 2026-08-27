@@ -108,7 +108,7 @@ flowchart TB
 | `scada_service.rs` | 纯服务层 | 配置/运行/查询操作，守护进程与 Tauri 命令共用；趋势查询（注入防护见 §7.3）；密码脱敏读写 |
 | `scada_auth.rs` | 认证与会话 | Argon2id 哈希；服务端会话表（7 天滑动）；登录限速 5 次/60 秒；改密；GC（见 §6.2） |
 | `scada_cluster.rs` | 高可用 | 主备/负载均衡、多数派仲裁、所有权哈希、配置同步（AES-256-GCM）、心跳/评估循环、事件环 |
-| `scada_influx.rs` | 时序存储 sink | 行协议编码（转义/整型后缀/NaN 拒写）、批量写线程、有界缓冲、InfluxDB 1.x 与 VictoriaMetrics 双后端 |
+| `scada_influx.rs` | 时序存储 sink | 三层架构：行协议编码（转义/整型后缀/NaN 拒写）→ `StorageBackend` trait → 具体后端（`Influx1xBackend`/`VictoriaBackend`，`make_backend` 按 storage_type 热切换）；批量写线程、有界缓冲。详见 `docs/STORAGE_BACKEND_GUIDE.md` |
 | `scada_cmd.rs` / `commands.rs` | Tauri 命令层 | 桌面壳 IPC；104 协议调试模式命令（`create_connection` 等）；路径白名单（H10） |
 | `bin/scada_gatewayd.rs` | 守护进程 | axum 路由表、鉴权中间件、WS 广播、静态前端、日志初始化、集群空令牌保护 |
 | `bin/scada_demo.rs` | 演示工具 | `slave` 无头从站模拟器（变位/爬坡演示数据）；`seed` 写入演示配置 |
@@ -125,7 +125,9 @@ flowchart LR
     DISP --> CHG["变位检测"] --> SOE["SOE 环形缓冲<br/>2000 条/站"]
     SOE --> SQL[("SQLite soe_archive<br/>独立线程批量事务")]
     SOE --> TS1[("时序库 scada_soe<br/>行协议")]
-    DISP --> PER["周期快照"] --> TS2[("时序库 scada_point<br/>间隔可配")]
+    DISP --> PER["周期快照"] --> TS2[("时序库 scada_yx/yc/kwh<br/>间隔可配")]
+    DISP --> SB["StorageBackend trait<br/>kind/write/test"] --> INFLUX["Influx1xBackend<br/>/write"]
+    SB --> VICT["VictoriaBackend<br/>/write | /insert/0/influx/write"]
     DISP --> BC["事件广播 broadcast"] --> WS["WS 推送<br/>data / soe / link_state / …"]
 ```
 
@@ -166,7 +168,7 @@ flowchart LR
 
 ### 7.1 SQLite（配置 + 归档）
 
-Schema v6：
+Schema v12（`soe_archive` 含 `category`/`protocol` 列）：
 
 ```
 groups(id, name, parent_id, sort_order)
@@ -178,17 +180,20 @@ points(id, station_id, point_id, target_name, category YX/YC/SOE/KWH, asdu_type_
        unit, scale, offset, invert, range_lo, range_hi)
 station_params(station_id UNIQUE, asdu_addr_len, cot_len, ioa_len, t0..t3, k, w,
        gi_ioa, gi_interval, counter_interval, clock_sync_interval)
-soe_archive(id, station_id, ts, point_id, old_value, new_value, quality, source_link)
+soe_archive(id, station_id, ts, point_id, target_name, category, old_value, new_value,
+       quality, source_link, protocol)
 app_settings(key, value)          -- influx_config / cluster_config 等
 users(id, username UNIQUE, password_hash, created_at)
 ```
 
 迁移策略：`PRAGMA user_version` 逐版本推进，已有库补列用 `PRAGMA table_info` 检测后 ALTER（v6 增补 links.accept_invalid_hostnames 即为实例）。
 
-### 7.2 时序库（InfluxDB 1.x / VictoriaMetrics 双后端）
+### 7.2 时序库（InfluxDB 1.x / VictoriaMetrics 双后端，三层架构）
 
-- `storageType: "influx" | "victoria"`，VM 支持集群模式（`vmCluster`：写入 vminsert:8480 / 查询 vmselect:8481）；
-- 行协议三序列：测点变位 `scada_point`、SOE `scada_soe`、周期快照（间隔可配）；
+- 三层：行协议编码层（`point_line`/`soe_line`）→ `StorageBackend` trait（`kind`/`write`/`test`）→ 具体后端（`Influx1xBackend`/`VictoriaBackend`）；`make_backend` 按 `storageType` 选择，运行时热切换。详见 `docs/STORAGE_BACKEND_GUIDE.md`；
+- `storageType: "influx" | "victoria"`，VM 支持集群模式（`vmCluster`：写入 vminsert:8480 的 `/insert/0/influx/write` / 查询 vmselect:8481）；
+- 行协议三序列：测点变位（`scada_yx`/`scada_yc`/`scada_kwh`）、SOE `scada_soe`、周期快照（间隔可配）；
+- tag 已含 `station_id`/`point_id`/`protocol`/`link_id`/`name`/`unit`（SOE 另含 `source_link`），`category` 由 measurement 隐含；
 - 部署模板：InfluxDB 强制 HTTP 认证 + TSI 索引（tsi1）+ 默认保留 1 年；VM 全部组件 `-httpAuth`；凭据由 `db-manage.sh` 首次启动随机生成写入 `.env`（0600）；
 - 网关侧密码脱敏：配置读取返回空密码，保存时空值保留旧值。
 
