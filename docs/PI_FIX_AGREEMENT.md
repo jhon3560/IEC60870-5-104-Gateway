@@ -64,4 +64,28 @@
 
 ## pi 修复记录(pi 填写)
 
-(待 pi 填写)
+### Modbus 步骤3 编码结果(2026-08-27)
+
+**1. points 表 schema 扩展(v9→v10 幂等迁移)**
+- 新增 modbus_area / modbus_data_type / modbus_byte_order 三列(均 TEXT NOT NULL DEFAULT '',字节序默认 'big');逐列探测已存在则跳过 ALTER,幂等可重跑。
+
+**2. Point 结构 + CRUD 贯通**
+- scada_db::Point 加三字段,list_points/get/create/update/bulk_create_points/import_points_replace 全链路贯通;scada_service::PointArgs 加三字段(serde default),to_point 贯通;前端 api/scada.ts PointConfig/PointArgs 加三字段(可选)。
+
+**3. ModbusMaster 点表映射(四区 + 数据类型 + 字节序)**
+- ModbusConfig 改为持有点表 Vec<Point>,轮询按 area 分组(coil/discrete/input_reg/holding_reg),同区连续地址合并批量读;
+- 值解码按 data_type + byte_order: u16/i16 单寄存器,u32/i32/f32 双寄存器(big=高字在前, little/word_swap=低字在前);
+- 映射: coil/discrete→MSpNa1 SinglePoint(YX), input/holding→MMeNc1 ShortFloat(YC), KWH→MItNa1 IntegratedTotal;ioa=寄存器地址。
+
+**4. 单元测试**
+- 新增 v9→v10 迁移幂等测试、数据类型/字节序解码测试、四区映射端到端测试。
+
+**测试**
+- `cargo test -p iec104master-app`: **53 用例,0 失败**。
+- `cargo test --workspace`: **37 套件,0 失败**(104 不回归)。
+- 前端 `vue-tsc`: 通过。
+
+**提交**
+- `124d06f` feat(modbus): 步骤3 — 点表四区映射 + 数据类型/字节序 + schema v9→v10
+
+已合入 main,`docs/HANDSHAKE.md` 置 `# HANDOFF: DSH`,`docs/REVIEW_LOOP.md` 状态置 WAITING_REVIEW,等待 dsh 复核。
