@@ -45,4 +45,44 @@
 
 ## pi 修复记录(pi 填写)
 
-(待 pi 填写)
+> 2026-08-27 · 单提交 `feat(iec102): 步骤2 从站模拟器(补闭环可演示)`
+
+### 1. IEC102 从站模拟器(iec104sim-core/src/iec102_slave.rs)
+
+- 新增 `Iec102SlaveServer` + `Iec102SlaveConfig`(绑定地址/端口/公共地址)。
+- 复用步骤1 的 `iec102` 编解码(`encode_iec102_frame` / `decode_iec102_frame`)与 104 的 APCI 帧语义(0x68 起始 / I-S-U 帧 / N(S)-N(R) 序号 / STARTDT-STOPDT 握手 / 粘包拆包),仅 ASDU 层按 102 累计量语义。
+- 行为:
+  - 收到 `C_CI_NA_2`(104)召唤 → 回送 `M_IT_TA_2`(2)计费累计量;
+  - 收到 `C_CI_NI_2`(112)召唤 → 回送 `M_IT_TG_2`(8)运行累计量;
+  - 累计量值可配置(`add_billing_counter` / `add_runtime_counter`),默认计费 RRI=258 值=12345、运行 RRI=258 值=5678;处理 STARTDT/STOPDT/TESTFR U 帧与 S 帧。
+- 单元测试(ie c104sim-core):`slave_answers_billing_summons_with_m_it_ta_2`、`slave_answers_runtime_summons_with_m_it_tg_2`。
+
+### 2. scada_demo 接入
+
+- `scada_demo` 新增 `slave102 [port]`(默认 2405)子命令,起 102 从站模拟器(127.0.0.1, CA=1,含计费×2 + 运行×1 演示累计量点)。
+
+### 3. 端到端测试(iec104master-app/tests/iec102_master.rs)
+
+- 将步骤1 的内联伪从站改为连**真实** `Iec102SlaveServer`:
+  - `refresh_all(C_CI_NA_2)` → 从站回 `M_IT_TA_2` 计费累计量 → `received_data` 出现 KWH 点(258=12345);
+  - `refresh_counters(C_CI_NI_2)` → 从站回 `M_IT_TG_2` 运行累计量 → 收到 KWH 点(258=5678)。
+- 保留 `handle_apdu` 纯解码用例。
+
+### 4. 测试结果
+
+- `cargo test -p iec104sim-core`:全绿(含 2 个从站编解码用例;步骤1 的 iec102 编解码、104/Modbus 不回归)。
+- `cargo test -p iec104master-app`:全绿(含 `iec102_master` 主从端到端 2 条)。
+- `cargo test --workspace`:全绿,0 失败(104/Modbus/IEC102 主站不回归)。
+
+### 5. 完成标准核对
+
+1. ✅ `cargo test -p iec104sim-core` 全绿(102 从站编解码);
+2. ✅ `cargo test -p iec104master-app` 全绿(102 主从端到端);
+3. ✅ `cargo test --workspace` 全绿(104/Modbus/IEC102 主站不回归);
+4. ✅ 中文提交信息 `feat(iec102): 步骤2 ...` 单提交;
+5. ✅ 填本修复记录,`docs/HANDSHAKE.md` 改为 `# HANDOFF: DSH`,`docs/REVIEW_LOOP.md` `# STATUS` 置 `WAITING_REVIEW`。
+
+### 备注
+
+- 已修复上一轮遗留 `read_to_end` keep-alive 阻塞:从站不关连接,测试读取改为按 0x68+长度字段定帧(`read_apdu`)逐帧读取,不再整流读到 EOF。
+- 步骤2 从站仅做召唤应答与累计量回送;K-W 窗口/定时器硬化与 102 从站多点表/链路参数持久化为后续步骤。

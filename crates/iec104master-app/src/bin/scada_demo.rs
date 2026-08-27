@@ -2,6 +2,7 @@
 //!
 //! 用法:
 //!   scada_demo slave [port]     无头从站模拟器(演示数据: 遥信翻转/遥测爬坡/电度累计)
+//!   scada_demo slave102 [port]  IEC102 电能累计量从站模拟器(C_CI_NA_2→M_IT_TA_2, C_CI_NI_2→M_IT_TG_2)
 //!   scada_demo seed [db路径]    向主站配置库写入演示配置(单位/子站/双链路/点表)
 //!
 //! 演示拓扑:
@@ -10,6 +11,7 @@
 //!               └── L2(备, 优先 50) ──┴→ 同一从站(演示主备切换: 停 L1 即切 L2)
 
 use iec104sim_core::data_point::{DataPoint, DataPointValue};
+use iec104sim_core::iec102_slave::{Iec102SlaveConfig, Iec102SlaveServer};
 use iec104sim_core::slave::{
     MutationMode, MutationParams, SlaveServer, SlaveTransportConfig, Station,
 };
@@ -135,6 +137,25 @@ async fn run_slave(port: u16) {
     }
 }
 
+/// 运行 IEC102 电能累计量从站模拟器。
+async fn run_slave102(port: u16) {
+    println!("[demo-slave102] 启动 IEC102 从站模拟器 127.0.0.1:{port} CA=1 ...");
+    let mut slave = Iec102SlaveServer::new(Iec102SlaveConfig {
+        bind_address: "127.0.0.1".into(),
+        port,
+        common_address: 1,
+    });
+    // 演示累计量点表: 计费 / 运行 各若干 RRI。
+    slave.add_billing_counter(258, 12345, 4);
+    slave.add_billing_counter(259, 67890, 4);
+    slave.add_runtime_counter(258, 5678, 4);
+    slave.start().await.unwrap();
+    println!("[demo-slave102] 已就绪: C_CI_NA_2→计费 M_IT_TA_2, C_CI_NI_2→运行 M_IT_TG_2。Ctrl+C 退出。");
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+    }
+}
+
 fn default_db_path() -> std::path::PathBuf {
     let base = std::env::var("XDG_DATA_HOME")
         .map(std::path::PathBuf::from)
@@ -242,6 +263,14 @@ fn main() {
                 .unwrap()
                 .block_on(run_slave(port));
         }
+        Some("slave102") => {
+            let port = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2405);
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_slave102(port));
+        }
         Some("seed") => seed(args.get(2).cloned()),
         Some("probe") => {
             let port = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2404);
@@ -252,7 +281,7 @@ fn main() {
                 .block_on(probe(port));
         }
         _ => {
-            eprintln!("用法: scada_demo slave [port] | seed [db路径]");
+            eprintln!("用法: scada_demo slave [port] | slave102 [port] | seed [db路径]");
             std::process::exit(1);
         }
     }

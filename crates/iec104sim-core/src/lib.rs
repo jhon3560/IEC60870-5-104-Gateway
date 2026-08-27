@@ -13,4 +13,5 @@ pub mod timing;
 pub mod ca_debouncer;
 pub mod decode;
 pub mod iec102;
+pub mod iec102_slave;
 pub(crate) mod tls_key;

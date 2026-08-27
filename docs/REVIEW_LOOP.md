@@ -67,9 +67,9 @@
 
 ## 七、当前状态
 
-# STATUS: WAITING_PI
+# STATUS: WAITING_REVIEW
 
-多协议支持目标进度: Modbus(TCP/UDP/RTU)5 步全部完成 + IEC102 主站(步骤1)完成,均审计通过。
+多协议支持目标进度: Modbus(TCP/UDP/RTU)5 步全部完成 + IEC102 主站(步骤1) + IEC102 从站模拟器(步骤2)完成,均审计通过。
 IEC102 主站: 复用 104 APCI(STARTDT/序号/定时器)+ 累计量 ASDU(M_IT_*_2 类型2-13 / C_CI_*_2 类型104-115),
 refresh_all→C_CI_NA_2,refresh_counters→C_CI_NI_2,累计量映射 KWH 类。端到端验证通过。
 
