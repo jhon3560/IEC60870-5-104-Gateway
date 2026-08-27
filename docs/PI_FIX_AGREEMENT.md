@@ -78,4 +78,35 @@ bulk_create_points(scada_db.rs:746)、import_points_csv 等**持锁跑事务循�
 
 ## pi 修复记录(pi 填写)
 
-(待 pi 填写)
+### 阶段 0 加固修复结果(2026-08-27)
+
+**项 1 重连路径持写锁跨 await(P1)—— 已修复**
+- `MasterConnectionState.connection` 改为 `Arc<tokio::sync::Mutex<MasterConnection>>`(可克隆句柄)。
+- 重连闭包改为: 读锁内 clone 句柄 → 释放锁 → sleep(T0) → lock().connect().await,期间**不再持有 connections 写锁**;各发送命令/received_data 命令同样改为 clone 句柄后锁外操作,消除临时 MutexGuard 逃逸借用。
+- 保持语义: 连接删除(state 通道关闭)督导退出;首次 Connected 前不重连。
+
+**项 2 SQLite 同步调用未 spawn_blocking(P2)—— 已修复**
+- scada_gatewayd 新增 `spawn_blocking_result` helper;`bulk_create_points` / `import_points_csv` / `delete_station_points` 三个重写路由改为 spawn_blocking 包裹。
+- 新增并发测试: 1000 点批量导入在 spawn_blocking 中执行时 worker 10ms 内仍可响应。
+
+**项 3 Link 表 protocol 字段(v8→v9 迁移,P1 打底)—— 已修复**
+- links 表加 `protocol TEXT NOT NULL DEFAULT 'iec104'`(v8→v9 幂等迁移,探测列存在则跳过 ALTER);Link 结构 + create/update/list/get 贯通;LinkArgs 加 protocol(serde default 'iec104');fingerprint 纳入 protocol。
+- 前端 ConfigManager 链路表单加「协议」下拉(iec104 可用,iec102/modbus_tcp/modbus_rtu 标注规划中禁用);ScSelect 支持 disabled 选项。
+- 新增 v8→v9 迁移幂等测试 + protocol 读写贯通断言。
+
+**项 4 LinkRuntime.conn 抽象为 ProtocolMaster trait 对象—— 已修复**
+- 定义最小 `ProtocolMaster` trait(state/subscribe_state/is_initialized/received_data/connect/disconnect/refresh_all/refresh_counters/sync_clock/send_control,boxed future 保持 dyn 兼容),为 MasterConnection 实现(全部委托现有 104 逻辑,零行为变化)。
+- `LinkRuntime.conn` 槽改 `Arc<Mutex<Option<Box<dyn ProtocolMaster + Send>>>>`;命令层 send_gi/send_clock_sync/send_counter_read/send_control 面向 trait 调用;link_supervisor 按 Link.protocol 构造(仅 'iec104',其余返回「协议暂不支持」)。
+
+**测试**
+- `cargo test --workspace`: **37 套件 / 348 用例,0 失败**(新增 v8→v9 迁移、spawn_blocking 并发测试)。
+- `cd master-frontend && npx vue-tsc -b && npm test`: **13 文件 / 68 用例,0 失败**。
+- 104 端到端手验: scada_demo seed + slave 2404 + gatewayd,双链路 L1/L2 online,测点采集正常。
+
+**提交(每项一个)**
+- `5204c16` feat(db): links 表加 protocol 字段(v8→v9 幂等迁移)(项3)
+- `96d1f25` fix(refactor): 重连路径不持 connections 写锁跨 await(项1)
+- `f352cba` fix(perf): 重写操作 spawn_blocking(项2)
+- `c908da0` refactor: LinkRuntime.conn 抽象为 ProtocolMaster trait 对象(项4)
+
+已合入 main,`docs/HANDSHAKE.md` 置 `# HANDOFF: DSH`,`docs/REVIEW_LOOP.md` 状态置 WAITING_REVIEW,等待 dsh 复核。
