@@ -110,18 +110,18 @@
   <div class="sc-section conn-panel" style="margin-top: 18px">
     <div class="sc-sec-head">MQTT 北向输出</div>
     <div class="note">
-      把各子站的测点变位(EngineeredPoint JSON)实时发布到 MQTT broker,
+      把各子站的测点变位(工程化测点 EngineeredPoint JSON)实时发布到 MQTT broker,
       主题格式 <span class="sc-mono">{{ mqttCfg.topicPrefix || 'scada' }}/&#123;station_id&#125;/&#123;point_id&#125;</span>。
     </div>
     <div class="grid">
-      <div class="enable-row">
+      <div class="enable-row span2">
         <label>启用</label>
         <label class="sc-switch">
           <input type="checkbox" v-model="mqttCfg.enabled" />
           <span class="slider" />
         </label>
-        <span class="enable-text" :class="mqttCfg.enabled ? 'on' : ''">{{ mqttCfg.enabled ? '已开启发布' : '已关闭发布' }}</span>
       </div>
+      <div class="group-title">连接</div>
       <div>
         <label>Broker 地址</label>
         <input v-model="mqttCfg.host" class="sc-inp w100" placeholder="127.0.0.1" />
@@ -130,16 +130,18 @@
         <label>Broker 端口</label>
         <input v-model.number="mqttCfg.port" class="sc-inp w100" type="number" min="1" max="65535" />
       </div>
+      <div class="group-title">鉴权</div>
       <div>
         <label>用户名(空 = 匿名)</label>
         <input v-model="mqttCfg.username" class="sc-inp w100" autocomplete="off" />
       </div>
       <div>
         <label>密码</label>
-        <input v-model="mqttCfg.password" type="password" class="sc-inp w100" placeholder="留空 = 保持不变" autocomplete="new-password" />
+        <input v-model="mqttCfg.password" type="password" class="sc-inp w100" :placeholder="mqttHasPwd ? '留空 = 保持不变' : '未设置'" autocomplete="new-password" />
       </div>
+      <div class="group-title">主题</div>
       <div>
-        <label title="发布主题前缀,实际主题 {prefix}/{station_id}/{point_id}">Topic 前缀</label>
+        <label title="发布主题前缀,实际主题 {prefix}/{station_id}/{point_id}">主题前缀</label>
         <input v-model="mqttCfg.topicPrefix" class="sc-inp w100" placeholder="scada" />
       </div>
       <div>
@@ -259,6 +261,10 @@ const mqttCfg = ref<MqttConfig>({
 const mqttStats = ref<MqttStats | null>(null)
 const mqttMsg = ref('')
 const mqttMsgErr = ref(false)
+// 密码已保存标记: 后端 get_mqtt_config 恒脱敏回显 password='',
+// 前端无法从 API 感知是否已有密码,故在本会话内跟踪;仅在确实保存过非空密码时
+// 才显示「留空 = 保持不变」,否则显示「未设置」,避免误导用户以为已有密码。
+const mqttHasPwd = ref(false)
 
 async function loadMqttStats() {
   try {
@@ -289,6 +295,8 @@ async function saveMqtt() {
   mqttMsg.value = ''
   try {
     await api.saveMqttConfig(mqttCfg.value)
+    // 已成功保存: 若本次提交了非空密码,记为「已有密码」,用于密码占位提示。
+    if (mqttCfg.value.password) mqttHasPwd.value = true
     mqttMsg.value = '已保存并生效'
     showToast(mqttMsg.value, 'ok')
     await loadMqttStats()
@@ -381,6 +389,12 @@ onMounted(async () => {
 .enable-row label { margin-bottom: 0; }
 .enable-text { font-size: 12px; color: var(--sc-text-3); }
 .enable-text.on { color: var(--sc-ok); }
+.span2 { grid-column: span 2; }
+.group-title {
+  grid-column: span 2;
+  font-size: 11px; font-weight: 600; color: var(--sc-text-3);
+  letter-spacing: 0.3px; margin-bottom: -4px; text-transform: uppercase;
+}
 label { display: block; font-size: 12px; color: var(--sc-text-2); margin-bottom: 4px; }
 .foot { display: flex; align-items: center; gap: 10px; margin-top: 16px; }
 .sec-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }

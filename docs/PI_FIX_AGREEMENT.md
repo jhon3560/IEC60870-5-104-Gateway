@@ -39,4 +39,17 @@
 
 ## pi 修复记录(pi 填写)
 
-(待 pi 填写)
+- 提交: `fix(ui): MQTT 面板文案/平衡整改` (单提交合入 main)
+- 变更文件: `master-frontend/src/views/scada/GlobalStorage.vue`
+
+### 修复内容
+
+1. **P2-1 客户端 ID 独占左列致右列空档**: 将 MQTT 面板字段按「连接 / 鉴权 / 主题」分组(每对跨两列),最后一行「主题前缀 + 客户端 ID(可选)」配对,消除右列空档。
+2. **P2-2 密码占位误导「留空 = 保持不变」**: 新增 `mqttHasPwd` 会话内标记(后端 `get_mqtt_config` 恒脱敏回显 `password=''`,前端无法从 API 感知是否已有密码)。仅在保存过非空密码后占位显示「留空 = 保持不变」,否则显示「未设置」,不再误导用户以为已有密码。
+3. **P2-3 字段分组/术语不统一**: 按「连接 / 鉴权 / 主题」分区(新增 `.group-title` / `.span2` 样式);「Topic 前缀」改「主题前缀」;说明文字补中文注释「工程化测点 EngineeredPoint JSON」;去掉开关旁「已关闭发布」的冗余文案(顶部「○ 未启用」角标按约定保留,只去掉后者)。
+
+### 验证
+
+- `cd master-frontend && npx vue-tsc -b` → 通过 (EXIT 0)
+- `cd master-frontend && npm test` → 14 个测试文件 / 73 用例全绿
+- 视觉验证(browser-use + CDP 截图 `/tmp/viz-mqtt.png`): 布局两列对齐(211 / 563),每对字段左右配对、无空档,密码占位显示「未设置」,分组标题与重命名生效。
