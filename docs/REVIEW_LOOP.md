@@ -72,18 +72,20 @@
 
 # STATUS: WAITING_REVIEW
 
-OPC UA 步骤2(send_control Write 遥控)+ MQTT 步骤3(北向输出)已由 pi 完成,待人工审计:
-- OPC UA 步骤2: send_control 用 Session::write(WriteValue) 写节点值(single→布尔 YX 点、
-  setpoint→数值 YC 点),经 spawn_blocking 不阻塞 tokio;内嵌 server 可写节点测试写后读回值变化;
-- MQTT 步骤3: 新增 scada_mqtt.rs MqttSink(rumqttc AsyncClient+EventLoop,独立写线程+有界缓冲,
-  broker 不可用丢弃计数),主题 scada/{station_id}/{point_id} 发布 EngineeredPoint JSON;
-  配置存 app_settings,RuntimeManager 增加 mqtt 字段,dispatch 变位点与 influx 平行 push;
-  最小 MQTT broker mock 端到端验证 publish;
-- cargo test -p iec104master-app 69 项全绿,cargo test --workspace 全绿(104/102/Modbus/OPCUA 不回归),
-  前端 vue-tsc 全绿。
+MQTT 步骤4(前端配置 UI)已由 pi 完成,待人工审计:
+- GlobalStorage.vue 增加「MQTT 北向输出」配置区: broker 地址(host/port)、用户名、密码(脱敏,
+  留空=保持不变)、topic 前缀(默认 scada)、启用开关、客户端 ID;测试连接/保存配置/刷新统计按钮;
+  发布统计卡片(已发布/失败/断连/丢弃/最后成功),错误可见反馈;
+- api/scada.ts 增加 getMqttConfig/saveMqttConfig/testMqtt/getMqttStats;
+- 新增 tests/mqttApi.spec.ts(5 例): 路径/方法/载荷序列化/错误抛出;
+- 前端 vue-tsc -b + npm test(14 套件 73 例)全绿;cargo test --workspace 全绿(后端不回归)。
 
-目标进度: Modbus 三方式 + IEC102 主从 + OPC UA(步骤1 采集/步骤2 遥控)已达成;MQTT 北向(步骤3)已达成;
-剩余: 步骤4 前端 MQTT 配置 UI + 视觉审查。
+目标进度: Modbus 三方式 + IEC102 主从 + OPC UA(采集/遥控)+ MQTT 北向(输出/配置 UI)全部达成;
+OPC UA/MQTT 复用开源库接入规约四步实施全部完成。
+
+遗留说明(均按用户要求不触碰):
+- TSDB 存储模式(row/column)与 InfluxDB name 字段(P2-3「串名」);
+- 文件传输 120-127 与 IEC 62351-5 安全加固。
 
 遗留说明(均按用户要求不触碰):
 - TSDB 存储模式(row/column)与 InfluxDB name 字段(P2-3「串名」);

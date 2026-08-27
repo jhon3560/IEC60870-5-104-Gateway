@@ -417,6 +417,27 @@ export interface InfluxStats {
   lastOkAt: number | null
 }
 
+/** MQTT 北向输出配置(与后端 scada_mqtt::MqttConfig camelCase 对齐)。 */
+export interface MqttConfig {
+  enabled: boolean
+  host: string
+  port: number
+  username: string
+  password: string
+  clientId: string
+  topicPrefix: string
+  keepAliveS: number
+}
+
+export interface MqttStats {
+  okPublishes: number
+  errPublishes: number
+  errConnections: number
+  dropped: number
+  lastError: string
+  lastOkAt: number | null
+}
+
 export type ScadaEvent =
   | { kind: 'link_state'; stationId: string; linkId: string; state: string; detail: string; stats: LinkStats }
   | { kind: 'active_link'; stationId: string; linkId: string | null }
@@ -481,6 +502,11 @@ export const api = {
   getInfluxStats: () => http<InfluxStats>('GET', '/api/influx/stats'),
   saveInfluxConfig: (cfg: InfluxConfig) => http('POST', '/api/influx/config', cfg),
   testInflux: (cfg: InfluxConfig) => http<string>('POST', '/api/influx/test', cfg),
+  // MQTT 北向输出
+  getMqttConfig: () => http<MqttConfig>('GET', '/api/mqtt/config'),
+  getMqttStats: () => http<MqttStats>('GET', '/api/mqtt/stats'),
+  saveMqttConfig: (cfg: MqttConfig) => http('POST', '/api/mqtt/config', cfg),
+  testMqtt: (cfg: MqttConfig) => http<string>('POST', '/api/mqtt/test', cfg),
   // 集群
   getClusterStatus: () => http<ClusterReport>('GET', '/api/cluster/status'),
   getClusterConfig: () => http<ClusterConfig>('GET', '/api/cluster/config'),

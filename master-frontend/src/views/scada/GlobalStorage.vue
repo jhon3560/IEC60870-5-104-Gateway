@@ -107,6 +107,82 @@
     <div v-if="influxStats.lastError" class="err-box">⚠ {{ influxStats.lastError }}</div>
   </div>
 
+  <div class="sc-section conn-panel" style="margin-top: 18px">
+    <div class="sc-sec-head">MQTT 北向输出</div>
+    <div class="note">
+      把各子站的测点变位(EngineeredPoint JSON)实时发布到 MQTT broker,
+      主题格式 <span class="sc-mono">{{ mqttCfg.topicPrefix || 'scada' }}/&#123;station_id&#125;/&#123;point_id&#125;</span>。
+    </div>
+    <div class="grid">
+      <div class="enable-row">
+        <label>启用</label>
+        <label class="sc-switch">
+          <input type="checkbox" v-model="mqttCfg.enabled" />
+          <span class="slider" />
+        </label>
+        <span class="enable-text" :class="mqttCfg.enabled ? 'on' : ''">{{ mqttCfg.enabled ? '已开启发布' : '已关闭发布' }}</span>
+      </div>
+      <div>
+        <label>Broker 地址</label>
+        <input v-model="mqttCfg.host" class="sc-inp w100" placeholder="127.0.0.1" />
+      </div>
+      <div>
+        <label>Broker 端口</label>
+        <input v-model.number="mqttCfg.port" class="sc-inp w100" type="number" min="1" max="65535" />
+      </div>
+      <div>
+        <label>用户名(空 = 匿名)</label>
+        <input v-model="mqttCfg.username" class="sc-inp w100" autocomplete="off" />
+      </div>
+      <div>
+        <label>密码</label>
+        <input v-model="mqttCfg.password" type="password" class="sc-inp w100" placeholder="留空 = 保持不变" autocomplete="new-password" />
+      </div>
+      <div>
+        <label title="发布主题前缀,实际主题 {prefix}/{station_id}/{point_id}">Topic 前缀</label>
+        <input v-model="mqttCfg.topicPrefix" class="sc-inp w100" placeholder="scada" />
+      </div>
+      <div>
+        <label title="MQTT 客户端 ID,多网关连同一 broker 时需互不相同">客户端 ID(可选)</label>
+        <input v-model="mqttCfg.clientId" class="sc-inp w100" placeholder="iec104sim-gateway" />
+      </div>
+    </div>
+    <div class="foot">
+      <button class="sc-btn" @click="testMqtt">测试连接</button>
+      <button class="sc-btn primary" @click="saveMqtt">保存配置</button>
+      <span v-if="mqttMsg" class="small" :style="{ color: mqttMsgErr ? 'var(--sc-err)' : 'var(--sc-ok)' }">{{ mqttMsg }}</span>
+      <span class="sc-spacer" />
+      <button class="sc-btn" @click="loadMqttStats">刷新统计</button>
+    </div>
+  </div>
+
+  <div class="sc-section" v-if="mqttStats">
+    <div class="sc-sec-head">MQTT 发布统计</div>
+    <div class="stats">
+      <div class="stat">
+        <div class="stat-num ok sc-mono">{{ mqttStats.okPublishes }}</div>
+        <div class="stat-label">已发布条数</div>
+      </div>
+      <div class="stat">
+        <div class="stat-num" :class="mqttStats.errPublishes > 0 ? 'err' : ''">{{ mqttStats.errPublishes }}</div>
+        <div class="stat-label">发布失败</div>
+      </div>
+      <div class="stat">
+        <div class="stat-num" :class="mqttStats.errConnections > 0 ? 'warn' : ''">{{ mqttStats.errConnections }}</div>
+        <div class="stat-label">连接/断连次数</div>
+      </div>
+      <div class="stat">
+        <div class="stat-num" :class="mqttStats.dropped > 0 ? 'warn' : ''">{{ mqttStats.dropped }}</div>
+        <div class="stat-label">丢弃条数(broker 不可用)</div>
+      </div>
+      <div class="stat">
+        <div class="stat-num dim2 sc-mono">{{ mqttStats.lastOkAt ? fmtLocal(new Date(mqttStats.lastOkAt * 1000).toISOString()) : '—' }}</div>
+        <div class="stat-label">最后成功发布</div>
+      </div>
+    </div>
+    <div v-if="mqttStats.lastError" class="err-box">⚠ {{ mqttStats.lastError }}</div>
+  </div>
+
   <div class="sc-section">
     <div class="sc-sec-head">写入的数据</div>
     <div class="desc">
@@ -149,7 +225,7 @@
 
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { api, fmtLocal, type InfluxConfig, type InfluxStats } from '../../api/scada'
+import { api, fmtLocal, type InfluxConfig, type InfluxStats, type MqttConfig, type MqttStats } from '../../api/scada'
 import { showToast } from '../../composables/useToast'
 import ScSelect from './ScSelect.vue'
 
@@ -168,6 +244,60 @@ const influxCfg = ref<InfluxConfig>({
 const influxStats = ref<InfluxStats | null>(null)
 const influxMsg = ref('')
 const influxMsgErr = ref(false)
+
+// ---- MQTT 北向输出 ----
+const mqttCfg = ref<MqttConfig>({
+  enabled: false,
+  host: '127.0.0.1',
+  port: 1883,
+  username: '',
+  password: '',
+  clientId: 'iec104sim-gateway',
+  topicPrefix: 'scada',
+  keepAliveS: 60,
+})
+const mqttStats = ref<MqttStats | null>(null)
+const mqttMsg = ref('')
+const mqttMsgErr = ref(false)
+
+async function loadMqttStats() {
+  try {
+    mqttStats.value = await api.getMqttStats()
+  } catch (e: any) {
+    const text = String(e)
+    mqttMsg.value = `加载统计失败: ${text}`
+    mqttMsgErr.value = true
+    showToast(`加载统计失败: ${text}`, 'err')
+  }
+}
+
+async function testMqtt() {
+  mqttMsg.value = '测试中…'
+  mqttMsgErr.value = false
+  try {
+    const v = await api.testMqtt(mqttCfg.value)
+    mqttMsg.value = v
+    showToast(v, 'ok')
+  } catch (e: any) {
+    mqttMsg.value = String(e)
+    mqttMsgErr.value = true
+    showToast(String(e), 'err')
+  }
+}
+
+async function saveMqtt() {
+  mqttMsg.value = ''
+  try {
+    await api.saveMqttConfig(mqttCfg.value)
+    mqttMsg.value = '已保存并生效'
+    showToast(mqttMsg.value, 'ok')
+    await loadMqttStats()
+  } catch (e: any) {
+    mqttMsg.value = String(e)
+    mqttMsgErr.value = true
+    showToast(String(e), 'err')
+  }
+}
 
 // 配置密码修改
 async function loadStats() {
@@ -220,6 +350,16 @@ onMounted(async () => {
     influxMsg.value = `加载配置失败: ${text}`
     influxMsgErr.value = true
     showToast(`加载配置失败: ${text}`, 'err')
+  }
+  // MQTT 配置独立加载(失败不影响 Influx 面板)。
+  try {
+    mqttCfg.value = await api.getMqttConfig()
+    await loadMqttStats()
+  } catch (e: any) {
+    const text = String(e)
+    mqttMsg.value = `加载 MQTT 配置失败: ${text}`
+    mqttMsgErr.value = true
+    showToast(`加载 MQTT 配置失败: ${text}`, 'err')
   }
 })
 </script>

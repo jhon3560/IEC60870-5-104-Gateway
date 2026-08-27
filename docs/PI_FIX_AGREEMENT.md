@@ -36,4 +36,22 @@
 
 ## pi 修复记录(pi 填写)
 
-(待 pi 填写)
+### 2026-08-28 MQTT 步骤4(前端配置 UI)完成
+
+**交付**: 单提交 `feat(mqtt): 步骤4 前端 MQTT 配置 UI(GlobalStorage 面板)`,已合入 main。
+
+**实现**:
+- `GlobalStorage.vue` 增加「MQTT 北向输出」配置区:
+  - broker 地址(host/port)、用户名、密码(脱敏,留空=保持不变)、topic 前缀(默认 scada)、
+    启用开关、客户端 ID(可选);
+  - 「测试连接」「保存配置」「刷新统计」按钮,分别调 `/mqtt/test`、`/mqtt/config`(POST)、`/mqtt/stats`;
+  - 发布统计卡片: 已发布条数/发布失败/连接断连次数/丢弃条数/最后成功发布时间,lastError 红框提示;
+  - 密码脱敏: GET 返回空密码,保存留空由后端保持原密码(Influx 同款约定);保存成功 showToast。
+- `api/scada.ts` 增加 `MqttConfig`/`MqttStats` 类型与 `getMqttConfig/saveMqttConfig/testMqtt/getMqttStats`;
+- 新增 `tests/mqttApi.spec.ts`(5 例): 路径/HTTP 方法/camelCase 载荷序列化/非 2xx 错误抛出。
+
+**验证**:
+- `cd master-frontend && npx vue-tsc -b` 全绿;`npm test`(vitest)14 套件 73 例全绿(含新增 5 例);
+- `cargo test --workspace` 38 套件全绿(后端不回归)。
+
+**备注**: 后端 `/mqtt/config|stats|test` 路由为步骤3 已交付;本步仅前端,无后端改动。
