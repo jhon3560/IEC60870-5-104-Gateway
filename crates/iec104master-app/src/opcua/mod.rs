@@ -1,7 +1,7 @@
-//! OPC UA 主站驱动(步骤1: 南向采集)。
+//! OPC UA 主站驱动(步骤1 南向采集 + 步骤2 Write 遥控)。
 //!
-//! opcua 0.12(locka99/rust-opcua)是**同步阻塞** API(`Session::read` 阻塞当前线程),
-//! 不能直接放进 tokio async;因此:
+//! opcua 0.12(locka99/rust-opcua)是**同步阻塞** API(`Session::read`/`Session::write`
+//! 阻塞当前线程),不能直接放进 tokio async;因此:
 //!
 //! - `connect` 用 `spawn_blocking` 建立 `ClientBuilder → Client → Session`(匿名/用户名密码),
 //!   会话常驻独立线程(`Session::run` 阻塞运行);
@@ -10,7 +10,9 @@
 //! - 桥接线程(tokio): 从 mpsc Receiver 收值,按点表分类映射
 //!   `DataPoint`(ioa=point_id; YX→MSpNa1、SOE→MSpTb1、YC→MMeNc1、KWH→MItNa1) →
 //!   `received_data.insert`;
-//! - `refresh_all` 经 channel 通知后台线程立即再读一轮;`send_control` 步骤1 返回「不支持」。
+//! - `refresh_all` 经 channel 通知后台线程立即再读一轮;
+//! - `send_control`(步骤2): `Session::write(WriteValue)` 写节点值
+//!   (single → 布尔 YX 点、setpoint → 数值 YC 点),经 `spawn_blocking` 不阻塞 tokio。
 //!
 //! 值类型映射: 布尔 → SinglePoint(YX/SOE); 数值(f64/i32)→ ShortFloat(YC);
 //! 整型累计 → IntegratedTotal(KWH)。分类缺失时按 Variant 类型回退。
@@ -259,16 +261,54 @@ impl ProtocolMaster for OpcUaMaster {
     fn send_control(
         &self,
         kind: String,
-        _ioa: u32,
-        _value: f64,
+        ioa: u32,
+        value: f64,
         _select: bool,
         _qu: u8,
         _ca: u16,
     ) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>> {
+        let inner = self.inner.clone();
         Box::pin(async move {
-            Err(MasterError::SendError(format!(
-                "OPC UA 遥控命令(Write)步骤2实现,当前不支持 {kind}"
-            )))
+            if *inner.state_tx.borrow() != MasterState::Connected {
+                return Err(MasterError::NotConnected);
+            }
+            // 按命令类型映射 Variant(single → 布尔 YX 点,setpoint → 数值 YC 点)。
+            let variant = match kind.as_str() {
+                "single" => Variant::Boolean(value != 0.0),
+                "setpoint" => Variant::Double(value),
+                other => {
+                    return Err(MasterError::SendError(format!(
+                        "OPC UA 不支持命令类型: {other}"
+                    )))
+                }
+            };
+            let session = inner
+                .session
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or(MasterError::NotConnected)?;
+            // Session::write 是同步阻塞 API,经 spawn_blocking 不阻塞 tokio。
+            let result = tokio::task::spawn_blocking(move || {
+                let s = session.read();
+                let write_value = WriteValue {
+                    node_id: NodeId::new(OPC_UA_NS, ioa),
+                    attribute_id: AttributeId::Value as u32,
+                    index_range: UAString::null(),
+                    value: DataValue::value_only(variant),
+                };
+                s.write(&[write_value])
+            })
+            .await
+            .map_err(|e| MasterError::SendError(format!("OPC UA 写线程异常: {e}")))?;
+            match result {
+                Ok(statuses) => match statuses.first() {
+                    Some(st) if st.is_good() => Ok(()),
+                    Some(st) => Err(MasterError::SendError(format!("OPC UA 写失败: {st}"))),
+                    None => Err(MasterError::SendError("OPC UA 写无响应".into())),
+                },
+                Err(e) => Err(MasterError::SendError(format!("OPC UA 写请求失败: {e}"))),
+            }
         })
     }
 }
@@ -529,7 +569,8 @@ fn map_reading(r: &OpcUaReading) -> Option<DataPoint> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opcua::server::address_space::variable::Variable;
+    use opcua::server::address_space::variable::{Variable, VariableBuilder};
+    use opcua::server::address_space::{AccessLevel, UserAccessLevel};
     use opcua::server::builder::ServerBuilder;
 
     fn free_port() -> u16 {
@@ -538,7 +579,8 @@ mod tests {
     }
 
     /// 起内嵌 OPC UA server(ServerBuilder::new_sample,独立线程)。
-    /// 数据命名空间 ns=2,变量: 100=布尔(true)、200=浮点(25.5)、300=整型(1234)。
+    /// 数据命名空间 ns=2,变量: 100=布尔(true)、200=浮点(25.5)、300=整型(1234)(只读);
+    /// 400=布尔(false)、500=浮点(0.0)(可写,供步骤2 Write 遥控测试)。
     fn start_sample_server(port: u16, pki_dir: &std::path::Path) -> std::thread::JoinHandle<()> {
         let server = ServerBuilder::new_sample()
             .host_and_port("127.0.0.1", port)
@@ -560,6 +602,18 @@ mod tests {
                 Variable::new(&NodeId::new(ns, 100), "v100", "v100", true),
                 Variable::new(&NodeId::new(ns, 200), "v200", "v200", 25.5f64),
                 Variable::new(&NodeId::new(ns, 300), "v300", "v300", 1234i32),
+                VariableBuilder::new(&NodeId::new(ns, 400), "w400", "w400")
+                    .data_type(DataTypeId::Boolean)
+                    .user_access_level(UserAccessLevel::CURRENT_READ | UserAccessLevel::CURRENT_WRITE)
+                    .access_level(AccessLevel::CURRENT_READ | AccessLevel::CURRENT_WRITE)
+                    .value(false)
+                    .build(),
+                VariableBuilder::new(&NodeId::new(ns, 500), "w500", "w500")
+                    .data_type(DataTypeId::Double)
+                    .user_access_level(UserAccessLevel::CURRENT_READ | UserAccessLevel::CURRENT_WRITE)
+                    .access_level(AccessLevel::CURRENT_READ | AccessLevel::CURRENT_WRITE)
+                    .value(0.0f64)
+                    .build(),
             ];
             let _ = address_space.add_variables(vars, &folder);
         }
@@ -701,13 +755,110 @@ mod tests {
 
         // refresh_all 触发一次全量读,不报错。
         master.refresh_all(1).await.expect("refresh_all 应成功");
-        // send_control 步骤1 不支持。
+        // send_control 步骤1 不支持(读节点不可写)。
         assert!(master.send_control("single".into(), 100, 1.0, false, 0, 1).await.is_err());
 
         master.disconnect().await.expect("断开应成功");
         assert_eq!(master.state(), MasterState::Disconnected);
 
         // 内嵌 server 常驻运行(无 abort 接口),不 join,进程退出时随之回收。
+        drop(server_thread);
+        let _ = pki_dir;
+    }
+
+    /// 步骤2: Write 遥控。内嵌 server 设可写节点 400(布尔)/500(浮点),
+    /// send_control(single/setpoint) → 读回值变化。
+    #[tokio::test]
+    async fn opcua_write_remote_control() {
+        let port = free_port();
+        let pki_dir = std::env::temp_dir().join(format!(
+            "iec104sim-opcua-test-{}-w",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&pki_dir).ok();
+        let server_thread = start_sample_server(port, &pki_dir);
+
+        let ready = {
+            let mut ok = false;
+            for _ in 0..150 {
+                if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                    ok = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            ok
+        };
+        assert!(ready, "内嵌 OPC UA server 应在 30s 内就绪");
+
+        let mut master = OpcUaMaster::new(OpcUaConfig {
+            endpoint_url: format!("opc.tcp://127.0.0.1:{port}/"),
+            username: None,
+            password: None,
+            poll_interval: Duration::from_millis(200),
+            connect_timeout: Duration::from_secs(30),
+            ca: 1,
+            points: vec![test_point(400, "YX"), test_point(500, "YC")],
+        });
+        master.connect().await.expect("连接内嵌 server 应成功");
+
+        // 等待初始值(false/0.0)被轮询到。
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut initial = (false, false);
+        while std::time::Instant::now() < deadline {
+            let rd = master.received_data().read().await;
+            let map = rd.ca_map(1).cloned().unwrap_or_default();
+            if map.contains(400, AsduTypeId::MSpNa1) {
+                initial.0 = true;
+            }
+            if map.contains(500, AsduTypeId::MMeNc1) {
+                initial.1 = true;
+            }
+            if initial.0 && initial.1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(initial.0 && initial.1, "可写点初始值应被轮询到");
+
+        // single → 写布尔(YX 点 400)。
+        master
+            .send_control("single".into(), 400, 1.0, false, 0, 1)
+            .await
+            .expect("single 写布尔应成功");
+        // setpoint → 写数值(YC 点 500)。
+        master
+            .send_control("setpoint".into(), 500, 12.5, false, 0, 1)
+            .await
+            .expect("setpoint 写数值应成功");
+        // 其它 kind 不支持。
+        assert!(master.send_control("double".into(), 400, 1.0, false, 0, 1).await.is_err());
+
+        // 读回值变化(等一轮轮询)。
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let (mut w400, mut w500) = (false, false);
+        while std::time::Instant::now() < deadline {
+            let rd = master.received_data().read().await;
+            let map = rd.ca_map(1).cloned().unwrap_or_default();
+            if let Some(p) = map.get(400, AsduTypeId::MSpNa1) {
+                if matches!(p.value, DataPointValue::SinglePoint { value: true }) {
+                    w400 = true;
+                }
+            }
+            if let Some(p) = map.get(500, AsduTypeId::MMeNc1) {
+                if matches!(p.value, DataPointValue::ShortFloat { value } if (value - 12.5).abs() < 1e-3) {
+                    w500 = true;
+                }
+            }
+            if w400 && w500 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(w400, "single 写后节点 400 应读回 true");
+        assert!(w500, "setpoint 写后节点 500 应读回 12.5");
+
+        master.disconnect().await.expect("断开应成功");
         drop(server_thread);
         let _ = pki_dir;
     }
