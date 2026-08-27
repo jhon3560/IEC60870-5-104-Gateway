@@ -191,26 +191,34 @@
       <div class="desc-row">
         <span class="sc-tag info">遥信 YX/SOE</span>
         <span class="sc-mono">scada_yx</span>
-        <span class="dim">value 整型(0/1/2/3…) · tags: station_id, point_id</span>
+        <span class="dim">value 整型(N i) · tags: station_id, point_id, protocol, link_id, name, unit</span>
       </div>
       <div class="desc-row">
         <span class="sc-tag info">遥测 YC</span>
         <span class="sc-mono">scada_yc</span>
-        <span class="dim">value 浮点 · tags: station_id, point_id</span>
+        <span class="dim">value 浮点 · tags: station_id, point_id, protocol, link_id, name, unit</span>
       </div>
       <div class="desc-row">
         <span class="sc-tag info">电度 KWH</span>
         <span class="sc-mono">scada_kwh</span>
-        <span class="dim">value 整型 · tags: station_id, point_id</span>
+        <span class="dim">value 整型(N i) · tags: station_id, point_id, protocol, link_id, name, unit</span>
       </div>
       <div class="desc-row">
         <span class="sc-tag warn">SOE 事件</span>
         <span class="sc-mono">scada_soe</span>
-        <span class="dim">tags: station_id, point_id, source_link</span>
+        <span class="dim">tags: station_id, point_id, source_link, protocol, name</span>
+      </div>
+      <div class="desc-row">
+        <span class="sc-tag info">分类隐含</span>
+        <span class="dim">category 不再作为独立 field,已由 measurement(scada_yx / scada_yc / scada_kwh)隐含</span>
       </div>
       <div class="desc-row">
         <span class="sc-tag mute">VictoriaMetrics</span>
-        <span class="dim">metric 名 = measurement_field(如 scada_yc_value),tags 原样映射为 labels,行协议直通</span>
+        <span class="dim">metric 名 = measurement_field(如 scada_yc_value),tags 原样映射为 labels;集群模式写 /insert/0/influx/write,单机写 /write</span>
+      </div>
+      <div class="desc-row">
+        <span class="sc-tag info">溯源分组</span>
+        <span class="dim">protocol / link_id / name / unit 为低基数 tag,可直接 group by 溯源(见 docs/STORAGE_BACKEND_GUIDE.md)</span>
       </div>
       <div class="desc-row">
         <span class="sc-tag ok">周期快照</span>
