@@ -1,57 +1,42 @@
-# pi agent 编码任务 · MQTT 步骤4(前端配置 UI)
+# pi agent 编码任务 · MQTT 步骤4 补遗(视觉审查 P2 文案/表单平衡)
 
-> 背景: MQTT 北向输出(步骤3 MqttSink)已审计通过,后端 /mqtt/config|stats|test 路由已就绪。
-> 步骤4 补前端 MQTT 配置 UI。见 docs/OPCUA_MQTT_SPEC.md。
-> 不触碰 TSDB 存储模式与 InfluxDB name 字段。
+> 背景: MQTT 前端配置 UI(步骤4)已审计通过,视觉审查(flash-vision-exp + browser-use)发现 3 个 P2 文案/平衡问题。
+> 无 P0/P1 布局缺陷,仅修 P2。不触碰后端、TSDB 存储模式与 InfluxDB name 字段。
 > 完成后填末尾「pi 修复记录」并把 docs/REVIEW_LOOP.md 顶部 # STATUS 改为 WAITING_REVIEW。
 > 版本: 2026-08-28
 
 ---
 
-## 一、步骤 4 任务(单提交 feat(mqtt): 步骤4 ...)
+## 一、补遗项(3 个 P2,单提交 fix(ui): ...)
 
-### 1. 前端 MQTT 配置面板
+### 1. 客户端 ID 独占左列致右列空档(P2-1)
 
-- GlobalStorage.vue(或新增页签/面板)增加「MQTT 北向输出」配置区:
-  - broker 地址(host:port)、用户名、密码、topic 前缀(默认 scada)、启用开关;
-  - 「测试连接」「保存配置」按钮,调用后端 /mqtt/config、/mqtt/test;
-  - 显示 MQTT 统计(已发布/丢弃计数,调 /mqtt/stats);
-- api/scada.ts 增加 getMqttConfig/saveMqttConfig/testMqtt/getMqttStats;
-- 密码脱敏显示;保存成功 showToast 反馈。
+- GlobalStorage.vue MQTT 面板最后一行「客户端 ID(可选)」独占左列,右列整行空白,表单收尾不平衡;
+- 修复: 客户端 ID 输入框跨两列(或与相邻字段配对),消除右列空档。
 
-### 2. 测试
+### 2. 密码占位文案误导(P2-2)
 
-- 前端 vue-tsc + npm test 全绿。
+- 密码框为空(全新未保存状态)却显示「留空 = 保持不变」,误导用户以为已有密码;
+- 修复: 仅在「已有已保存密码」时才显示该提示,否则显示「未设置」或留空。
+
+### 3. 字段分组/术语不统一(P2-3)
+
+- 连接参数(Broker 地址/端口)、鉴权(用户名/密码)、主题(Topic 前缀/客户端 ID)混排,未分组;
+- 「Topic 前缀」英文词与中文语境不一致;
+- 修复: 按「连接/鉴权/主题」分区(或用视觉分隔),「Topic 前缀」改「主题前缀」;
+- 顺带 P3: 顶部「○ 未启用」角标与开关旁「已关闭发布」同义冗余,可去掉后者;
+- 说明文字「EngineeredPoint JSON」加中文注释「工程化测点 JSON」。
 
 ---
 
 ## 二、完成标准
 
 1. 前端 vue-tsc + npm test 全绿;
-2. cargo test --workspace 全绿(后端不回归);
-3. 中文提交 feat(mqtt): 步骤4 ...,单提交;
-4. 填「pi 修复记录」并把 docs/REVIEW_LOOP.md 顶部 # STATUS 改为 WAITING_REVIEW。
+2. 中文提交 fix(ui): MQTT 面板文案/平衡整改,单提交;
+3. 填「pi 修复记录」并把 docs/REVIEW_LOOP.md 顶部 # STATUS 改为 WAITING_REVIEW。
 
 ---
 
 ## pi 修复记录(pi 填写)
 
-### 2026-08-28 MQTT 步骤4(前端配置 UI)完成
-
-**交付**: 单提交 `feat(mqtt): 步骤4 前端 MQTT 配置 UI(GlobalStorage 面板)`,已合入 main。
-
-**实现**:
-- `GlobalStorage.vue` 增加「MQTT 北向输出」配置区:
-  - broker 地址(host/port)、用户名、密码(脱敏,留空=保持不变)、topic 前缀(默认 scada)、
-    启用开关、客户端 ID(可选);
-  - 「测试连接」「保存配置」「刷新统计」按钮,分别调 `/mqtt/test`、`/mqtt/config`(POST)、`/mqtt/stats`;
-  - 发布统计卡片: 已发布条数/发布失败/连接断连次数/丢弃条数/最后成功发布时间,lastError 红框提示;
-  - 密码脱敏: GET 返回空密码,保存留空由后端保持原密码(Influx 同款约定);保存成功 showToast。
-- `api/scada.ts` 增加 `MqttConfig`/`MqttStats` 类型与 `getMqttConfig/saveMqttConfig/testMqtt/getMqttStats`;
-- 新增 `tests/mqttApi.spec.ts`(5 例): 路径/HTTP 方法/camelCase 载荷序列化/非 2xx 错误抛出。
-
-**验证**:
-- `cd master-frontend && npx vue-tsc -b` 全绿;`npm test`(vitest)14 套件 73 例全绿(含新增 5 例);
-- `cargo test --workspace` 38 套件全绿(后端不回归)。
-
-**备注**: 后端 `/mqtt/config|stats|test` 路由为步骤3 已交付;本步仅前端,无后端改动。
+(待 pi 填写)
