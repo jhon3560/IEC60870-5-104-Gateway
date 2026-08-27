@@ -886,6 +886,7 @@ fn fingerprint(l: &Link) -> u64 {
     l.key_file.hash(&mut h);
     l.accept_invalid_certs.hash(&mut h);
     l.tls_version.hash(&mut h);
+    l.protocol.hash(&mut h);
     h.finish()
 }
 
@@ -1589,6 +1590,7 @@ mod tests {
             accept_invalid_certs: false,
             accept_invalid_hostnames: false,
             tls_version: "auto".into(),
+            protocol: "iec104".into(),
         }
     }
 

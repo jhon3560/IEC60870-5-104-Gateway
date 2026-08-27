@@ -10,8 +10,8 @@
         v-for="o in options"
         :key="String(o.value)"
         class="opt"
-        :class="{ active: o.value === modelValue }"
-        @click="pick(o.value)"
+        :class="{ active: o.value === modelValue, disabled: o.disabled }"
+        @click="pick(o)"
       >{{ o.label }}</div>
     </div>
   </transition>
@@ -23,7 +23,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 
 const props = defineProps<{
   modelValue: any
-  options: { value: any; label: string }[]
+  options: { value: any; label: string; disabled?: boolean }[]
 }>()
 const emit = defineEmits<{ (e: 'update:modelValue', v: any): void }>()
 
@@ -34,8 +34,9 @@ const currentLabel = computed(
   () => props.options.find((o) => o.value === props.modelValue)?.label ?? String(props.modelValue ?? ''),
 )
 
-function pick(v: any) {
-  emit('update:modelValue', v)
+function pick(o: { value: any; disabled?: boolean }) {
+  if (o.disabled) return
+  emit('update:modelValue', o.value)
   isOpen.value = false
 }
 
@@ -85,6 +86,8 @@ onUnmounted(() => {
 .opt { padding: 6px 10px; font-size: 12px; color: #cdd6f4; border-radius: 4px; cursor: pointer; white-space: nowrap; }
 .opt:hover { background: #232c44; color: #e9eef8; }
 .opt.active { color: #7cc0ff; background: rgba(88, 166, 255, 0.13); }
+.opt.disabled { color: #5a6478; cursor: not-allowed; }
+.opt.disabled:hover { background: transparent; color: #5a6478; }
 .sc-pop-enter-active, .sc-pop-leave-active { transition: opacity 0.12s, transform 0.12s; }
 .sc-pop-enter-from, .sc-pop-leave-to { opacity: 0; transform: translateY(-4px); }
 </style>

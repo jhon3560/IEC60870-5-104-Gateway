@@ -184,6 +184,8 @@ export interface LinkConfig {
   acceptInvalidCerts: boolean
   acceptInvalidHostnames: boolean
   tlsVersion: string
+  /** 链路协议(iec104 | iec102 | modbus_tcp | modbus_rtu)。 */
+  protocol: string
 }
 
 export interface LinkArgs {
@@ -203,6 +205,8 @@ export interface LinkArgs {
   acceptInvalidCerts: boolean
   acceptInvalidHostnames: boolean
   tlsVersion: string
+  /** 链路协议(默认 iec104)。 */
+  protocol?: string
 }
 
 export interface PointConfig {

@@ -70,6 +70,8 @@ pub struct Link {
     pub role: String,
     pub priority: i32,
     pub enabled: bool,
+    /// 链路协议(iec104 | iec102 | modbus_tcp | modbus_rtu),当前仅 iec104 已实现。
+    pub protocol: String,
     // TLS
     pub use_tls: bool,
     pub ca_file: String,
@@ -142,7 +144,7 @@ pub struct SoeRecord {
 // 数据库
 // ---------------------------------------------------------------------------
 
-const SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = 9;
 
 pub struct Database {
     pub conn: Mutex<Connection>,
@@ -356,6 +358,24 @@ impl Database {
             }
             conn.execute_batch("PRAGMA user_version = 8;")?;
         }
+        // v8 → v9: links 增加 protocol 列 —— 多协议支持打底(Modbus/IEC102)。
+        // 幂等: 探测列是否存在,已存在则跳过 ALTER(迁移中途崩溃可重跑)。
+        {
+            let mut has_col = false;
+            let mut stmt = conn.prepare("PRAGMA table_info(links)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for name in rows.flatten() {
+                if name == "protocol" {
+                    has_col = true;
+                }
+            }
+            if !has_col {
+                conn.execute_batch(
+                    "ALTER TABLE links ADD COLUMN protocol TEXT NOT NULL DEFAULT 'iec104';",
+                )?;
+            }
+            conn.execute_batch("PRAGMA user_version = 9;")?;
+        }
         Ok(())
     }
 
@@ -548,7 +568,7 @@ impl Database {
         let conn = self.conn.lock()?;
         let mut stmt = conn.prepare(
             "SELECT id, station_id, link_id, name, ip, port, common_addr, role, priority, enabled, \
-             use_tls, ca_file, cert_file, key_file, accept_invalid_certs, accept_invalid_hostnames, tls_version \
+             use_tls, ca_file, cert_file, key_file, accept_invalid_certs, accept_invalid_hostnames, tls_version, protocol \
              FROM links WHERE station_id=?1 ORDER BY priority DESC, id",
         )?;
         let rows = stmt.query_map(params![station_id], |row| {
@@ -570,6 +590,7 @@ impl Database {
                 accept_invalid_certs: row.get::<_, i32>(14)? != 0,
                 accept_invalid_hostnames: row.get::<_, i32>(15)? != 0,
                 tls_version: row.get(16)?,
+                protocol: row.get(17)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -579,7 +600,7 @@ impl Database {
         let conn = self.conn.lock()?;
         conn.query_row(
             "SELECT id, station_id, link_id, name, ip, port, common_addr, role, priority, enabled, \
-             use_tls, ca_file, cert_file, key_file, accept_invalid_certs, accept_invalid_hostnames, tls_version \
+             use_tls, ca_file, cert_file, key_file, accept_invalid_certs, accept_invalid_hostnames, tls_version, protocol \
              FROM links WHERE id=?1",
             params![link_id_db],
             |row| {
@@ -601,6 +622,7 @@ impl Database {
                     accept_invalid_certs: row.get::<_, i32>(14)? != 0,
                     accept_invalid_hostnames: row.get::<_, i32>(15)? != 0,
                     tls_version: row.get(16)?,
+                    protocol: row.get(17)?,
                 })
             },
         )
@@ -612,13 +634,13 @@ impl Database {
         let conn = self.conn.lock()?;
         conn.execute(
             "INSERT INTO links (station_id, link_id, name, ip, port, common_addr, role, priority, enabled, \
-             use_tls, ca_file, cert_file, key_file, accept_invalid_certs, accept_invalid_hostnames, tls_version) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+             use_tls, ca_file, cert_file, key_file, accept_invalid_certs, accept_invalid_hostnames, tls_version, protocol) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
             params![
                 link.station_id, link.link_id, link.name, link.ip, link.port, link.common_addr,
                 link.role, link.priority, link.enabled as i32,
                 link.use_tls as i32, link.ca_file, link.cert_file, link.key_file,
-                link.accept_invalid_certs as i32, link.accept_invalid_hostnames as i32, link.tls_version,
+                link.accept_invalid_certs as i32, link.accept_invalid_hostnames as i32, link.tls_version, link.protocol,
             ],
         )?;
         let id = conn.last_insert_rowid();
@@ -629,12 +651,12 @@ impl Database {
         let n = self.conn.lock()?.execute(
             "UPDATE links SET link_id=?1, name=?2, ip=?3, port=?4, common_addr=?5, role=?6, \
              priority=?7, enabled=?8, use_tls=?9, ca_file=?10, cert_file=?11, key_file=?12, \
-             accept_invalid_certs=?13, accept_invalid_hostnames=?14, tls_version=?15 WHERE id=?16",
+             accept_invalid_certs=?13, accept_invalid_hostnames=?14, tls_version=?15, protocol=?16 WHERE id=?17",
             params![
                 link.link_id, link.name, link.ip, link.port, link.common_addr,
                 link.role, link.priority, link.enabled as i32,
                 link.use_tls as i32, link.ca_file, link.cert_file, link.key_file,
-                link.accept_invalid_certs as i32, link.accept_invalid_hostnames as i32, link.tls_version, link.id,
+                link.accept_invalid_certs as i32, link.accept_invalid_hostnames as i32, link.tls_version, link.protocol, link.id,
             ],
         )?;
         if n == 0 { return Err(ScadaError::NotFound(format!("链路 {}", link.id))); }
@@ -943,6 +965,7 @@ mod tests {
             accept_invalid_certs: false,
             accept_invalid_hostnames: false,
             tls_version: "auto".into(),
+            protocol: "iec104".into(),
         }
     }
 
@@ -1078,6 +1101,7 @@ mod tests {
 
     /// v7→v8 迁移幂等性: 模拟「ALTER 已成功但 user_version 未落盘」后重跑
     /// migrate(),不应因 duplicate column 报错,且 category 列正常读写。
+    /// (SCHEMA_VERSION 现为 9,重跑会一路迁移到 9,故断言最终版本为 9。)
     #[test]
     fn migrate_v7_to_v8_is_idempotent() {
         let db = Database::open_in_memory().unwrap();
@@ -1094,7 +1118,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 8, "重跑迁移后 user_version 应为 8");
+        assert_eq!(ver, 9, "重跑迁移后 user_version 应为 9(当前 SCHEMA_VERSION)");
         // category 列仍可正常写入/查询。
         let g = db.create_group("g", None).unwrap();
         let s = db.create_station(g.id, "RTU001", "a").unwrap();
@@ -1114,6 +1138,39 @@ mod tests {
         let q = db.query_soe(Some(&s.station_id), None, 10).unwrap();
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].category, "YX");
+    }
+
+    /// v8→v9 迁移幂等性: 模拟「protocol 列已 ALTER 但 user_version 未落盘」后重跑,
+    /// 不应因 duplicate column 报错,且 protocol 列正常读写(默认 'iec104')。
+    #[test]
+    fn migrate_v8_to_v9_is_idempotent() {
+        let db = Database::open_in_memory().unwrap();
+        // 模拟迁移中途崩溃: 库已是 v9 结构(protocol 列已存在),但 user_version 回退到 8。
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch("PRAGMA user_version = 8;").unwrap();
+        }
+        db.migrate().unwrap();
+        let ver: i32 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 9, "重跑迁移后 user_version 应为 9");
+        // protocol 列可读写,默认 'iec104'。
+        let g = db.create_group("g", None).unwrap();
+        let s = db.create_station(g.id, "RTU001", "a").unwrap();
+        let mut l = sample_link(&s.station_id, "L1");
+        assert_eq!(l.protocol, "iec104");
+        db.create_link(&l).unwrap();
+        let links = db.list_links(&s.station_id).unwrap();
+        assert_eq!(links[0].protocol, "iec104");
+        // 更新 protocol 字段贯通。
+        l.id = links[0].id;
+        l.protocol = "modbus_tcp".into();
+        db.update_link(&l).unwrap();
+        assert_eq!(db.list_links(&s.station_id).unwrap()[0].protocol, "modbus_tcp");
     }
 
     #[test]

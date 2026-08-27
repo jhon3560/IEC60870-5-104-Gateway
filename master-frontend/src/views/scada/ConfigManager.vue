@@ -163,6 +163,15 @@
               <label>角色</label>
               <ScSelect v-model="dialog.role" class="w100" :options="[{ value: 'primary', label: '主' }, { value: 'backup', label: '备' }, { value: 'bypass', label: '旁路' }]" />
             </div>
+            <div>
+              <label>协议</label>
+              <ScSelect v-model="dialog.protocol" class="w100" :options="[
+                { value: 'iec104', label: 'IEC 104' },
+                { value: 'iec102', label: 'IEC 102(规划中)', disabled: true },
+                { value: 'modbus_tcp', label: 'Modbus TCP(规划中)', disabled: true },
+                { value: 'modbus_rtu', label: 'Modbus RTU(规划中)', disabled: true },
+              ]" />
+            </div>
             <div><label>优先级(大者优先)</label><input v-model.number="dialog.priority" class="inp w100" type="number" /></div>
             <div><label>启用</label><ScSelect v-model="dialog.enabled" class="w100" :options="[{ value: true, label: '是' }, { value: false, label: '否' }]" /></div>
           </div>
@@ -335,12 +344,14 @@ function openLinkEdit(l?: LinkConfig) {
         role: l.role, priority: l.priority, enabled: l.enabled,
         useTls: l.useTls, caFile: l.caFile, certFile: l.certFile, keyFile: l.keyFile,
         acceptInvalidCerts: l.acceptInvalidCerts, acceptInvalidHostnames: l.acceptInvalidHostnames, tlsVersion: l.tlsVersion,
+        protocol: l.protocol || 'iec104',
       }
     : {
         kind: 'link', title: '新建链路',
         linkId: '', name: '', ip: '127.0.0.1', port: 2404, commonAddr: 1,
         role: 'primary', priority: 100, enabled: true,
         useTls: false, caFile: '', certFile: '', keyFile: '', acceptInvalidCerts: false, acceptInvalidHostnames: false, tlsVersion: 'auto',
+        protocol: 'iec104',
       }
 }
 async function deleteLink(l: LinkConfig) {
@@ -527,6 +538,7 @@ async function submitDialog() {
         commonAddr: d.commonAddr, role: d.role, priority: d.priority, enabled: d.enabled,
         useTls: d.useTls, caFile: d.caFile, certFile: d.certFile, keyFile: d.keyFile,
         acceptInvalidCerts: d.acceptInvalidCerts, acceptInvalidHostnames: d.acceptInvalidHostnames, tlsVersion: d.tlsVersion,
+        protocol: d.protocol || 'iec104',
       }
       if (d.id) await api.updateLink(args, d.id)
       else await api.createLink(args)

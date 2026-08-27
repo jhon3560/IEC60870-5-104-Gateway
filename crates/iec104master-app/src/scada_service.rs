@@ -109,6 +109,13 @@ pub struct LinkArgs {
     pub accept_invalid_certs: bool,
     pub accept_invalid_hostnames: bool,
     pub tls_version: String,
+    /// 链路协议(iec104 | iec102 | modbus_tcp | modbus_rtu),默认 iec104。
+    #[serde(default = "default_protocol")]
+    pub protocol: String,
+}
+
+fn default_protocol() -> String {
+    "iec104".to_string()
 }
 
 impl LinkArgs {
@@ -131,6 +138,7 @@ impl LinkArgs {
             accept_invalid_certs: self.accept_invalid_certs,
             accept_invalid_hostnames: self.accept_invalid_hostnames,
             tls_version: self.tls_version.clone(),
+            protocol: self.protocol.clone(),
         }
     }
 }

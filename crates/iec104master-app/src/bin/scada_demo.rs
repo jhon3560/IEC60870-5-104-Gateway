@@ -184,6 +184,7 @@ fn seed(db_path: Option<String>) {
         accept_invalid_certs: false,
         accept_invalid_hostnames: false,
         tls_version: "auto".into(),
+        protocol: "iec104".into(),
     };
     db.create_link(&mk_link("L1", "primary", 100)).expect("创建链路失败");
     db.create_link(&mk_link("L2", "backup", 50)).expect("创建链路失败");
