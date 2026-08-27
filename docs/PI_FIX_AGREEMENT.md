@@ -36,4 +36,17 @@ list_connections/delete_connection 等所有写锁操作。
 
 ## pi 修复记录(pi 填写)
 
-(待 pi 填写)
+### 补遗项修复结果(2026-08-27)
+
+**项 1 connect/disconnect 路径持写锁跨 await(P2)—— 已修复**
+- `connect_master` / `disconnect_master` 改为: 读锁内 clone 出 `Arc<tokio::sync::Mutex<MasterConnection>>` 句柄 → 释放 connections 锁 → `lock().await` 调 `connect()`/`disconnect().await`,与已修复的重连闭包写法一致。
+- connect() 内部 TCP 超时(可达几十秒)不再持有 connections 写锁,不阻塞 list_connections/delete_connection 等写锁操作。
+- 保持语义: 找不到连接返回错误;连接/断开结果原样返回。
+
+**测试**
+- `cargo test -p iec104master-app`: **42 套件,0 失败**。
+
+**提交**
+- `06c382e` fix(refactor): connect/disconnect 路径不持 connections 写锁跨 await(P2 补遗)
+
+已合入 main,`docs/HANDSHAKE.md` 置 `# HANDOFF: DSH`,`docs/REVIEW_LOOP.md` 状态置 WAITING_REVIEW,等待 dsh 复核。
