@@ -56,4 +56,30 @@
 
 ## pi 修复记录(pi 填写)
 
-(待 pi 填写)
+### Modbus 步骤2 编码结果(2026-08-27)
+
+**1. RTU 串口 transport(src/modbus/rtu.rs)**
+- 新增 `RtuTransport`: 构造用 `tokio_serial::SerialStream::open`(builder 配波特率/数据位/停止位/校验)+ `tokio_modbus::client::rtu::attach_slave(SerialStream, Slave(slave_id))` 得 Context;实现 ModbusTransport 6 方法(与 tcp.rs 等价委托,两层 Result 展平)。
+- 构造参数: 串口路径 + 波特率 + 数据位(5..8)+ 停止位(1/2)+ 校验(none/odd/even)+ 从站号。
+
+**2. UDP transport(src/modbus/udp.rs)**
+- 新增 `UdpTransport`: 手写 Modbus over UDP(标准 MBAP 头 7B + PDU,与 TCP 一致仅传输层换 UDP);事务 ID 递增 + 读超时 1s + 重试 1 次;校验响应事务/协议/单元ID/功能码,异常码区分。
+- 实现 6 方法: read_coils/discrete_inputs(位打包 LSB first)、read_input/holding_registers、write_single_coil/register(echo 校验)。
+
+**3. ModbusConfig 扩展**
+- 新增 `TransportConfig` 枚举(Tcp / Udp / Rtu),ModbusConfig 增 transport 字段;connect() 按枚举 dispatch 构造对应 transport;Tcp 默认行为不变(步骤1 测试仅适配 transport 字段)。
+
+**4. 单元测试(4 个新增)**
+- rtu_open_nonexistent_port_errors: 串口打开失败返回明确错误(不 panic);
+- rtu_builder_accepts_params: 构造参数转换不 panic;
+- udp_read_holding_and_write_register_roundtrip: UDP 回环从站验证读保持/写寄存器往返;
+- udp_timeout_returns_error: 无响应返回超时错误。
+
+**测试**
+- `cargo test -p iec104master-app`: **49 用例,0 失败**(步骤2 新增 4 个)。
+- `cargo test --workspace`: **37 套件,0 失败**(104 不回归)。
+
+**提交**
+- `a080415` feat(modbus): 步骤2 — RTU 串口 + UDP transport + ModbusConfig 传输层枚举
+
+已合入 main,`docs/HANDSHAKE.md` 置 `# HANDOFF: DSH`,`docs/REVIEW_LOOP.md` 状态置 WAITING_REVIEW,等待 dsh 复核。
