@@ -41,6 +41,7 @@
 
 | 轮次 | 反馈文件 | 状态 | 结果 | 日期 |
 |---|---|---|---|---|
+| OPCUA-1 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 复用rust-opcua南向采集(spawn_blocking+独立线程+mpsc桥接),布尔/数值/累计三映射,38 套件 0 失败 | 2026-08-28 |
 | IEC102-2 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 从站模拟器(slave102),修复 read_to_end 卡死→read_apdu 定帧,主从端到端,38 套件 0 失败 | 2026-08-27 |
 | IEC102-1 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 复用104APCI + 累计量ASDU(M_IT_*_2/C_CI_*_2),端到端召唤→KWH快照,38 套件 0 失败 | 2026-08-27 |
 | Modbus-5 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | link_supervisor 接入 modbus 三 protocol + 前端动态表单 + 端到端 | 2026-08-27 |
@@ -68,21 +69,15 @@
 
 ## 七、当前状态
 
-# STATUS: WAITING_REVIEW
+# STATUS: WAITING_PI
 
-OPC UA 步骤1(南向采集,复用 rust-opcua)已由 pi 完成,待人工审计:
+OPC UA 步骤1(南向采集,复用 rust-opcua)已审计通过:
 - OpcUaMaster 实现 ProtocolMaster,同步阻塞 API 走独立线程 + tokio mpsc 桥接 received_data;
-- 点表映射 YX/SOE→SinglePoint、YC→ShortFloat、KWH→IntegratedTotal,nodeId 数值与 point_id 对应;
-- link_supervisor 增加 opcua 分支,前端协议下拉启用 OPC UA;
-- 测试: 内嵌 opcua server(ServerBuilder::new_sample)→ connect → 轮询 → received_data 三映射点,
-  cargo test -p iec104master-app 63 项全绿,cargo test --workspace 全绿,vue-tsc 全绿。
+- 点表映射 YX/SOE→SinglePoint、YC→ShortFloat、KWH→IntegratedTotal;
+- 内嵌 server 端到端测试通过,cargo test --workspace 38 套件 0 失败。
 
-多协议支持目标已全部达成:
-- Modbus(TCP/UDP/RTU)5 步全部完成并审计通过;
-- IEC102 主站(步骤1,复用104APCI+累计量ASDU)+ 从站模拟器(步骤2,slave102 子命令)完成并审计通过。
-
-三者均复用阶段0 ProtocolMaster trait,点表映射进 YX/YC/SOE/KWH 四类(Modbus→四区映射,IEC102→KWH 累计量),
-全量 cargo test --workspace 38 套件 0 失败,未触碰 TSDB 存储模式与 InfluxDB name 字段。
+目标进度: Modbus 三方式 + IEC102 主从已达成;OPC UA 步骤1 已达成;
+剩余: OPC UA 步骤2(send_control Write)+ MQTT 北向输出(步骤3-4)。
 
 遗留说明(均按用户要求不触碰):
 - TSDB 存储模式(row/column)与 InfluxDB name 字段(P2-3「串名」);
