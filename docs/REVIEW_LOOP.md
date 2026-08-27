@@ -41,6 +41,7 @@
 
 | 轮次 | 反馈文件 | 状态 | 结果 | 日期 |
 |---|---|---|---|---|
+| Mqtt-4补遗 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 视觉审查 3 个 P2 文案/平衡整改(客户端ID跨列/密码占位/字段分组),73 前端用例全绿 | 2026-08-28 |
 | OPCUA-2+Mqtt-3 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | OPC UA send_control Write(单/设点) + MQTT 北向 MqttSink(rumqttc,变位点→broker),69 用例,38 套件 0 失败 | 2026-08-28 |
 | OPCUA-1 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 复用rust-opcua南向采集(spawn_blocking+独立线程+mpsc桥接),布尔/数值/累计三映射,38 套件 0 失败 | 2026-08-28 |
 | IEC102-2 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 从站模拟器(slave102),修复 read_to_end 卡死→read_apdu 定帧,主从端到端,38 套件 0 失败 | 2026-08-27 |
@@ -70,22 +71,14 @@
 
 ## 七、当前状态
 
-# STATUS: WAITING_REVIEW
+# STATUS: REVIEW_PASSED
 
-MQTT 步骤4(前端配置 UI)已由 pi 完成,待人工审计:
-- GlobalStorage.vue 增加「MQTT 北向输出」配置区: broker 地址(host/port)、用户名、密码(脱敏,
-  留空=保持不变)、topic 前缀(默认 scada)、启用开关、客户端 ID;测试连接/保存配置/刷新统计按钮;
-  发布统计卡片(已发布/失败/断连/丢弃/最后成功),错误可见反馈;
-- api/scada.ts 增加 getMqttConfig/saveMqttConfig/testMqtt/getMqttStats;
-- 新增 tests/mqttApi.spec.ts(5 例): 路径/方法/载荷序列化/错误抛出;
-- 前端 vue-tsc -b + npm test(14 套件 73 例)全绿;cargo test --workspace 全绿(后端不回归)。
+OPC UA + MQTT 目标四步全部完成并审计通过:
+- OPC UA 步骤1(南向采集,复用 rust-opcua,独立线程+mpsc桥接)+ 步骤2(send_control Write 遥控);
+- MQTT 步骤3(北向输出 MqttSink,复用 rumqttc)+ 步骤4(前端配置 UI)+ 视觉审查补遗(3 个 P2 文案整改)。
+- 后端 69 用例 + workspace 38 套件 0 失败,前端 73 用例 0 失败,视觉审查确认无 P0/P1 布局缺陷。
 
-目标进度: Modbus 三方式 + IEC102 主从 + OPC UA(采集/遥控)+ MQTT 北向(输出/配置 UI)全部达成;
-OPC UA/MQTT 复用开源库接入规约四步实施全部完成。
-
-遗留说明(均按用户要求不触碰):
-- TSDB 存储模式(row/column)与 InfluxDB name 字段(P2-3「串名」);
-- 文件传输 120-127 与 IEC 62351-5 安全加固。
+目标达成: Modbus 三方式 + IEC102 主从 + OPC UA(采集/遥控)+ MQTT 北向全部实现。
 
 遗留说明(均按用户要求不触碰):
 - TSDB 存储模式(row/column)与 InfluxDB name 字段(P2-3「串名」);
