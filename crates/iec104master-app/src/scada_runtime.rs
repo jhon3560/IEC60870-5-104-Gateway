@@ -15,9 +15,11 @@ use iec104sim_core::data_point::{DataPoint, DataPointValue};
 use iec104sim_core::types::{AsduTypeId, DataCategory};
 use iec104sim_core::layout::AsduLayout;
 use iec104sim_core::log_collector::LogCollector;
-use iec104sim_core::master::{MasterConfig, MasterConnection, MasterState, TlsConfig, TlsVersionPolicy};
+use iec104sim_core::master::{MasterConfig, MasterConnection, MasterError, MasterState, SharedReceivedData, TlsConfig, TlsVersionPolicy};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use tokio::sync::{mpsc, watch};
@@ -834,10 +836,100 @@ impl StationRuntime {
 // 链路运行时
 // ---------------------------------------------------------------------------
 
+/// 最小协议驱动抽象: 屏蔽具体协议(104/Modbus/IEC102)差异,
+/// LinkRuntime 命令层与 supervisor 只面向本 trait 操作。
+/// 方法返回 boxed future 以保持 dyn 兼容(可装箱成 Box<dyn ProtocolMaster>)。
+pub trait ProtocolMaster: Send + Sync {
+    fn state(&self) -> MasterState;
+    fn subscribe_state(&self) -> watch::Receiver<MasterState>;
+    fn is_initialized(&self) -> bool;
+    /// 实时数据槽(增量拉取用)。
+    fn received_data(&self) -> &SharedReceivedData;
+    fn connect(&mut self) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>>;
+    fn disconnect(&mut self) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>>;
+    /// 总召(GI)。
+    fn refresh_all(&self, ca: u16) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>>;
+    /// 累计量召唤。
+    fn refresh_counters(&self, ca: u16) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>>;
+    /// 时钟同步。
+    fn sync_clock(&self, ca: u16) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>>;
+    /// 遥控命令(仅执行/仅选择/步调/设点/位串)。
+    fn send_control(
+        &self,
+        kind: String,
+        ioa: u32,
+        value: f64,
+        select: bool,
+        qu: u8,
+        ca: u16,
+    ) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>>;
+}
+
+/// 为 104 主连接实现协议驱动: 全部委托现有 104 逻辑,零行为变化。
+impl ProtocolMaster for MasterConnection {
+    fn state(&self) -> MasterState {
+        self.state()
+    }
+
+    fn subscribe_state(&self) -> watch::Receiver<MasterState> {
+        self.subscribe_state()
+    }
+
+    fn is_initialized(&self) -> bool {
+        self.is_initialized()
+    }
+
+    fn received_data(&self) -> &SharedReceivedData {
+        &self.received_data
+    }
+
+    fn connect(&mut self) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>> {
+        Box::pin(async move { MasterConnection::connect(self).await })
+    }
+
+    fn disconnect(&mut self) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>> {
+        Box::pin(async move { MasterConnection::disconnect(self).await })
+    }
+
+    fn refresh_all(&self, ca: u16) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>> {
+        Box::pin(async move { self.send_interrogation(ca).await })
+    }
+
+    fn refresh_counters(&self, ca: u16) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>> {
+        Box::pin(async move { self.send_counter_read(ca).await })
+    }
+
+    fn sync_clock(&self, ca: u16) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>> {
+        Box::pin(async move { self.send_clock_sync(ca).await })
+    }
+
+    fn send_control(
+        &self,
+        kind: String,
+        ioa: u32,
+        value: f64,
+        select: bool,
+        qu: u8,
+        ca: u16,
+    ) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>> {
+        Box::pin(async move {
+            match kind.as_str() {
+                "single" => self.send_single_command(ioa, value != 0.0, select, ca, qu, 6).await,
+                "double" => self.send_double_command(ioa, value as u8, select, ca, qu, 6).await,
+                "step" => self.send_step_command(ioa, value as u8, select, ca, qu, 6).await,
+                "setpoint_float" => self.send_setpoint_float(ioa, value as f32, select, ca, qu, 6).await,
+                "bitstring" => self.send_bitstring_command(ioa, value as u32, ca, 6).await,
+                _ => Err(MasterError::SendError(format!("未知命令类型: {kind}"))),
+            }
+        })
+    }
+}
+
 pub struct LinkRuntime {
     cfg: RwLock<Link>,
     /// 连接句柄槽: supervisor 连接期间放这里,命令层取 &self 发送。
-    conn: Arc<tokio::sync::Mutex<Option<MasterConnection>>>,
+    /// 槽内为协议 trait 对象,后续 Modbus/IEC102 只需新增实现并按 protocol 构造。
+    conn: Arc<tokio::sync::Mutex<Option<Box<dyn ProtocolMaster + Send>>>>,
     state_tx: watch::Sender<LinkState>,
     detail: RwLock<String>,
     stats: RwLock<LinkStats>,
@@ -989,20 +1081,20 @@ impl LinkRuntime {
     pub async fn with_conn<F, T>(&self, f: F) -> Result<T, String>
     where
         F: for<'a> FnOnce(
-            &'a MasterConnection,
+            &'a (dyn ProtocolMaster + Send),
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'a>,
         >,
     {
         let guard = self.conn.try_lock().map_err(|_| "链路连接正在切换中".to_string())?;
-        let conn = guard.as_ref().ok_or("链路未连接")?;
+        let conn = guard.as_deref().ok_or("链路未连接")?;
         f(conn).await
     }
 
     /// 对端是否已发送 M_EI_NA_1(初始化结束)。未连接时返回 false。
     pub async fn is_initialized(&self) -> bool {
         if let Ok(guard) = self.conn.try_lock() {
-            guard.as_ref().map(|c| c.is_initialized()).unwrap_or(false)
+            guard.as_deref().map(|c| c.is_initialized()).unwrap_or(false)
         } else {
             false
         }
@@ -1011,19 +1103,19 @@ impl LinkRuntime {
     /// 发送总召(活跃链路)。
     pub async fn send_gi(&self) -> Result<(), String> {
         let ca = self.cfg().common_addr;
-        self.with_conn(|c| Box::pin(async move { c.send_interrogation(ca).await.map_err(|e| e.to_string()) })).await
+        self.with_conn(|c| Box::pin(async move { c.refresh_all(ca).await.map_err(|e| e.to_string()) })).await
     }
 
     /// 发送时钟同步(活跃链路)。
     pub async fn send_clock_sync(&self) -> Result<(), String> {
         let ca = self.cfg().common_addr;
-        self.with_conn(|c| Box::pin(async move { c.send_clock_sync(ca).await.map_err(|e| e.to_string()) })).await
+        self.with_conn(|c| Box::pin(async move { c.sync_clock(ca).await.map_err(|e| e.to_string()) })).await
     }
 
     /// 发送电度召唤(活跃链路)。
     pub async fn send_counter_read(&self) -> Result<(), String> {
         let ca = self.cfg().common_addr;
-        self.with_conn(|c| Box::pin(async move { c.send_counter_read(ca).await.map_err(|e| e.to_string()) })).await
+        self.with_conn(|c| Box::pin(async move { c.refresh_counters(ca).await.map_err(|e| e.to_string()) })).await
     }
 
     /// 发送遥控命令(活跃链路)。
@@ -1039,15 +1131,9 @@ impl LinkRuntime {
         let kind = kind.to_string();
         self.with_conn(move |c| {
             Box::pin(async move {
-                match kind.as_str() {
-                    "single" => c.send_single_command(ioa, value != 0.0, select, ca, qu, 6).await,
-                    "double" => c.send_double_command(ioa, value as u8, select, ca, qu, 6).await,
-                    "step" => c.send_step_command(ioa, value as u8, select, ca, qu, 6).await,
-                    "setpoint_float" => c.send_setpoint_float(ioa, value as f32, select, ca, qu, 6).await,
-                    "bitstring" => c.send_bitstring_command(ioa, value as u32, ca, 6).await,
-                    _ => return Err("未知命令类型".into()),
-                }
-                .map_err(|e| e.to_string())
+                c.send_control(kind, ioa, value, select, qu, ca)
+                    .await
+                    .map_err(|e| e.to_string())
             })
         })
         .await
@@ -1129,9 +1215,22 @@ async fn link_supervisor(link: Arc<LinkRuntime>, station: Weak<StationRuntime>) 
         link.set_state(LinkState::Connecting, "连接中");
         emit_link_state(&link, &station, &station_id);
 
-        let conn = MasterConnection::new(config);
-        conn.set_configured_cas(vec![cfg.common_addr]);
-        let mut conn = conn.with_log_collector(link.log.clone());
+        // 按协议构造驱动: 当前仅 iec104 已实现,其余返回「暂不支持」并停止链路
+        // (不无限重试不支持的协议)。
+        let mut conn: Box<dyn ProtocolMaster + Send> = match cfg.protocol.as_str() {
+            "iec104" => {
+                let c = MasterConnection::new(config);
+                c.set_configured_cas(vec![cfg.common_addr]);
+                let c = c.with_log_collector(link.log.clone());
+                Box::new(c)
+            }
+            other => {
+                link.set_state(LinkState::Failed, format!("协议暂不支持: {other}"));
+                emit_link_state(&link, &station, &station_id);
+                link.stop_flag.store(true, Ordering::SeqCst);
+                break;
+            }
+        };
         let mut state_rx = conn.subscribe_state();
 
         match conn.connect().await {
@@ -1192,8 +1291,8 @@ async fn link_supervisor(link: Arc<LinkRuntime>, station: Weak<StationRuntime>) 
                     // 增量拉取数据。
                     let mut got = Vec::new();
                     if let Ok(guard) = link.conn.try_lock() {
-                        if let Some(c) = guard.as_ref() {
-                            let rd = c.received_data.read().await;
+                        if let Some(c) = guard.as_deref() {
+                            let rd = c.received_data().read().await;
                             let last = link.last_seq.load(Ordering::SeqCst);
                             if rd.current_seq() > last {
                                 got = rd.changed_since(last)
