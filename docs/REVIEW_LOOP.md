@@ -61,7 +61,7 @@
 
 ## 七、当前状态
 
-# STATUS: REVIEW_PASSED
+# STATUS: WAITING_REVIEW
 
 阶段 0(多协议打底)5 项加固全部审计通过: 重连路径不持写锁跨 await、重写操作 spawn_blocking、
 links.protocol 字段(v8→v9 幂等迁移)、LinkRuntime.conn 抽象为 ProtocolMaster trait 对象、
