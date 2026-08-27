@@ -1,104 +1,59 @@
-# pi agent 编码任务 · Modbus 步骤 1(modbus-core 基础 + TCP)
+# pi agent 编码任务 · Modbus 步骤 2(RTU 串口 + UDP transport)
 
-> 背景: 按 docs/MODBUS_SPEC.md 实现 Modbus 主站,步骤 1 先打通 TCP 读寄存器→YC 全链路。
-> 复用阶段0 ProtocolMaster trait(crates/iec104master-app/src/scada_runtime.rs:842)。
-> 禁止触碰 TSDB 存储模式、InfluxDB name 字段、104 现有逻辑。
+> 背景: 步骤1 已打通 TCP transport + ModbusMaster 轮询读寄存器→YC。步骤2 补齐 Modbus RTU(串口) 与 UDP 两种 transport。
+> 复用步骤1 的 ModbusTransport trait(src/modbus/mod.rs)与 ModbusMaster 轮询引擎。
+> 禁止触碰 TSDB 存储模式、InfluxDB name 字段、104 现有逻辑、步骤1 已交付的 TCP 行为。
 > 完成后填末尾「pi 修复记录」并把 docs/REVIEW_LOOP.md 顶部 # STATUS 改为 WAITING_REVIEW。
 > 版本: 2026-08-27
 
 ---
 
-## 一、步骤 1 任务(单一提交,feat(modbus):)
+## 一、步骤 2 任务(单提交 feat(modbus): 步骤2 ...)
 
-### 1. 新增 modbus-core 模块(置于 iec104master-app 内或新 crate,二选一并说明理由)
+### 1. RTU 串口 transport(src/modbus/rtu.rs)
 
-建议: 在 iec104master-app 内新增 src/modbus/ 模块(避免新 crate 的 workspace 编排成本,后续可拆)。
-结构:
-- src/modbus/mod.rs —— 模块导出 + ModbusTransport trait 定义;
-- src/modbus/tcp.rs —— TCP transport(tokio-modbus client::tcp);
-- src/modbus/master.rs —— ModbusMaster: 实现 ProtocolMaster trait + 轮询引擎 + 点表映射。
+- 新增 RtuTransport,实现 ModbusTransport trait;
+- 构造: 打开串口 SerialStream::open(builder),builder 配 波特率/数据位/停止位/校验;
+- 用 tokio_modbus::client::rtu::attach_slave(SerialStream, Slave(slave_id)) 得 Context,
+  复用步骤1 tcp.rs 相同的 delegate 宏或等价委托(注意两层 Result 展平);
+- 构造参数: 串口设备路径(如 /dev/ttyUSB0 或 COM3)+ 波特率 + 数据位 + 停止位 + 校验 + 从站号;
+- 单元测试: 用 tokio-serial 的 pair(PTY/loopback)或 mock transport 验证 attach 委托逻辑
+  (串口无真实硬件,至少测试 RtuTransport 的构造与 read 委托能编译并返回错误码,不 panic)。
 
-### 2. ModbusTransport trait
+### 2. UDP transport(src/modbus/udp.rs)
 
-统一三种通信方式的读写抽象(为步骤2 的 UDP/RTU 铺路):
+- 新增 UdpTransport,实现 ModbusTransport trait;
+- 手写 Modbus over UDP: tokio::net::UdpSocket,端口 502;
+- ADU 格式(Modbus over UDP,无完整 MBAP,简化头):
+  [事务ID(2B)][协议ID(2B)=0][长度(2B)][单元ID(1B)][PDU...]
+  (与 TCP MBAP 一致,仅传输层换 UDP;现场部分设备用简化版,先用标准 MBAP over UDP);
+- 读写方法: 构造请求 PDU → UDP send_to → recv_from → 解析响应;
+- 注意 UDP 无连接,需自行管理 事务ID 递增 + 超时重传(读超时默认 1s,重试 1 次);
+- 单元测试: 起 tokio UdpSocket 回环从站,回传固定寄存器值,验证 read_holding_registers 往返。
 
-    trait ModbusTransport {
-        async fn read_coils(&mut self, addr: u16, cnt: u16) -> Result<Vec<bool>, String>;
-        async fn read_discrete_inputs(&mut self, addr: u16, cnt: u16) -> Result<Vec<bool>, String>;
-        async fn read_input_registers(&mut self, addr: u16, cnt: u16) -> Result<Vec<u16>, String>;
-        async fn read_holding_registers(&mut self, addr: u16, cnt: u16) -> Result<Vec<u16>, String>;
-        async fn write_single_coil(&mut self, addr: u16, v: bool) -> Result<(), String>;
-        async fn write_single_register(&mut self, addr: u16, v: u16) -> Result<(), String>;
-    }
+### 3. ModbusConfig 扩展
 
-TCP 实现: 内部持 tokio_modbus::client::Context,方法委托(注意 Context 需 &mut)。
+- ModbusConfig 增加 transport 枚举(Tcp / Rtu / Udp),connect() 按枚举构造对应 transport;
+- 保持步骤1 Tcp 行为不变(默认 Tcp);Rtu/Udp 分支各自构造;
+- ModbusMaster::connect 根据枚举 dispatch。
 
-### 3. ModbusMaster 实现 ProtocolMaster
+### 4. 单元测试汇总
 
-- 字段: transport(Box<dyn ModbusTransport + Send>)、received_data(SharedReceivedData)、
-  log(Arc<LogCollector>)、state_tx(watch::Sender<MasterState>)、配置(轮询周期、从站号、CA 映射);
-- 实现 ProtocolMaster 全部方法:
-  - connect: 建立 transport,state=Connected(Modbus 无 STARTDT);
-  - disconnect: 释放 transport,state=Stopped;
-  - refresh_all: 触发一次全量轮询;
-  - refresh_counters/sync_clock: Modbus 不支持,返回 Ok(())(不报错);
-  - send_control: 步骤1 先实现 write_single_coil/register 的 single 分支;
-  - received_data: 返回 shared 槽(轮询写这里);
-- 轮询引擎: 后台任务按周期读保持寄存器+输入寄存器区,把每个寄存器值映射成
-  DataPoint(ioa=地址, asdu_type=MMeNc1/短浮点, value=ShortFloat),insert 到 received_data;
-  单点失败标 quality=invalid,连续 3 次失败判 Failed。
-
-### 4. 点表映射(步骤1 最小版)
-
-- 读回 u16 → 值 f32(u16 as f32)→ DataPointValue::ShortFloat { value };
-- ioa = 寄存器地址;ca = 从站号(或 1);
-- 先支持 YC 类(保持/输入寄存器),YX/SOE/KWH 映射留步骤3。
-
-### 5. 单元测试
-
-- TCP transport: 用 tokio_modbus server 起内存从站(或 loopback),验证 read_holding_registers 往返;
-- ModbusMaster: 轮询一轮后 received_data 中出现对应 IOA 的 ShortFloat 点;
-- 连续失败→Failed 状态迁移。
+- rtu: 构造/委托编译通过 + 串口打开失败返回明确错误(不 panic);
+- udp: loopback 回环从站验证 read_holding_registers / write_single_register 往返;
+- 既有 TCP 测试不回归。
 
 ---
 
 ## 二、完成标准
 
-1. cargo test -p iec104master-app 全绿 + 新增 modbus 测试通过;
+1. cargo test -p iec104master-app 全绿(含 rtu/udp 新增测试);
 2. cargo test --workspace 全绿(104 不回归);
-3. 中文提交信息 feat(modbus): 步骤1 ...,单提交;
+3. 中文提交信息 feat(modbus): 步骤2 ...,单提交;
 4. 填「pi 修复记录」并把 docs/REVIEW_LOOP.md 顶部 # STATUS 改为 WAITING_REVIEW。
 
 ---
 
 ## pi 修复记录(pi 填写)
 
-### Modbus 步骤1 编码结果(2026-08-27)
-
-**1. modbus-core 模块(置于 iec104master-app 内)**
-- 选型理由: 放 `iec104master-app/src/modbus/` 模块而非新 crate —— 避免新 crate 的 workspace 编排成本(步骤5 需接入 scada_runtime 的 link_supervisor 与 ProtocolMaster trait,同 crate 内模块互相引用零成本),后续规模成熟再拆。
-- `mod.rs`: 定义 `ModbusTransport` trait(6 个读写方法,boxed future 保持 dyn 兼容);`tcp.rs`: TcpTransport(tokio-modbus client::tcp 委托);`master.rs`: ModbusMaster。
-
-**2. ModbusTransport trait + TCP 实现**
-- 6 方法(read_coils/read_discrete_inputs/read_input_registers/read_holding_registers/write_single_coil/write_single_register)全部返回 boxed future;TCP 实现持 tokio_modbus Context,方法委托(注意 tokio_modbus 的 Result<T> 是两层 Result,外层 Error/内层 ExceptionCode,已正确展平)。
-
-**3. ModbusMaster 实现 ProtocolMaster**
-- 字段: transport(Box<dyn ModbusTransport + Send>)、received_data(SharedReceivedData)、log(Arc<LogCollector>)、state_tx(watch::Sender<MasterState>)、配置(轮询周期/从站号/CA/寄存器读范围)。
-- connect: 建立 TCP transport,state=Connected,启动轮询任务;disconnect: 释放 transport,state=Disconnected;refresh_all: 触发一次全量轮询;refresh_counters/sync_clock: 返回 Ok(不支持不报错);send_control: single → write_single_register;received_data: 返回 shared 槽。
-
-**4. 点表映射(步骤1 最小版)**
-- 读回 u16 → f32(u16 as f32)→ DataPointValue::ShortFloat;ioa=寄存器地址;ca=从站号;asdu_type=MMeNc1;先支持 YC(保持/输入寄存器)。
-
-**5. 单元测试(3 个)**
-- tcp_transport_read_holding_roundtrip: tokio_modbus 内存从站 loopback 验证 read_holding/input 往返;
-- master_poll_writes_shortfloat_points: 轮询一轮后 received_data 出现对应 IOA 的 ShortFloat 点;
-- master_fails_after_3_consecutive_errors: 连续读失败 → Failed(Error) 状态迁移。
-
-**测试**
-- `cargo test -p iec104master-app`: **45 用例,0 失败**(新增 3 个 modbus 测试)。
-- `cargo test --workspace`: **37 套件,0 失败**(104 不回归)。
-
-**提交**
-- `d766198` feat(modbus): 步骤1 — modbus-core 基础(TCP transport + ModbusMaster 轮询读寄存器→YC)
-
-已合入 main,`docs/HANDSHAKE.md` 置 `# HANDOFF: DSH`,`docs/REVIEW_LOOP.md` 状态置 WAITING_REVIEW,等待 dsh 复核。
+(待 pi 填写)
