@@ -88,4 +88,45 @@
 
 ## pi 修复记录(pi 填写)
 
-(待 pi 填写)
+> 2026-08-27 · 单提交 `feat(iec102): 步骤1 复用104 APCI + 电能量累计量 ASDU`
+
+### 1. 新增 IEC102 ASDU 层(iec104sim-core/src/iec102.rs)
+
+- 新增独立 `Iec102TypeId` 枚举:累计量 `M_IT_*_2`(类型 2..=13,含计费/周期复算计费/运行/周期复算运行,字节宽 4/3/2)、`M_EI_NA_2`(70)、召唤命令 `C_RD_NA_2`(100)、`C_CI_*_2`(104..=115)。
+- 累计量信息对象 `AccumulatedQuantity`(地址 `rri` + 4/3/2 字节累计值 + `IV/CY/CA` 标志 + `CP56Time2a` 时标)。
+- `encode_iec102_frame` / `decode_iec102_frame` 纯函数编解码 APDU(0x68 + 控制域 + ASDU),复用 `asdu_encode::encode_cp56time2a` 与 `decode::decode_cp56time2a`。不触碰 104 ASDU、TSDB 存储模式与 InfluxDB name 字段。
+- 单元测试:`M_IT_TA_2` 4 字节往返、`M_IT_TB_2` 3 字节值(含 CY/CA/序号)、`C_CI_NA_2` 命令往返、`M_EI_NA_2` 无对象、非 I 帧拒绝。
+
+### 2. Iec102Master(iec104master-app/src/iec102/)
+
+- 实现 `ProtocolMaster`;复用 IEC104 的 APCI 传输(0x68 封装 / I/S/U 帧 / SSN-RSN / STARTDT / `ProtocolState` 时标)。
+- `refresh_all` → `C_CI_NA_2`(读最老积分周期计费累计量);`refresh_counters` → `C_CI_NI_2`(读最老积分周期运行累计量)。
+- 累计量解析映射 `DataPoint`:`ioa` = RRI,`asdu_type` = `MItNa1`,`value` = `IntegratedTotal{value, carry=cy, sequence, adjusted=ca_adj}`,quality 由 `iv` 决定,KWH 类。
+- `sync_clock` / `send_control` 返回“不支持”。
+- 后台收包循环 0x68 粘包拆包 + STARTDT CON / TESTFR 应答 + I 帧累计量入库。
+
+### 3. link_supervisor 接入 + 前端
+
+- `scada_runtime.rs` 的 protocol match 增加 `"iec102"` 分支构造 `Iec102Master`(复用链路参数 t0/t1/t2/t3/k/w)。
+- 前端 `ConfigManager.vue` 链路表单协议下拉启用 `iec102`(去掉 disabled、改名 “IEC 102”),公共地址 CA 字段对 iec102 同样显示。
+
+### 4. 测试结果
+
+- `cargo test -p iec104sim-core`:全绿(含 5 个 iec102 ASDU 编解码用例;104/Modbus 不回归)。
+- `cargo test -p iec104master-app`:全绿(含 `iec102_master` 集成测试 2 条 + `e2e_iec102_link_summon_kwh_snapshot` 端到端)。
+- `cargo test --workspace`:全绿,0 失败。
+- `cd master-frontend && npx vue-tsc -b`:通过(exit 0)。
+
+### 5. 完成标准核对
+
+1. ✅ `cargo test -p iec104sim-core` 全绿;
+2. ✅ `cargo test -p iec104master-app` 全绿;
+3. ✅ `cargo test --workspace` 全绿(104/Modbus 不回归);
+4. ✅ 前端 vue-tsc 全绿;
+5. ✅ 中文提交信息 `feat(iec102): ...` 单提交;
+6. ✅ 填本修复记录,并把 `docs/HANDSHAKE.md` 改为 `# HANDOFF: DSH`,`docs/REVIEW_LOOP.md` `# STATUS` 置 `WAITING_REVIEW`。
+
+### 备注
+
+- 步骤1 仅覆盖主站侧累计量采集与 KWH 点映射;102 从站模拟器、完整 K-W 窗口/定时器硬化(TESTFR 心跳即链路保活)为后续步骤。
+- IEC102 累计量对象按“记录地址 RRI(2 字节)+ 累计值(小端 4/3/2)+ 标志字节 + CP56Time2a”布局编解码,自洽往返测试通过。

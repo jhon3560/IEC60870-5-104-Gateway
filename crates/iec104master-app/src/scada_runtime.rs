@@ -1264,6 +1264,21 @@ async fn link_supervisor(link: Arc<LinkRuntime>, station: Weak<StationRuntime>) 
                 );
                 Box::new(m)
             }
+            "iec102" => {
+                // IEC102 复用 IEC104 的 APCI 传输与链路参数(t0/t1/t2/t3/k/w)。
+                let m = crate::iec102::Iec102Master::new(crate::iec102::Iec102Config {
+                    target_address: cfg.ip.clone(),
+                    port: cfg.port,
+                    common_address: cfg.common_addr,
+                    t0: params.t0.max(1) as u32,
+                    t1: params.t1.max(1) as u32,
+                    t2: params.t2.max(1) as u32,
+                    t3: params.t3.max(1) as u32,
+                    k: params.k.max(1) as u16,
+                    w: params.w.max(1) as u16,
+                });
+                Box::new(m)
+            }
             other => {
                 link.set_state(LinkState::Failed, format!("协议暂不支持: {other}"));
                 emit_link_state(&link, &station, &station_id);
@@ -2145,6 +2160,121 @@ mod tests {
         let snap = st.snapshot.read().unwrap();
         let ep = snap.get(&(100, "YC")).expect("快照应含点 100/YC");
         assert_eq!(ep.value, "1234");
+
+        st.stop_all_links();
+    }
+
+    /// 端到端: iec102 链路经 link_supervisor 接入 Iec102Master,累计量进入 KWH 快照。
+    /// 验证 link_supervisor 的 iec102 分支构造驱动、缓存累计量并将 RRI 映射为 KWH 点。
+    #[tokio::test]
+    async fn e2e_iec102_link_summon_kwh_snapshot() {
+        use iec104sim_core::iec102::{
+            encode_iec102_frame, AccumulatedQuantity, Iec102Asdu, Iec102Object, Iec102TypeId,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        const STARTDT_ACT: [u8; 6] = [0x68, 0x04, 0x07, 0x00, 0x00, 0x00];
+        const STARTDT_CON: [u8; 6] = [0x68, 0x04, 0x0B, 0x00, 0x00, 0x00];
+
+        fn sum_frame(ca: u16, rri: u16, value: u32) -> Vec<u8> {
+            let asdu = Iec102Asdu {
+                type_id: Iec102TypeId::MItTa2,
+                cause: 3,
+                common_address: ca,
+                sq: false,
+                objects: vec![Iec102Object::Accumulated(AccumulatedQuantity {
+                    rri, value, value_bytes: 4, iv: false, cy: false, ca_adj: false, sequence: 0, timestamp: None,
+                })],
+            };
+            encode_iec102_frame(0, 0, &asdu)
+        }
+
+        // 1) 最小 102 从站: STARTDT 握手 → 应答 C_CI_NA_2 → 回送累计量(RRI=258)。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let mut h = [0u8; 6];
+                if stream.read_exact(&mut h).await.is_err() { continue; }
+                assert_eq!(h, STARTDT_ACT, "应收到 STARTDT ACT");
+                stream.write_all(&STARTDT_CON).await.unwrap();
+                let mut hdr = [0u8; 2];
+                if stream.read_exact(&mut hdr).await.is_err() { continue; }
+                let fl = hdr[1] as usize + 2;
+                let mut cmd = hdr.to_vec();
+                let mut rest = vec![0u8; fl - 2];
+                stream.read_exact(&mut rest).await.unwrap();
+                cmd.extend_from_slice(&rest);
+                assert_eq!(cmd[6], Iec102TypeId::CCiNa2 as u8, "应收到 C_CI_NA_2 召唤");
+                let resp = sum_frame(1, 258, 12345);
+                stream.write_all(&resp).await.unwrap();
+                // 保持连接供主站收包循环消费(持续到测试结束)。
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+
+        // 2) DB 建站 + KWH 点(点号 258 = RRI)。
+        let (db, station_id) = test_db();
+        let pt = Point {
+            id: 0,
+            station_id: station_id.clone(),
+            point_id: 258,
+            target_name: "正向电度".into(),
+            category: "KWH".into(),
+            asdu_type_id: 2,
+            unit: "kWh".into(),
+            scale: None,
+            offset: None,
+            invert: false,
+            range_lo: None,
+            range_hi: None,
+            modbus_area: String::new(),
+            modbus_data_type: String::new(),
+            modbus_byte_order: "big".into(),
+        };
+        db.create_point(&pt).unwrap();
+
+        // 3) iec102 链路。
+        let mut l = test_link(&station_id, "MB102", addr.port(), 100);
+        l.protocol = "iec102".into();
+        l.ip = "127.0.0.1".into();
+        l.common_addr = 1;
+        db.create_link(&l).unwrap();
+
+        // 4) StationRuntime + 灌点表 + 快速参数(触发周期累计量召唤)。
+        let st = Arc::new(StationRuntime::new(station_id.clone(), db.clone(), Weak::new()));
+        {
+            let mut table = st.point_table.write().unwrap();
+            for p in db.list_points(&station_id).unwrap() {
+                table.insert((p.point_id, family_of_category(&p.category)), p);
+            }
+        }
+        {
+            let mut pr = st.params.write().unwrap();
+            pr.t0 = 1;
+            pr.t3 = 20;
+            pr.gi_interval = 1; // 周期总召 → C_CI_NA_2
+        }
+
+        // 5) 启动链路(link_supervisor 按 iec102 构造 Iec102Master)。
+        st.start_link(l.clone());
+
+        // 6) 等累计量进入 KWH 快照。
+        let mut got = false;
+        for _ in 0..60 {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            if st.snapshot.read().unwrap().contains_key(&(258, "KWH")) {
+                got = true;
+                break;
+            }
+        }
+        assert!(got, "IEC102 累计量召唤后快照应出现 KWH 点 (258)");
+        let snap = st.snapshot.read().unwrap();
+        let ep = snap.get(&(258, "KWH")).expect("快照应含点 258/KWH");
+        assert_eq!(ep.category, "KWH");
+        assert_eq!(ep.value, "12345");
 
         st.stop_all_links();
     }

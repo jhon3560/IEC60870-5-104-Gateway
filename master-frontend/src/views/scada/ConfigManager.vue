@@ -158,7 +158,7 @@
             <div><label>名称</label><input v-model="dialog.name" class="inp w100" /></div>
             <div><label>{{ dialog.protocol === 'modbus_rtu' ? '串口设备' : 'IP' }}</label><input v-model="dialog.ip" class="inp w100" :placeholder="dialog.protocol === 'modbus_rtu' ? '/dev/ttyUSB0' : '127.0.0.1'" /></div>
             <div v-if="dialog.protocol !== 'modbus_rtu'"><label>端口</label><input v-model.number="dialog.port" class="inp w100" type="number" /></div>
-            <div v-if="dialog.protocol === 'iec104'"><label>公共地址 CA</label><input v-model.number="dialog.commonAddr" class="inp w100" type="number" /></div>
+            <div v-if="dialog.protocol === 'iec104' || dialog.protocol === 'iec102'"><label>公共地址 CA</label><input v-model.number="dialog.commonAddr" class="inp w100" type="number" /></div>
             <div v-if="dialog.protocol.startsWith('modbus')"><label>从站号(Unit ID)</label><input v-model.number="dialog.modbusSlaveId" class="inp w100" type="number" /></div>
             <div>
               <label>角色</label>
@@ -168,7 +168,7 @@
               <label>协议</label>
               <ScSelect v-model="dialog.protocol" class="w100" :options="[
                 { value: 'iec104', label: 'IEC 104' },
-                { value: 'iec102', label: 'IEC 102(规划中)', disabled: true },
+                { value: 'iec102', label: 'IEC 102' },
                 { value: 'modbus_tcp', label: 'Modbus TCP' },
                 { value: 'modbus_udp', label: 'Modbus UDP' },
                 { value: 'modbus_rtu', label: 'Modbus RTU' },
@@ -181,7 +181,7 @@
             <div><label>优先级(大者优先)</label><input v-model.number="dialog.priority" class="inp w100" type="number" /></div>
             <div><label>启用</label><ScSelect v-model="dialog.enabled" class="w100" :options="[{ value: true, label: '是' }, { value: false, label: '否' }]" /></div>
           </div>
-          <template v-if="dialog.protocol === 'iec104'">
+          <template v-if="dialog.protocol === 'iec104' || dialog.protocol === 'iec102'">
             <label class="chk"><input type="checkbox" v-model="dialog.useTls" /> 启用 TLS</label>
             <template v-if="dialog.useTls">
               <label>CA 证书 (PEM)</label><input v-model="dialog.caFile" class="inp w100" />

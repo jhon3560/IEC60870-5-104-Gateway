@@ -12,4 +12,5 @@ pub mod tools;
 pub mod timing;
 pub mod ca_debouncer;
 pub mod decode;
+pub mod iec102;
 pub(crate) mod tls_key;
