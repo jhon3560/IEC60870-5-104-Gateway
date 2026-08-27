@@ -310,12 +310,16 @@ pub async fn connect_master(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
-    let mut connections = state.connections.write().await;
-    let conn = connections
-        .get_mut(&id)
-        .ok_or_else(|| format!("connection {} not found", id))?;
-
-    let mut guard = conn.connection.lock().await;
+    // 读锁内 clone 句柄后释放 connections 锁,再 lock().connect().await,
+    // 避免 connect() 内部 TCP 超时(可达几十秒)持写锁阻塞其他连接操作。
+    let conn = {
+        let connections = state.connections.read().await;
+        connections
+            .get(&id)
+            .map(|c| c.connection.clone())
+            .ok_or_else(|| format!("connection {} not found", id))?
+    };
+    let mut guard = conn.lock().await;
     guard
         .connect()
         .await
@@ -327,12 +331,15 @@ pub async fn disconnect_master(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
-    let mut connections = state.connections.write().await;
-    let conn = connections
-        .get_mut(&id)
-        .ok_or_else(|| format!("connection {} not found", id))?;
-
-    let mut guard = conn.connection.lock().await;
+    // 同上: 读锁内 clone 句柄,释放锁后 disconnect,不持写锁跨 await。
+    let conn = {
+        let connections = state.connections.read().await;
+        connections
+            .get(&id)
+            .map(|c| c.connection.clone())
+            .ok_or_else(|| format!("connection {} not found", id))?
+    };
+    let mut guard = conn.lock().await;
     guard
         .disconnect()
         .await
