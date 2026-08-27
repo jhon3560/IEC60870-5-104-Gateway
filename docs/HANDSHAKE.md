@@ -1,5 +1,5 @@
-# HANDOFF: DONE
+# HANDOFF: PI
 
 > 交接信号文件。第一行关键词: PI / DSH / DONE。
 
-- 结论: 多协议支持目标达成(Modbus TCP/UDP/RTU + IEC102 主从),全部审计通过,闭环收工。
+- 任务: OPC UA 步骤1(南向采集,复用 rust-opcua),见 docs/PI_FIX_AGREEMENT.md + docs/OPCUA_MQTT_SPEC.md
