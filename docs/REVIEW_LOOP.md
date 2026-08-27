@@ -33,7 +33,7 @@
 - 只审「反馈项是否修对、是否引入回归」,不扩大战线;
 - 每条反馈项逐条给 ✅/❌/⚠️ 与依据(文件:行号);
 - 发现新问题记入下一轮反馈,不阻断已通过的项;
-- 自 R2 起新增 **Web 控制台 UI/UX 维度**: 页面设计合理性、布局、操作合理性,对照 docs/UI_UX_AUDIT_CHECKLIST.md 与成熟主站设计(COM600/WinCC 等)。R7 起引入**渲染后视觉级审计**(headless Chromium CDP 提取 DOM 文本 + 交互模拟)。
+- 自 R2 起新增 **Web 控制台 UI/UX 维度**;R7 起引入**渲染后视觉级审计**;阶段0(多协议打底)起引入**并发锁/阻塞隐患审计**。
 
 ---
 
@@ -41,6 +41,7 @@
 
 | 轮次 | 反馈文件 | 状态 | 结果 | 日期 |
 |---|---|---|---|---|
+| 阶段0+补遗 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 5/5 通过(重连锁/spawn_blocking/protocol字段/trait抽象 + connect/disconnect补遗),37 套件 0 失败 | 2026-08-27 |
 | R7 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 1/1 通过(子站调试页侧栏直达自动选站),视觉级审计确认生效,无新问题 | 2026-08-20 |
 | R6 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 2/2 通过(实时数据搜索 / 事件 CSV 导出),无新问题 | 2026-08-20 |
 | R5 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 2/2 通过(链路启停安全 + 日志反馈),无新问题 | 2026-08-20 |
@@ -60,10 +61,13 @@
 
 ## 七、当前状态
 
-# STATUS: WAITING_REVIEW
+# STATUS: REVIEW_PASSED
 
-R7(子站调试页侧栏直达自动选站)已审计通过,视觉级审计确认修复生效、无新问题。
-至此 R1→R7 共 7 轮闭环收敛: 功能正确性(R1) + UI/UX 清单 12 维度(R2-R6) + 渲染后视觉级审计(R7)。
+阶段 0(多协议打底)5 项加固全部审计通过: 重连路径不持写锁跨 await、重写操作 spawn_blocking、
+links.protocol 字段(v8→v9 幂等迁移)、LinkRuntime.conn 抽象为 ProtocolMaster trait 对象、
+connect/disconnect 路径补遗。全量 cargo test --workspace 37 套件 0 失败,前端 68 用例 0 失败,104 端到端无回归。
+
+多协议支持规划见 docs/PROTOCOL_ROADMAP.md,后续阶段: IEC102 → Modbus → 前端按协议渲染。
 
 遗留说明(均按用户要求不触碰):
 - TSDB 存储模式(row/column)与 InfluxDB name 字段(P2-3「串名」);
