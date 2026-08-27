@@ -41,6 +41,7 @@
 
 | 轮次 | 反馈文件 | 状态 | 结果 | 日期 |
 |---|---|---|---|---|
+| Storage-2 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | StorageBackend trait(Influx1x/Victoria)+ 后端热切换 + opcua/共享harness 端口竞态修复,workspace 连续两次 38 套件 0 失败 | 2026-08-28 |
 | Storage-1 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 行协议 tag/field 修正(protocol/link_id/name/unit tag, category 省略),EngineeredPoint/SoeRecord 补 protocol(v11 v12),38 套件 0 失败 | 2026-08-28 |
 | Mqtt-4补遗 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 视觉审查 3 个 P2 文案/平衡整改(客户端ID跨列/密码占位/字段分组),73 前端用例全绿 | 2026-08-28 |
 | OPCUA-2+Mqtt-3 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | OPC UA send_control Write(单/设点) + MQTT 北向 MqttSink(rumqttc,变位点→broker),69 用例,38 套件 0 失败 | 2026-08-28 |
