@@ -17,6 +17,17 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
+/// 严格多数派判定(含本节点,共 total 个成员):
+/// 本节点可见的健康成员数(含自身)必须**超过半数**才合格。
+/// 偶数节点时 "(h+1) >= (total+1)/2" 会退化成「≥半数」,分区时两侧同时合格
+/// → 脑裂双采集;这里改为乘法形式做严格大于: (h+1)*2 > total。
+pub fn is_eligible(healthy_peers: usize, total: usize) -> bool {
+    if total == 0 {
+        return false;
+    }
+    (healthy_peers + 1) * 2 > total
+}
+
 // ---------------------------------------------------------------------------
 // 配置
 // ---------------------------------------------------------------------------
@@ -554,8 +565,8 @@ impl ClusterManager {
                 }
             }
         } else {
-            // 3+: 多数派。
-            (healthy_peers + 1) >= (total + 1) / 2
+            // 3+: 多数派(严格过半,偶数节点不脑裂)。
+            is_eligible(healthy_peers, total)
         };
         let was_eligible = self.eligible.load(Ordering::SeqCst);
         if eligible && !was_eligible {
@@ -820,6 +831,33 @@ mod tests {
         let cm = ClusterManager::new(ClusterConfig::default(), db, rt, String::new());
         assert!(cm.owns("RTU001"), "集群未启用应全部放行");
         assert_eq!(cm.report().role, "standalone");
+    }
+
+    /// P0-2 回归: 严格多数派公式全矩阵(2..=6 节点)。
+    /// 偶数节点必须"过半数"而非"≥半数",2|2 分区两侧均不合格。
+    #[test]
+    fn strict_majority_matrix_2_to_6_nodes() {
+        // 合格所需最小健康对端数(含本节点后须 > total/2)。
+        let required = [1usize, 1, 2, 2, 3]; // total = 2..=6
+        for (i, total) in (2usize..=6).enumerate() {
+            for h in 0..total {
+                let expect = h >= required[i];
+                assert_eq!(
+                    is_eligible(h, total),
+                    expect,
+                    "total={total} healthy_peers={h} 应为 {expect}"
+                );
+            }
+        }
+        // 4 节点 2|2 分区: 两侧均只有 1 个健康对端 → 两侧都不合格(不脑裂)。
+        assert!(!is_eligible(1, 4), "4 节点 2|2 分区,两侧均不应合格");
+        // 6 节点 3|3 分区: 两侧均不合格。
+        assert!(!is_eligible(2, 6), "6 节点 3|3 分区,两侧均不应合格");
+        // 边界: 恰好过半 → 合格。
+        assert!(is_eligible(1, 3), "3 节点自身+1 对端=2>1.5 应合格");
+        assert!(is_eligible(2, 4), "4 节点自身+2 对端=3>2 应合格");
+        assert!(!is_eligible(0, 2), "2 节点仅自身不应合格");
+        assert!(!is_eligible(0, 0), "空集群不应合格");
     }
 }
 
