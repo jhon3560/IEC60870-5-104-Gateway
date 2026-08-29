@@ -574,6 +574,11 @@ fn router(scada: AppState, token: String, auth: Arc<AuthManager>, require_pwd_ch
         });
     let static_svc = tower_http::services::ServeDir::new(&ui_path)
         .fallback(tower_http::services::ServeFile::new(ui_path.join("index.html")));
+    // P2-37: 静态白名单过滤 —— dotfile 与非前端后缀一律 404。
+    // 防静态根误配(默认回落到源码树)时提供 .git/config、.rs、.db 等敏感文件。
+    let static_router = Router::new()
+        .fallback_service(static_svc)
+        .layer(axum::middleware::from_fn(static_guard));
 
     // CORS 白名单: 桌面壳(tauri://)与本机浏览器;凭据模式不允许通配 origin。
     let cors = CorsLayer::new()
@@ -605,7 +610,7 @@ fn router(scada: AppState, token: String, auth: Arc<AuthManager>, require_pwd_ch
     // (桌面壳走 http://127.0.0.1 跨源),HTTPS 场景可在反向代理层补全。
     Router::new()
         .nest("/api", api)
-        .fallback_service(static_svc)
+        .fallback_service(static_router)
         .layer(cors)
         // P1-16: 全局请求体上限 8MB(axum 默认 2MB,CSV 导入放宽到 8MB;
         // 超限返回 413,防止超大请求体拖垮解析/导入)。
@@ -622,6 +627,28 @@ fn router(scada: AppState, token: String, auth: Arc<AuthManager>, require_pwd_ch
             axum::http::header::REFERRER_POLICY,
             axum::http::HeaderValue::from_static("no-referrer"),
         ))
+}
+
+/// P2-37: 静态文件白名单中间件。拒绝两类请求:
+/// - 任意路径段以 `.` 开头(dotfile: /.git/config、/.env、/.ssh/...);
+/// - 带非前端后缀的路径(.db/.rs/.php/...),防静态根误配时泄露源码树敏感文件。
+/// 无扩展名路径放行(SPA 路由经 ServeDir fallback 回退 index.html)。
+async fn static_guard(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path();
+    let dotfile = path.split('/').any(|seg| seg.starts_with('.') && !seg.is_empty());
+    let ext = path.rsplit('.').next().unwrap_or("");
+    let bad_ext = path.contains('.') && !matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "html" | "js" | "css" | "woff" | "woff2" | "png" | "jpg" | "jpeg"
+            | "gif" | "svg" | "ico" | "json" | "webp" | "map" | "txt"
+    );
+    if dotfile || bad_ext {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    }
+    next.run(req).await
 }
 
 fn init_logging() {
@@ -919,6 +946,25 @@ mod tests {
         );
         assert!(try_acquire_ws_slot().is_some(), "释放后应可再建连");
         WS_ACTIVE_CONNECTIONS.store(before, Ordering::SeqCst);
+    }
+
+    /// P2-37: 静态白名单 —— dotfile 与非前端后缀一律 404,前端资源/SPA 路由正常。
+    #[test]
+    fn static_guard_rejects_dotfiles_and_bad_extensions() {
+        for bad in ["/.git/config", "/.env", "/scada.db", "/config.rs", "/secret.yaml", "/../etc/passwd"] {
+            let res = get(bad, "test-token");
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{bad} 应被静态白名单拒绝");
+        }
+        // 前端资源正常出;SPA 无扩展名路由回退 index.html。
+        let ok = get("/index.html", "test-token");
+        assert_eq!(ok.status(), StatusCode::OK, "index.html 应正常提供");
+        let spa = get("/station/1", "test-token");
+        assert_eq!(spa.status(), StatusCode::OK, "SPA 路由应回退 index.html");
+        let asset = get("/assets/index.js", "test-token");
+        assert_eq!(asset.status(), StatusCode::OK, "白名单内前端资源应正常提供");
+        // 静态守卫只作用于静态路径,/api 不受影响。
+        let api = get("/api/health", "test-token");
+        assert_eq!(api.status(), StatusCode::OK, "/api 不受静态守卫影响");
     }
 }
 
