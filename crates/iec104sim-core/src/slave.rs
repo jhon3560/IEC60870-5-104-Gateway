@@ -1704,7 +1704,7 @@ async fn handle_client_read_loop(
                         // STARTDT_ACT → enable data transfer, then confirm.
                         started.store(true, std::sync::atomic::Ordering::SeqCst);
                         let resp = [0x68, 0x04, 0x0B, 0x00, 0x00, 0x00];
-                        queue.lock().await.extend_from_slice(&resp);
+                        bounded_extend(&queue, &resp).await;
                         if let Some(ref lc) = log_collector {
                             lc.try_add(LogEntry::with_raw_bytes(Direction::Tx, FrameLabel::UStartCon, "STARTDT CON", resp.to_vec()));
                         }
@@ -1717,7 +1717,7 @@ async fn handle_client_read_loop(
                                     let mut s = seq.lock().await;
                                     build_i_frame(70, 4, &layout, station_ca, 0, &[0], &mut s)
                                 };
-                                queue.lock().await.extend_from_slice(&ei);
+                                bounded_extend(&queue, &ei).await;
                                 if let Some(ref lc) = log_collector {
                                     lc.try_add(LogEntry::with_raw_bytes(
                                         Direction::Tx, FrameLabel::EndOfInitialization,
@@ -1731,14 +1731,14 @@ async fn handle_client_read_loop(
                         // STOPDT_ACT → disable data transfer, then confirm.
                         started.store(false, std::sync::atomic::Ordering::SeqCst);
                         let resp = [0x68, 0x04, 0x23, 0x00, 0x00, 0x00];
-                        queue.lock().await.extend_from_slice(&resp);
+                        bounded_extend(&queue, &resp).await;
                         if let Some(ref lc) = log_collector {
                             lc.try_add(LogEntry::with_raw_bytes(Direction::Tx, FrameLabel::UStopCon, "STOPDT CON", resp.to_vec()));
                         }
                     }
                     0x43 => {
                         let resp = [0x68, 0x04, 0x83, 0x00, 0x00, 0x00];
-                        queue.lock().await.extend_from_slice(&resp);
+                        bounded_extend(&queue, &resp).await;
                         if let Some(ref lc) = log_collector {
                             lc.try_add(LogEntry::with_raw_bytes(Direction::Tx, FrameLabel::UTestCon, "TESTFR CON", resp.to_vec()));
                         }
@@ -1770,7 +1770,7 @@ async fn handle_client_read_loop(
                     } else { None }
                 };
                 if let Some(sframe) = maybe_sframe {
-                    queue.lock().await.extend_from_slice(&sframe);
+                    bounded_extend(&queue, &sframe).await;
                     if let Some(ref lc) = log_collector {
                         lc.try_add(LogEntry::with_raw_bytes(
                             Direction::Tx, FrameLabel::SFrame,
@@ -1805,7 +1805,7 @@ async fn handle_client_read_loop(
                                         &mut s,
                                     )
                                 };
-                                queue.lock().await.extend_from_slice(&con);
+                                bounded_extend(&queue, &con).await;
                                 if let Some(ref lc) = log_collector {
                                     lc.try_add(LogEntry::new(
                                         Direction::Tx,
@@ -1830,7 +1830,7 @@ async fn handle_client_read_loop(
                                     let mut s = seq.lock().await;
                                     build_response_frame(&data[..n], 7 | 0x40, &mut s)
                                 };
-                                queue.lock().await.extend_from_slice(&con);
+                                bounded_extend(&queue, &con).await;
                                 if let Some(ref lc) = log_collector {
                                     lc.try_add(LogEntry::new(
                                         Direction::Tx, FrameLabel::GeneralInterrogation,
@@ -1843,7 +1843,7 @@ async fn handle_client_read_loop(
                                 let mut s = seq.lock().await;
                                 build_response_frame(&data[..n], 7, &mut s)
                             };
-                            queue.lock().await.extend_from_slice(&con);
+                            bounded_extend(&queue, &con).await;
                             if let Some(ref lc) = log_collector {
                                 lc.try_add(LogEntry::new(
                                     Direction::Tx, FrameLabel::GeneralInterrogation,
@@ -1903,7 +1903,7 @@ async fn handle_client_read_loop(
                                         &mut s,
                                     )
                                 };
-                                queue.lock().await.extend_from_slice(&con);
+                                bounded_extend(&queue, &con).await;
                                 if let Some(ref lc) = log_collector {
                                     lc.try_add(LogEntry::new(
                                         Direction::Tx,
@@ -1933,7 +1933,7 @@ async fn handle_client_read_loop(
                                     let mut s = seq.lock().await;
                                     build_response_frame(&data[..n], 7 | 0x40, &mut s)
                                 };
-                                queue.lock().await.extend_from_slice(&con);
+                                bounded_extend(&queue, &con).await;
                                 if let Some(ref lc) = log_collector {
                                     lc.try_add(LogEntry::new(
                                         Direction::Tx, FrameLabel::CounterInterrogation,
@@ -1991,7 +1991,7 @@ async fn handle_client_read_loop(
                                     let mut s = seq.lock().await;
                                     build_response_frame(&data[..n], 7, &mut s)
                                 };
-                                queue.lock().await.extend_from_slice(&con);
+                                bounded_extend(&queue, &con).await;
                                 if let Some(ref lc) = log_collector {
                                     lc.try_add(LogEntry::new(
                                         Direction::Tx, FrameLabel::CounterInterrogation,
@@ -2056,7 +2056,7 @@ async fn handle_client_read_loop(
                                 let ack_cot = if is_activation { 7u8 } else { 45 | 0x40 };
                                 let ack = { let mut s = seq.lock().await; build_response_frame(&data[..n], ack_cot, &mut s)
                                 };
-                                queue.lock().await.extend_from_slice(&ack);
+                                bounded_extend(&queue, &ack).await;
                                 if let Some(ref lc) = log_collector {
                                     lc.try_add(LogEntry::new(
                                         Direction::Tx,
@@ -2076,7 +2076,7 @@ async fn handle_client_read_loop(
                                 let ack = {
                                     let mut s = seq.lock().await;
                                     build_response_frame(&data[..n], 44 | 0x40, &mut s) };
-                        queue.lock().await.extend_from_slice(&ack);
+                        bounded_extend(&queue, &ack).await;
                         if let Some(ref lc) = log_collector {
                             lc.try_add(LogEntry::new(
                                 Direction::Tx, FrameLabel::ClockSync,
@@ -2093,8 +2093,7 @@ async fn handle_client_read_loop(
                                     &stations, &ops_snapshot, &seq, &mut select_state,
                                 ).await;
                                 if !outcome.replies.is_empty() {
-                                    let mut q = queue.lock().await;
-                                    for f in &outcome.replies { q.extend_from_slice(f); }
+                                    for f in &outcome.replies { bounded_extend(&queue, f).await; }
                                 }
                                 if let Some(ref lc) = log_collector {
                                     for e in outcome.log_entries { lc.try_add(e); }
@@ -2129,7 +2128,7 @@ async fn handle_client_read_loop(
                         // 丢弃——静默会让主站 t1 超时(issue #28 主站侧 NG/超时来源之一)。
                         if ops_snapshot.answer_commands {
                             let ack = { let mut s = seq.lock().await; build_response_frame(&data[..n], 44 | 0x40, &mut s) };
-                            queue.lock().await.extend_from_slice(&ack);
+                            bounded_extend(&queue, &ack).await;
                         }
                         if let Some(ref lc) = log_collector {
                             lc.try_add(LogEntry::new(
@@ -2933,7 +2932,7 @@ async fn encode_segment_and_enqueue(
                 encode_points_grouped(&refs, cot, layout, ca, &mut *s, timestamped)
             };
             if let Some(frame) = frame_opt {
-                queue.lock().await.extend_from_slice(&frame);
+                bounded_extend(queue, &frame).await;
                 frames_emitted += 1;
                 i += chunk_size;
                 packed = true;
@@ -2951,7 +2950,7 @@ async fn encode_segment_and_enqueue(
                     if timestamped { Some(true) } else { Some(false) },
                 )
             };
-            queue.lock().await.extend_from_slice(&frame);
+            bounded_extend(queue, &frame).await;
             frames_emitted += 1;
             i += 1;
         }
@@ -3031,7 +3030,7 @@ async fn run_interrogation(
         let mut s = seq.lock().await;
         build_response_frame(&act_term_frame_template, 10, &mut *s)
     };
-    queue.lock().await.extend_from_slice(&term);
+    bounded_extend(&queue, &term).await;
     if let Some(lc) = log_collector {
         let kind = match cot_data {
             20 => "GI",
