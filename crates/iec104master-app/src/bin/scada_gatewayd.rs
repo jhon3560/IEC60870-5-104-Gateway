@@ -508,6 +508,13 @@ fn router(scada: AppState, token: String, auth: Arc<AuthManager>, require_pwd_ch
             if !cm.config().enabled {
                 return fail("集群未启用,拒绝配置同步".into());
             }
+            // P1-17 复核: 「集群启用但令牌为空」时 decrypt_sync_payload 会明文直通
+            // (encrypt/decrypt 空令牌=原样透传)。启动时 main() 已自动禁用空令牌
+            // 集群,此处兜底拒绝运行时被 API 重新启用的边角,杜绝明文负载当合法
+            // 配置导入。
+            if cm.api_token().is_empty() {
+                return fail("集群已启用但未配置访问令牌(SCADA_GATEWAY_TOKEN),拒绝配置同步".into());
+            }
             let plain = match iec104master_app_lib::scada_cluster::decrypt_sync_payload(&body, &cm.api_token()) {
                 Ok(p) => p,
                 Err(e) => return fail(e),
