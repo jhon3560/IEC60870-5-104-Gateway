@@ -543,9 +543,15 @@ fn flush(
 // 行协议编码
 // ---------------------------------------------------------------------------
 
-/// 转义 measurement/tag key 与 tag value: 逗号、等号、空格。
+/// 转义 measurement/tag key 与 tag value: 逗号、等号、空格、换行、回车。
+/// P2-20: 换行/回车不转义会截断行协议并伪造后续数据行(注入);与 escape_field_str 对齐。
 fn escape_tag(s: &str) -> String {
-    s.replace('\\', "\\\\").replace(',', "\\,").replace('=', "\\=").replace(' ', "\\ ")
+    s.replace('\\', "\\\\")
+        .replace(',', "\\,")
+        .replace('=', "\\=")
+        .replace(' ', "\\ ")
+        .replace('\n', "\\\\n")
+        .replace('\r', "\\\\r")
 }
 
 /// 转义字符串字段值: 双引号、反斜杠与换行/回车(防拆行注入)。
@@ -691,6 +697,28 @@ mod tests {
         p.point_id = 7;
         let l = point_line("ST,1=2", &p, 1).unwrap();
         assert!(l.starts_with("scada_yc,station_id=ST\\,1\\=2,point_id=7,protocol=iec104"), "got {l}");
+    }
+
+    /// P2-20: tag 值含换行/回车必须转义(否则截断行协议、伪造后续数据行注入)。
+    /// 转义结果与 escape_field_str 一致: 换行/回车替换为 \\n/\\r 字面量。
+    #[test]
+    fn tag_escaping_newline_and_cr() {
+        assert_eq!(escape_tag("a\nb\rc"), "a\\\\nb\\\\rc", "换行/回车应转义为字面量");
+        assert_eq!(
+            escape_tag("线\r\n1,= "),
+            "线\\\\r\\\\n1\\,\\=\\ ",
+            "换行/回车按 escape_field_str 风格转义,逗号/等号/空格仍单反斜杠"
+        );
+        // 端到端: 含换行的点名/子站 ID 进入行协议后仍为单行。
+        let mut p = sample_point();
+        p.name = "有功\n注入行".into();
+        p.point_id = 9;
+        let l = point_line("RTU\r\n1", &p, 1752300000000).unwrap();
+        assert!(!l.contains('\n'), "行协议不得含裸换行: {l:?}");
+        assert!(!l.contains('\r'), "行协议不得含裸回车: {l:?}");
+        assert_eq!(l.lines().count(), 1, "必须保持单行行协议");
+        assert!(l.starts_with("scada_yc,station_id=RTU\\\\r\\\\n1,point_id=9"), "got {l}");
+        assert!(l.contains("name=有功\\\\n注入行"), "got {l}");
     }
 
     /// 行协议 tag 转义: 中文点名含逗号/空格,protocol/link_id/name/unit 均作 tag 转义。
