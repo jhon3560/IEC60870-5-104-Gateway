@@ -428,6 +428,9 @@ pub struct ProtocolState {
     /// True once the peer has sent M_EI_NA_1 (End of Initialization, COT=4).
     /// 收到前从站过程数据可能不完整(IV),网关可据此决定首次总召时机。
     pub initialized: bool,
+    /// P2-12: 收到 N(S) 前向跳号(丢帧)累计数。跳号帧仍被接受(兼容非标从站),
+    /// 但计数+告警让丢失可见、可上报;每连接重置(connect 时重建 ProtocolState)。
+    pub dropped_frames: u64,
     pub t1: std::time::Duration,
     pub t2: std::time::Duration,
     pub t3: std::time::Duration,
@@ -447,6 +450,7 @@ impl ProtocolState {
             test_pending_deadline: None,
             startdt_acked: false,
             initialized: false,
+            dropped_frames: 0,
             t1, t2, t3, k, w,
         }
     }
@@ -1920,6 +1924,25 @@ fn process_received_frame<W: RawWrite>(
             let peer_rsn = u16::from_le_bytes([data[4], data[5]]) >> 1;
             freed_acks = drain_acked(&mut s.pending_acks, peer_rsn);
             // V(R) ← N(S)+1. Non-conformant slaves sometimes skip — accept anyway.
+            // P2-12: N(S) 跳号(丢帧)不再静默接受 —— 前向跳号递增 dropped_frames 并
+            // log::warn,仍保留接受以兼容跳号从站,但丢失可见、可上报。
+            if peer_ssn != s.rsn {
+                if seq_lt(s.rsn, peer_ssn) {
+                    // 前向跳号: 期望 V(R) 与收到 N(S) 之间确有帧被丢。
+                    let gap = peer_ssn.wrapping_sub(s.rsn) & 0x7FFF;
+                    s.dropped_frames = s.dropped_frames.saturating_add(gap as u64);
+                    log::warn!(
+                        "IEC104 N(S) 不连续: 期望 {} 收到 {} (跳过 {} 帧),累计 dropped_frames={}",
+                        s.rsn, peer_ssn, gap, s.dropped_frames
+                    );
+                } else {
+                    // 早于期望的 N(S)(重连后从站重发/复位序号): 不计数,仅提示。
+                    log::warn!(
+                        "IEC104 收到早于 V(R) 的 N(S)={}(期望 {}),按重传处理不计丢帧",
+                        peer_ssn, s.rsn
+                    );
+                }
+            }
             s.rsn = seq_inc(peer_ssn);
             // M_EI_NA_1(类型70,COT=4):从站初始化结束。记录后网关据此发起首次总召。
             if data[6] == 70 {
@@ -2748,6 +2771,77 @@ mod tests {
                 .map(|e| (format!("{:?}", e.direction), e.frame_label.name()))
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// P2-12: N(S) 跳号(丢帧)不再静默接受 —— 前向跳号递增 dropped_frames,
+    /// 连续/重传/回绕均不误计;跳号帧本身仍被接受(兼容非标从站)。
+    #[test]
+    fn rx_counts_ns_gaps_as_dropped_frames() {
+        struct VecWriter(Vec<u8>);
+        impl RawWrite for VecWriter {
+            fn write_raw(&mut self, frame: &[u8]) -> std::io::Result<()> {
+                self.0.extend_from_slice(frame);
+                Ok(())
+            }
+        }
+        // 构造完整 M_SP_NA_1 I 帧,控制字携带指定 N(S)(15 位,bit0=1 表 I 帧)。
+        let iframe_with_ssn = |ssn: u16| -> Vec<u8> {
+            let ctrl = ((ssn << 1) & 0x7FFE) as u16;
+            let c = ctrl.to_le_bytes();
+            let mut f = vec![
+                0x68, 0x00, c[0], c[1], 0x00, 0x00, // APCI: N(S) | RSN=0
+                1u8, 0x01, 0x14, 0x00, 1u8, 0x00, // M_SP_NA_1, VSQ=1, COT=20, CA=1
+                0x01, 0x00, 0x00, 0x00, // IOA=1, SIQ=OFF
+            ];
+            f[1] = (f.len() - 2) as u8;
+            f
+        };
+
+        let received: SharedReceivedData = Arc::new(RwLock::new(MasterReceivedData::new()));
+        let mut writer = VecWriter(Vec::new());
+        let protocol = Arc::new(std::sync::Mutex::new(ProtocolState::new(
+            std::time::Duration::from_secs(15),
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(20),
+            12,
+            8,
+        )));
+        let ack_notify = Arc::new(tokio::sync::Notify::new());
+        let (control_tx, _rx) = tokio::sync::broadcast::channel(8);
+        let configured_cas = Arc::new(std::sync::RwLock::new(Vec::<u16>::new()));
+        let layout = crate::layout::AsduLayout::default();
+        let mut recv = |f: &[u8]| {
+            process_received_frame(
+                f, &received, &None, &mut writer, &protocol,
+                &ack_notify, &control_tx, &None, &configured_cas, 0xFFFF, layout,
+            )
+        };
+        let dropped = || protocol.lock().unwrap().dropped_frames;
+
+        // 首帧 N(S)=0(与 V(R)=0 一致): 连续,不计数。
+        recv(&iframe_with_ssn(0));
+        assert_eq!(dropped(), 0, "连续帧不得计数");
+        // 跳到 N(S)=5: 中间 1..=4 共 4 帧被丢。
+        recv(&iframe_with_ssn(5));
+        assert_eq!(dropped(), 4, "跳号 1→5 应计 4 帧");
+        // 连续 N(S)=6: 不再累计。
+        recv(&iframe_with_ssn(6));
+        assert_eq!(dropped(), 4, "连续帧不得重复计数");
+        // 重传旧帧 N(S)=4(早于 V(R)=7): 不计丢帧,仅提示。
+        recv(&iframe_with_ssn(4));
+        assert_eq!(dropped(), 4, "重传/乱序帧不得计为丢帧");
+        // 序号回绕: V(R) 推进到 32766 附近后 32767→0 连续不误报。
+        {
+            let mut s = protocol.lock().unwrap();
+            s.rsn = 32766;
+        }
+        recv(&iframe_with_ssn(32767));
+        assert_eq!(dropped(), 4, "回绕前最后帧连续");
+        recv(&iframe_with_ssn(0));
+        assert_eq!(dropped(), 4, "回绕后首帧连续");
+        // 回绕后跳号仍能检测: V(R)=1(已收 0),收到 3 → 跳过 1..=2 共 2 帧。
+        recv(&iframe_with_ssn(3));
+        assert_eq!(dropped(), 6, "回绕后跳号应计 2 帧");
     }
 
     #[test]
