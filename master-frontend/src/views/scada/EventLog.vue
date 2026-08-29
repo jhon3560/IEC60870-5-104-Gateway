@@ -81,9 +81,13 @@ function stationName(id: string) {
 }
 
 /// CSV 字段转义(R6-2): 含逗号/引号/换行的字段加引号包裹,内部引号翻倍。
+/// P1-20: 以公式注入前缀(= + - @ TAB CR)开头的单元格前置单引号,防 Excel 按公式执行。
 function csvEscape(v: unknown): string {
   const s = v === null || v === undefined ? '' : String(v)
-  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+  const dangerous = /^[=+\-@\t\r]/.test(s)
+  if (/[",\n\r]/.test(s)) return `"${dangerous ? "'" : ''}${s.replace(/"/g, '""')}"`
+  if (dangerous) return `'${s}`
+  return s
 }
 
 /// 导出当前已加载记录为 CSV(R6-2): 前端 Blob + a.download,加 BOM 便于 Excel 中文。

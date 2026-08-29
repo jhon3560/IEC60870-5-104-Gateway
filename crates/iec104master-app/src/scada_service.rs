@@ -1002,9 +1002,21 @@ pub fn parse_frame_hex(hex: &str) -> Result<iec104sim_core::decode::ParsedFrame,
 }
 
 /// CSV 字段转义(含逗号/引号/换行时加引号)。
+/// P1-20: 以公式注入前缀(= + - @ TAB CR)开头的单元格前置单引号,
+/// 防止导出后被 Excel 按公式执行。
 fn csv_escape(s: &str) -> String {
+    let dangerous = s
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'));
     if s.contains(',') || s.contains('"') || s.contains('\n') {
-        format!("\"{}\"", s.replace('"', "\"\""))
+        format!(
+            "\"{}{}\"",
+            if dangerous { "'" } else { "" },
+            s.replace('"', "\"\"")
+        )
+    } else if dangerous {
+        format!("'{}", s)
     } else {
         s.to_string()
     }
@@ -1308,8 +1320,7 @@ mod csv_import_tests {
     /// P1-16: 批量创建/CSV 导入条数超过上限直接拒绝,不触碰 DB(覆盖模式
     /// 下绝不会先清后导超限数据导致点表被清空后失败)。
     #[test]
-    fn bulk_import_rejects_over_limit() {
-        let db = Arc::new(Database::open_in_memory().unwrap());
+    fn bulk_import_rejects_over_limit() {        let db = Arc::new(Database::open_in_memory().unwrap());
         let scada = ScadaState::new(db);
         scada.db.create_group("g", None).unwrap();
         scada.db.create_station(1, "RTU1", "站").unwrap();
@@ -1351,6 +1362,25 @@ mod csv_import_tests {
             0,
             "超限 CSV 不得清空/写入点表"
         );
+    }
+
+    /// P1-20: 导出 CSV 的公式注入前缀(= + - @ TAB CR)被前置单引号中和。
+    #[test]
+    fn csv_escape_neutralizes_formula_injection() {
+        for (input, expected) in [
+            ("正常名称", "正常名称"),
+            ("=SUM(A1)", "'=SUM(A1)"),
+            ("+2+3", "'+2+3"),
+            ("-1+2", "'-1+2"),
+            ("@SUM(B2)", "'@SUM(B2)"),
+            ("\tINDIRECT(...)", "'\tINDIRECT(...)"),
+            ("\rEVIL", "'\rEVIL"),
+            ("a,b", "\"a,b\""),
+            ("=A1,B", "\"'=A1,B\""),
+            ("\"x\"", "\"\"\"x\"\"\""),
+        ] {
+            assert_eq!(csv_escape(input), expected, "输入: {input:?}");
+        }
     }
 }
 

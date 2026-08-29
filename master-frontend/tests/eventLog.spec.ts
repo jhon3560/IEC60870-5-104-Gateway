@@ -115,4 +115,39 @@ describe('EventLog 导出 CSV (R6-2)', () => {
     const btn = wrapper.findAll('button').find((b) => b.text() === '导出 CSV')
     expect(btn?.attributes('disabled')).toBeDefined()
   })
+
+  it('P1-20: 公式注入前缀(= + - @)的单元格导出时前置单引号,防 Excel 公式执行', async () => {
+    mocks.querySoe.mockResolvedValueOnce([
+      {
+        id: 9,
+        ts: '2026-08-20T11:00:00+08:00',
+        stationId: 'S1',
+        pointId: 101,
+        category: 'YX',
+        targetName: '=HYPERLINK("http://evil")',
+        oldValue: '+2+3',
+        newValue: '@SUM(A1)',
+        quality: 'OK',
+        sourceLink: 'L1',
+      },
+    ])
+    let captured: Blob | null = null
+    const createObjectURL = vi.fn((b: Blob) => {
+      captured = b
+      return 'blob:mock'
+    })
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() })
+
+    const wrapper = mount(EventLog)
+    await flushPromises()
+    await wrapper.findAll('button').find((b) => b.text() === '导出 CSV')!.trigger('click')
+
+    const buf = new Uint8Array(await captured!.arrayBuffer())
+    const text = new TextDecoder('utf-8', { ignoreBOM: true }).decode(buf)
+    // 含引号字段 → 整体引号包裹,内部引号翻倍,单引号前缀在包裹内。
+    expect(text).toContain(`"'=HYPERLINK(""http://evil"")"`)
+    expect(text).toContain(`'+2+3`)
+    expect(text).toContain(`'@SUM(A1)`)
+    expect(text).not.toContain(',=HYPERLINK')
+  })
 })
