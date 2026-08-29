@@ -1,174 +1,89 @@
-# pi agent 编码任务 · P1 严重缺陷修复(第 3 批: 安全+前端+工程化 16 项 P1-15..P1-30)
+# pi agent 编码任务 · P2 高价值项修复(第 4 批: 协议正确性 + 安全加固 6 项)
 
-> 背景: workbuddy 审计(AUDIT-2026-08-29.md)的 P1 层已被 dsh 逐行核实全部属实。
-> 本批修复剩余 P1(P1-15..P1-30)。P1-17 已在 P1-13 批次修复,本批仅复核。
-> 不破坏 104/102/Modbus/OPCUA/MQTT/存储。完成后填「pi 修复记录」并把 REVIEW_LOOP.md 顶部 # STATUS 改为 WAITING_REVIEW。
+> 背景: workbuddy 审计(AUDIT-2026-08-29.md)的 P2 层已抽样核实:多数属实,少数因重构过期(如 P2-15/16 iec102 已 15 位)。
+> 本批只修 6 项高价值 P2(数据正确性 + 安全),其余 P2 性能/UX/国际化/响应式属迭代 backlog,本批不做。
+> 不破坏 104/102/Modbus/OPCUA/MQTT/存储及前三批 P0/P1 修复。完成后填「pi 修复记录」并把 REVIEW_LOOP.md 顶部 # STATUS 改为 WAITING_REVIEW。
 > 版本: 2026-08-29
 
 ---
 
 ## 通用要求(硬性)
 
-- 每项(或紧密相关一组)一个独立提交,中文 commit,格式 `fix(scope): 简述(动机/影响)`。
-- 修复后本地跑: `cargo test --workspace` 与 `cd master-frontend && npx vue-tsc -b && npm test`,记录结果。
-- 不得改动本任务书未提及的模块;不得触碰时序库存储模式;不得破坏前两批 P0/P1-1..14 的修复。
+- 每项一个独立提交,中文 commit,格式 fix(scope): 简述(动机/影响)。
+- 修复后跑: cargo test --workspace 与 cd master-frontend && npx vue-tsc -b && npm test,记录结果。
+- 不得改动任务书外模块;不得触碰时序库存储模式。
 
 ---
 
-## P1-15 无 HTTPS 支持、无安全响应头 (fix(security))
+## P2-12 主站收包无 N(S) 连续性校验,丢帧被无条件接受 (fix(core))
 
-- 文件: crates/iec104master-app/src/bin/scada_gatewayd.rs(router 层)
-- 问题: 全仓无 Strict-Transport-Security / X-Frame-Options / X-Content-Type-Options / Content-Security-Policy;CORS 允许本机任意端口 + allow_credentials;CORS 缺失。
-- 修复: 在 router 挂一个全局 `SetResponseHeaderLayer`(或等价中间件):
-  - `X-Content-Type-Options: nosniff`
-  - `X-Frame-Options: DENY`(或 SAMEORIGIN,视前端是否需要 iframe 嵌套)
-  - `Referrer-Policy: no-referrer`
-  - Cookie 加 `Secure`(仅当 HTTPS 场景;保守可仅加同源相关头)
-  注意: 本项目默认 HTTP 明文(局域网),不强制 HSTS;但至少补 nosniff/frame 防点击劫持。
-- 测试: 现有 REST 用例保持通过;补一条响应头存在的断言(如可行)。
+- 文件: crates/iec104sim-core/src/master.rs(约 1915-1925,现注释 Non-conformant slaves sometimes skip — accept anyway)
+- 问题: 主站收到 N(S) 跳号(丢帧)时无条件接受,无计数无告警,静默丢数据。
+- 修复: 检测 N(S) 不连续时递增 dropped_frames 计数器(放 ProtocolState 或可观测字段)并 log::warn;保留接受(兼容跳号从站),但让丢失可见、可上报。
+- 测试: 补跳号帧触发 dropped_frames 计数的用例。
 
-## P1-16 无请求体大小限制 (fix(security))
+## P2-14 对时帧手搓 CP56 缺星期字段 (fix(core))
 
-- 文件: crates/iec104master-app/src/bin/scada_gatewayd.rs(router)
-- 问题: 全仓无 DefaultBodyLimit,CSV 导入/批量加点无条数上限。
-- 修复: 全局 `.layer(DefaultBodyLimit::max(8 * 1024 * 1024))`(CSV 放宽);`bulk_create_points` 与 `import_points_csv` 加显式条数上限(如 100_000,与文档一致)。
-- 测试: 现有导入用例保持通过。
+- 文件: crates/iec104sim-core/src/master.rs:2410-2424(build_clock_sync_command)
+- 问题: 手搓 CP56 只写 [ms,min,hour,day,month,year],day 字节高 3 位(DOW)恒 0,严格校验 DOW 的从站会拒收;且用 format!().parse() 取时分秒(5 次堆分配)。
+- 修复: 复用 crate::asdu_encode::encode_cp56time2a(now, iv=false)(已含 DOW + 正确位布局)替换手搓;若签名不符则调整调用。
+- 测试: 现有 clock_sync 用例保持通过;补 DOW 位非 0 断言(如可行)。
 
-## P1-17 config-sync 明文覆盖 (复核)
+## P2-20 Influx tag 转义未处理换行/回车 (fix(influx))
 
-- 已在 P1-13 批次(commit 1fa283b)修复: 集群未启用直接拒绝、解密失败返回 Err。本批仅复核无残余(若发现"集群启用但令牌为空仍明文直通"的边角,补一条拒绝)。
+- 文件: crates/iec104master-app/src/scada_influx.rs:448-450(escape_tag)
+- 问题: escape_tag 只转义反斜杠/逗号/等号/空格,不转义换行/回车,含换行的 tag 值会截断行协议、伪造后续数据行(注入)。
+- 修复: escape_tag 补转义换行和回车(与 escape_field_str 一致)。
+- 测试: 补含换行 tag 值被转义的用例。
 
-## P1-18 config-dump 明文返回含 InfluxDB 口令 (fix(security))
+## P2-36 WS 无连接数上限、无消息大小上限 (fix(gateway))
 
-- 文件: crates/iec104master-app/src/bin/scada_gatewayd.rs:469-489 + scada_db.rs 相关
-- 问题: `/api/cluster/config-dump` 返回完整配置,含 InfluxDB password 明文;集群未启用时加密形同虚设。
-- 修复: dump 中对 `password`/`token` 字段脱敏(如置空或 "***");集群未启用时该端点返回 404/403。
-- 测试: 补 dump 不含明文口令的断言。
+- 文件: crates/iec104master-app/src/bin/scada_gatewayd.rs(ws_handler)
+- 问题: WS 无 max_connections/max_message_size/max_frame_size/max_send_queue,单客户端可撑爆内存。
+- 修复: 用 axum WebSocketUpgrade 配置 max_message_size/max_frame_size/max_send_queue(如 8MB/64KB/4096);连接数上限用 Arc<Semaphore> 或原子计数(如 128),超限拒绝握手。
+- 测试: 现有 WS 相关用例保持通过。
 
-## P1-19 SSRF 原语 (fix(security))
+## P2-37 ServeDir 无 dotfile/后缀黑名单 (fix(gateway))
 
-- 文件: crates/iec104master-app/src/scada_mqtt.rs:205-209、scada_service.rs:695-697、scada_influx.rs validate
-- 问题: `/api/influx/test`、`/api/mqtt/test`、链路目标地址可让网关向生产网任意 IP:port 发起连接(内网探测)。
-- 修复: 对 host 做内网/RFC1918/link-local/回环段拒绝(除非显式允许内网部署的开关);至少对 test 端点做目标 IP 校验并拒绝非预期地址。
-- 注意: 本项目本身是内网网关,阻断需保守——建议只对"明显不合理的地址"(如 metadata 169.254.169.254、0.0.0.0、回环)拒绝,并保留局域网直连。
-- 测试: 现有 test 端点用例保持通过。
+- 文件: crates/iec104master-app/src/bin/scada_gatewayd.rs(static ServeDir)
+- 问题: 静态根误配(默认回落到源码树)时会提供 .git/config、.rs、.db 等敏感文件。
+- 修复: 静态服务加 dotfile 拒绝 + 仅允许已知前端后缀(html/js/css/woff/png/svg/ico/json 等);或 ServeDir 加 not_found_service 配合白名单过滤中间件。
+- 测试: 现有静态/前端用例保持通过。
 
-## P1-20 CSV 导出无公式注入防护 (fix(security))
+## P2-38 账号锁定可用于 DoS,失败表无界 (fix(security))
 
-- 文件: crates/iec104master-app/src/scada_service.rs:952-958(`csv_escape`)、EventLog.vue 导出
-- 问题: 以 `= + - @` 开头的单元格导出后被 Excel 按公式执行。
-- 修复: `csv_escape` 对以 `= + - @ TAB CR` 开头的单元格前置单引号 `'`。
-- 测试: 补公式注入前缀被转义的用例。
-
-## P1-21 SOE 查询参数 camelCase vs snake_case (fix(api))
-
-- 文件: crates/iec104master-app/src/bin/scada_gatewayd.rs:72-77(`SoeQuery`)
-- 问题: 后端 `SoeQuery` 无 `#[serde(rename_all = "camelCase")]`,前端 stationId/beforeId/limit 被忽略 → 子站过滤失效 + loadMore 无限重复。
-- 修复: `SoeQuery` 加 `#[serde(rename_all = "camelCase")]`。
-- 测试: 补 SoeQuery camelCase 解析用例(如可行);现有 SOE 用例保持通过。
-
-## P1-22 WS 重连定时器无法取消 (fix(ui))
-
-- 文件: master-frontend/src/api/scada.ts:130-134(`scheduleWsRetry`)
-- 问题: `setTimeout(ensureWs, delay)` 未保存 timer id,登出后仍无限重连风暴。
-- 修复: 保存 timer id;`disconnectEvents`/`setDaemon` 中 `clearTimeout`;401/1008 时停止重连;退避加 ±30% 抖动(可选)。
-- 测试: 现有 useScada/scada 用例保持通过。
-
-## P1-23 遥控缺 in-flight 保护 (fix(ui))
-
-- 文件: master-frontend/src/views/scada/DebugConsole.vue:320-355
-- 问题: 发送按钮无 `:disabled`,`await run(...)` 期间可再次点击再次确认 → 同一 IOA 连发多条遥控。
-- 修复: 加 `ctrlBusy` 状态锁按钮;activeLink 为空时禁用发送并提示。
-- 测试: 现有 debugConsole 用例保持通过。
-
-## P1-24 遥控对象纯手输,无点表联动 (fix(ui), 优先级较低)
-
-- 文件: master-frontend/src/views/scada/DebugConsole.vue:92-96
-- 问题: IOA/值纯手输,无测点名称回显,易误遥控。
-- 修复: 改为从点表选择测点并回显名称/当前值;默认值清空(可选,若点表联动成本高则本批可只做"回显名称提示")。
-- 测试: 现有用例保持通过。
-
-## P1-25 覆盖导入无二次确认 (fix(ui))
-
-- 文件: master-frontend/src/views/scada/ConfigManager.vue:524-539
-- 问题: replaceMode 勾上即先清后导,无确认;CSV 有误 0 条新增时点表已被清空。
-- 修复: replaceMode 为真时 `window.confirm`(显示将删除现有 N 个测点);导入前校验行数,0 行拒绝覆盖。
-- 测试: 现有用例保持通过。
-
-## P1-26 万级点表无虚拟滚动 (fix(ui), 优先级较低)
-
-- 文件: master-frontend/src/views/scada/ConfigManager.vue:94-115
-- 问题: 全量 `v-for` 渲染,万点卡死。
-- 修复: 复用 frontend/src/components/DataPointTable.vue 的 spacer-row 虚拟滚动方案(或提取到 shared-frontend)。若成本过高,本批可先加 `shallowRef` + 分页/虚拟化最小实现。
-- 测试: 现有 dataTableVirtualScroll 用例保持通过。
-
-## P1-27 CI 无 clippy/fmt/audit (fix(ci))
-
-- 文件: .github/workflows/test.yml
-- 问题: 只有 cargo test,无 clippy/fmt/audit/覆盖率。
-- 修复: 增加 `cargo clippy -- -D warnings`(先只告警不 -D 也行,避免存量告警阻塞)、`cargo fmt --check`、`cargo audit`(或 cargo-deny)步骤;加 rust-toolchain.toml 锁定。
-- 注意: 若存量代码 clippy 告警过多,先 `cargo clippy -- -A <存量告警>` 或仅跑 fmt --check + audit,避免 CI 全红。
-- 测试: 本地跑 cargo clippy/fmt 确认当前代码基线(记录告警数)。
-
-## P1-28 systemd 以 root 运行、无加固 (fix(deploy))
-
-- 文件: scripts/make_deploy_pkg.sh(约 53/84-103/65-68)
-- 问题: unit 无 User=、无 NoNewPrivileges/ProtectSystem/PrivateTmp;SVC_USER 死变量;升级不备份 DB。
-- 修复: unit 加 `User=scada` + `NoNewPrivileges=true` + `ProtectSystem=strict` + `PrivateTmp=true` + `ProtectHome=true`(按需)+ `ReadWritePaths=`;升级前备份 `data/scada.db` 并保留 `scada_gatewayd.prev`。
-- 测试: `bash -n` 语法检查脚本。
-
-## P1-29 依赖 idna 0.1.5(RUSTSEC-2024-0421) (fix(deps))
-
-- 文件: Cargo.lock(经 opcua 0.12.0 → url 1.7.2 → idna 0.1.5)
-- 问题: idna 0.1.x 受 RUSTSEC-2024-0421 影响。
-- 修复: 尝试 `cargo update -p idna` 或 `cargo update -p url --precise 2.5.8`;若受 opcua 0.12 约束无法升级,则记录残余风险(不要强行升级 opcua 破坏 OPC UA 集成),并确保 P1-27 的 cargo audit 能让该告警在 CI 可见。
-- 测试: `cargo build --workspace` 通过;记录 idna 版本变化。
-
-## P1-30 数据库迁移非事务化,v6→v7 不可重入 (fix(db))
-
-- 文件: crates/iec104master-app/src/scada_db.rs:198-359(迁移段)
-- 问题: execute_batch 不包事务;v6→v7 的 DROP TABLE points + ALTER RENAME 之间崩溃 → points 不存在且 user_version 仍 6,重跑 INSERT ... FROM points 报 no such table。
-- 修复: 每个版本段用 `conn.transaction()` 包裹(execute_batch 改 transaction.execute_batch);v6→v7 前先探测表存在性(与 v7→v8 的幂等模式一致)。
-- 测试: 现有迁移幂等测试(1225-1351)保持通过;补 v6→v7 幂等用例(如可行)。
+- 文件: crates/iec104master-app/src/scada_auth.rs(登录限速,约 106-116)
+- 问题: 计数达 5 次后正确密码也被拒(DoS);fails 键为 (ip, username),单 IP 用海量用户名可撑大该表。
+- 修复: 失败计数表设上限(如最多 4096 条,超限淘汰最旧);可选: 锁定窗口过期清理。
+- 测试: 现有登录限速用例保持通过;补 fails 表容量边界用例(如可行)。
 
 ---
 
 ## 完成标准
 
-1. `cargo test --workspace` 全绿;
-2. `cd master-frontend && npx vue-tsc -b && npm test` 全绿;
+1. cargo test --workspace 全绿;
+2. cd master-frontend && npx vue-tsc -b && npm test 全绿;
 3. 每项独立提交,中文 commit;
-4. 末尾填「pi 修复记录」并把 REVIEW_LOOP.md 顶部 `# STATUS` 改为 WAITING_REVIEW。
+4. 末尾填「pi 修复记录」并把 REVIEW_LOOP.md 顶部 # STATUS 改为 WAITING_REVIEW。
 
 ---
 
 ## pi 修复记录
 
-(待 pi 填写)
----
+> 本批 P2 高价值项 6 项(P2-12/14/20/36/37/38)全部修复,每项独立提交。
+> 验证: `cargo test --workspace` 31 套件全绿(含新增用例) + `cd master-frontend && npx vue-tsc -b` 0 错 + `npm test` 15 文件 81 用例全绿。
+> 未动任务书外模块;未触碰时序库存储模式;前三批 P0/P1 用例全部保持通过。
 
-## pi 修复记录(2026-08-29,pi/flash)
+| 项 | commit | 修复摘要 | 新增用例 | 结果 |
+|---|---|---|---|---|
+| P2-14 | `a0c2e08` | 对时帧 CP56 复用 `asdu_encode::encode_cp56time2a`(含 DOW+正确位布局),去掉 format!().parse() 5 次堆分配 | `build_clock_sync_cp56_has_dow_bits`(DOW∈[1,7]、IV=0、位域边界) | 通过 |
+| P2-12 | `d55fe01` | ProtocolState 增 `dropped_frames`;前向 N(S) 跳号按缺口计数并 log::warn,保留接受兼容跳号从站;重传/序号回绕不误计 | `rx_counts_ns_gaps_as_dropped_frames`(跳号/连续/重传/回绕) | 通过 |
+| P2-20 | `0d1b836` | `escape_tag` 补换行/回车转义(与 escape_field_str 一致),防行协议截断注入 | `tag_escaping_newline_and_cr`(含端到端单行断言) | 通过 |
+| P2-36 | `2b57f99` | WS 连接数上限 128(原子计数,超限 429 拒握手);WebSocketUpgrade 配 max_message_size 8MB / max_frame_size 64KB / max_write_buffer_size 1MB(axum 0.8 无 max_send_queue,以写缓冲上限等效背压) | `ws_connection_cap_rejects_when_full` | 通过 |
+| P2-37 | `f5f742a` | 静态服务加 `static_guard` 白名单中间件:dotfile 段与非前端后缀 404,SPA 无扩展名路由放行 | `static_guard_rejects_dotfiles_and_bad_extensions` | 通过 |
+| P2-38 | `bcee6f3` | 登录失败表容量封顶 4096 条,超限淘汰最旧键(锁定窗口沿用既有 gc 1h 清理) | `login_fail_table_bounded`(容量边界/最旧淘汰/最近保留) | 通过 |
 
-16 项全部处理完毕(逐项独立提交,中文 commit)。P1-17 为复核(补 1 处残留边角)。
-验证:`cargo test --workspace` 全绿(38 套件 0 失败)+ `cd master-frontend && npx vue-tsc -b` 0 错 + `npm test` 81/81 通过(15 文件)。
-
-| 项 | 结果 | commit |
-|---|---|---|
-| P1-15 安全响应头 | 挂 SetResponseHeaderLayer 全局三件套(nosniff/DENY/no-referrer);HTTP 局域网不强制 HSTS,Cookie 不追加 Secure(桌面壳跨源) | 7818b82 |
-| P1-16 请求体大小限制 | 全局 RequestBodyLimit 8MB;bulk_create_points / import_points_csv 显式 10 万条上限,超限拒绝不清库 | 0d1bf19 |
-| P1-17 config-sync 复核 | 复核发现残余:集群启用但令牌为空时 decrypt 明文直通(encrypt/decrypt 空令牌=原样透传,启动自动禁用可被运行时 API 重开绕过);config-sync 处理处补拒绝 | 7897ae0 |
-| P1-18 config-dump 口令泄露 | 集群未启用/无管理器/令牌为空 → 404;启用时 dump 中 influx_config 口令置空再 AES 加密返回(推送同步 broadcast_config 仍走 export_config 原样加密,不受影响) | 6e2465d |
-| P1-19 SSRF | 新增 reject_ssrf_host:拒绝未指定/广播/链路本地(含云元数据 169.254.169.254)/组播,主机名解析后逐 IP 校验防 DNS 重绑定;保留回环与局域网直连;接入 Influx/MQTT validate(test 与保存路径共用) | f4802b1 |
-| P1-20 CSV 公式注入 | 后端 csv_escape 与前端 EventLog 导出:以 = + - @ TAB CR 开头前置单引号 | 07e43d3 |
-| P1-21 SoeQuery camelCase | SoeQuery 补 #[serde(rename_all = "camelCase")],stationId/beforeId/limit 恢复生效 | aaee454 |
-| P1-22 WS 重连风暴 | 保存 timer id;disconnectEvents/setDaemon 清理并归零退避;close 1008 / 未 open 且无令牌(401 握手失败)停止重连;退避 ±30% 抖动 | f047e0d |
-| P1-23 遥控 in-flight | ctrlBusy 锁发送按钮(await 全程锁定+重复点击忽略);无活跃链路禁用发送并提示 | 69b6ed0 |
-| P1-24 遥控点表联动 | 按子站加载点表,IOA 输入回显名称/分类/单位(未配置告警),datalist 供选择 | 03b618a |
-| P1-25 覆盖导入确认 | replaceMode 时 window.confirm(显示将删除现有 N 个测点);导入前校验行数 0 行拒绝覆盖 | fbae37c |
-| P1-26 点表虚拟滚动 | 复用 DataTable spacer 方案:固定行高+可视区切片+translateY,表头吸顶,切站重置滚动位 | 8cfa9e6 |
-| P1-27 CI clippy/fmt/audit | clippy --cap-lints warn 只报不阻(存量 122 告警含 iec104sim-core never_loop deny,不在本批范围);fmt --check 报告不阻断(存量 1146 diff);独立 audit job(cargo-audit,已知告警可见不阻断);rust-toolchain.toml 锁定 stable+clippy/rustfmt | df167c0 |
-| P1-28 systemd 加固 | 系统级 User=scada 专用账号(自动建用户)+NoNewPrivileges+ProtectSystem=strict+ProtectHome+PrivateTmp+ReadWritePaths;用户级同加固(不含 ProtectHome);升级前备份 data/scada.db→.bak 并保留 scada_gatewayd.prev;bash -n 通过 | ea8c832 |
-| P1-29 idna 0.1.5 | 尝试升级:opcua 0.12.0 硬依赖 url 1.7.2(url 1.x 仅支持 idna 0.1.x),cargo update 无更新可用,url 2.5.8 与 opcua 不兼容(任务书禁止强升 opcua);残余风险记录,RUSTSEC-2024-0421 经 P1-27 的 cargo audit 在 CI 可见;无 Cargo.lock 改动 | — |
-| P1-30 迁移事务化 | 每个版本段包 conn.transaction();v2→v5 索引按表存在性创建;v6→v7 整体事务 + 先探测表存在性并兑底恢复历史残留(points_new→points,数据不丢);补 v6→v7 幂等用例 | 971fd6b |
-
-未改动模块:时序库存储模式(Influx1x/Victoria write/test 路径未动)、iec104sim-core、前两批 P0/P1-1..14 修复。
+验证输出摘录:
+- `cargo test --workspace`:31 套件全 ok;iec104sim-core lib 202 用例、iec104master-app lib 94 用例、scada_gatewayd bin 6 用例,0 failed。
+- `npx vue-tsc -b`:exit 0(0 错)。
+- `npm test`:15 文件 / 81 用例全绿。

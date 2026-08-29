@@ -41,7 +41,8 @@
 
 | 轮次 | 反馈文件 | 状态 | 结果 | 日期 |
 |---|---|---|---|---|
-| P1-安全前端 | PI_FIX_AGREEMENT.md | WAITING_PI | P1-15..P1-30(安全+前端+工程化)16 项交 pi(flash)修复 | 2026-08-29 |
+| P2-高价值 | PI_FIX_AGREEMENT.md | WAITING_PI | P2-12/14/20/36/37/38(协议正确性+安全加固)6 项交 pi(flash)修复 | 2026-08-29 |
+| P1-安全前端修复 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 16 项全修复,关键 diff 复审通过(安全头/SSRF保守/脱敏不破坏同步/迁移事务化),workspace 全绿 + 前端 81 用例全绿 | 2026-08-29 |
 | P1-后端修复 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 14 项全修复,关键 diff 复审通过(TLS S帧/加解密fail-closed/归属校验/队列有界/Influx重试),workspace 全绿 | 2026-08-29 |
 | P0-修复 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 10 项 P0 全部修复,逐项 diff 复审通过,workspace 全绿 + vue-tsc 0 错 + 前端 73 用例全绿 | 2026-08-29 |
 | Storage-3+4 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 前端写入说明更新 + 完备文档(STORAGE_BACKEND_GUIDE 三层架构/格式spec/扩展指南/查询示例),389 后端+73 前端用例全绿 | 2026-08-28 |
@@ -79,8 +80,6 @@
 
 # STATUS: WAITING_REVIEW
 
-P1 安全+前端+工程化 16 项(P1-15..P1-30,其中 P1-17 为复核)已由 pi 全部处理完毕(逐项独立提交,中文 commit),
-见 docs/PI_FIX_AGREEMENT.md 末尾「pi 修复记录」。
-`cargo test --workspace` 全绿(38 套件 0 失败)+ 前端 `vue-tsc -b` 0 错 + `npm test` 81/81 通过,待 dsh 逐项复审。
-
-验收: `cargo test --workspace` 全绿 + `cd master-frontend && npx vue-tsc -b && npm test` 全绿。
+P0(10)+ P1(30)已修复并通过 dsh 复审。
+本轮 pi 已修复 P2 高价值项 6 项(P2-12/14/20/36/37/38),每项独立中文 commit,
+记录见 docs/PI_FIX_AGREEMENT.md「pi 修复记录」;workspace 全绿 + 前端全绿,交接 dsh 人工复审。
