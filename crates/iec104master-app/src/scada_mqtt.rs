@@ -80,6 +80,8 @@ impl MqttConfig {
         if self.host.trim().is_empty() {
             return Err("broker 地址不能为空".into());
         }
+        // P1-19: SSRF 目标校验 —— 拦截明显不合理的连接目标(见 reject_ssrf_host)。
+        crate::scada_influx::reject_ssrf_host(&self.host)?;
         if self.port == 0 {
             return Err("broker 端口不能为 0".into());
         }
@@ -416,6 +418,11 @@ mod tests {
         c.port = 0;
         assert!(c.validate().is_err());
         c.port = 1883;
+        // P1-19: broker 地址同样过 SSRF 校验(云元数据等拒绝)。
+        c.host = "169.254.169.254".into();
+        assert!(c.validate().is_err(), "元数据地址不应通过校验");
+        c.host = "192.168.1.50".into();
+        assert!(c.validate().is_ok(), "局域网地址应通过校验");
         c.topic_prefix = "".into();
         assert!(c.validate().is_err());
     }

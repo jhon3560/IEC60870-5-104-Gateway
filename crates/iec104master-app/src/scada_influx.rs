@@ -91,6 +91,12 @@ impl InfluxConfig {
         if self.database.trim().is_empty() {
             return Err("数据库名不能为空".into());
         }
+        // P1-19: SSRF 目标校验 —— 拦截明显不合理的连接目标(见 reject_ssrf_host)。
+        let host = url
+            .split_once("://")
+            .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(rest))
+            .unwrap_or(url);
+        reject_ssrf_host(host)?;
         Ok(())
     }
 
@@ -106,6 +112,67 @@ impl InfluxConfig {
             ))
         }
     }
+}
+
+/// P1-19: SSRF 目标校验 —— 拒绝「明显不合理」的连接目标地址。
+/// 本项目是内网采集网关,局域网直连(RFC1918/回环/公网)必须保留;
+/// 仅拦截连过去毫无意义或专用于云元数据探测的地址:
+///   - 0.0.0.0 / ::(未指定)与 255.255.255.255(广播)
+///   - 169.254.0.0/16(链路本地,含云元数据 169.254.169.254)
+///   - fe80::/10(IPv6 链路本地)
+///   - 组播 224.0.0.0/4 与 ff00::/8
+/// 主机名会先解析,任一解析结果命中黑名单即拒绝(防 DNS 重绑定绕过)。
+/// 供 test 端点与配置校验共用: /api/influx/test、/api/mqtt/test 及
+/// InfluxConfig::validate / MqttConfig::validate。
+pub(crate) fn reject_ssrf_host(host: &str) -> Result<(), String> {
+    let h = host.trim();
+    if h.is_empty() {
+        return Err("目标地址不能为空".into());
+    }
+    let is_blocked = |ip: std::net::IpAddr| match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_unspecified() || v4.is_broadcast() || v4.is_link_local() || v4.is_multicast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_unspecified() || v6.is_unicast_link_local() || v6.is_multicast()
+        }
+    };
+    let check = |s: &str| -> Result<(), String> {
+        match s.parse::<std::net::IpAddr>() {
+            Ok(ip) if is_blocked(ip) => Err(format!(
+                "目标地址 {s} 属于不允许连接的地址段(未指定/广播/链路本地/组播)"
+            )),
+            Ok(_) => Ok(()),
+            Err(_) => Err(format!("非 IP 字面量: {s}")),
+        }
+    };
+    // 先整体当 IP 解析(含裸 IPv6 字面量 ::1 / fe80::1)。
+    if h.parse::<std::net::IpAddr>().is_ok() {
+        return check(h);
+    }
+    // 再剥 IPv6 括号与端口: [::1]:8086 → ::1;1.2.3.4:5678 → 1.2.3.4。
+    let bare = if let Some(rest) = h.strip_prefix('[') {
+        rest.split_once(']').map(|(a, _)| a).unwrap_or(rest)
+    } else {
+        match h.rsplit_once(':') {
+            Some((left, port)) if port.parse::<u16>().is_ok() => left,
+            _ => h,
+        }
+    };
+    if bare.parse::<std::net::IpAddr>().is_ok() {
+        return check(bare);
+    }
+    // 主机名: 解析后逐 IP 校验。解析失败按不可达处理,给出清晰错误。
+    use std::net::ToSocketAddrs;
+    let addrs = (bare, 0u16)
+        .to_socket_addrs()
+        .map_err(|e| format!("目标主机名解析失败: {e}"))?;
+    for addr in addrs {
+        if is_blocked(addr.ip()) {
+            return Err(format!("目标主机 {bare} 解析到不允许连接的地址 {addr}"));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -707,6 +774,48 @@ mod tests {
         c.url = "http://127.0.0.1:8086".into();
         c.database = "".into();
         assert!(c.validate().is_err());
+    }
+
+    /// P1-19: SSRF 目标校验 —— 拦截云元数据/未指定/链路本地/组播,放行局域网。
+    #[test]
+    fn reject_ssrf_host_blocks_cloud_metadata_and_bogus() {
+        for bad in [
+            "169.254.169.254",   // 云元数据
+            "0.0.0.0",           // 未指定
+            "169.254.0.1",       // 链路本地
+            "224.0.0.1",         // 组播
+            "255.255.255.255",   // 广播
+            "[::]",              // IPv6 未指定
+            "[fe80::1]",         // IPv6 链路本地
+        ] {
+            assert!(reject_ssrf_host(bad).is_err(), "{bad} 应被拒绝");
+        }
+        // 内网直连必须保留(本项目是内网采集网关)。
+        for ok in [
+            "127.0.0.1",
+            "::1",
+            "10.0.0.5",
+            "192.168.1.10",
+            "172.16.0.8",
+            "localhost",
+            "localhost:1883",
+            "[::1]:8086",
+        ] {
+            assert!(reject_ssrf_host(ok).is_ok(), "{ok} 应放行");
+        }
+        assert!(reject_ssrf_host("").is_err(), "空地址应拒绝");
+        // 无法解析的主机名按不可达处理(fail-closed: 无法校验则不连)。
+        assert!(reject_ssrf_host("no-such-host.invalid").is_err(), "不可解析主机名应拒绝");
+    }
+
+    /// P1-19: InfluxConfig::validate 透传 SSRF 校验(配置保存与 test 端点共用)。
+    #[test]
+    fn config_validation_rejects_metadata_url() {
+        let mut c = InfluxConfig::default();
+        c.url = "http://169.254.169.254:8086".into();
+        assert!(c.validate().is_err(), "元数据地址不应通过校验");
+        c.url = "http://10.0.0.5:8086".into();
+        assert!(c.validate().is_ok(), "局域网地址应通过校验");
     }
 
     /// 端到端: 本地起一个假 HTTP 服务,验证 sink 批量写入的行协议与
