@@ -62,6 +62,8 @@ if (commandType.value === 'bitstring' && controlMode.value !== 'execute') {
 const errorMsg = ref('')
 const sending = ref(false)
 const lastResult = ref<ControlResult | null>(null)
+// P0-9: 遥控下发前二次确认弹窗(显示 CA/IOA/命令类型/值/控制模式)。
+const showConfirm = ref(false)
 
 // Advanced parameters (intentionally not persisted — these are per-send
 // tweaks the user usually wants to set deliberately each time)
@@ -162,6 +164,25 @@ const qualifierHint = computed(() => {
 
 const isBitstring = computed(() => commandType.value === 'bitstring')
 
+// P0-9 确认弹窗展示用标签。
+const commandTypeLabel = computed(
+  () => commandTypes.value.find((c) => c.value === commandType.value)?.label ?? commandType.value,
+)
+const controlModeLabel = computed(() => {
+  switch (controlMode.value) {
+    case 'select': return t('control.modeSelect')
+    case 'sbo': return t('control.modeSbo')
+    default: return t('control.modeExecute')
+  }
+})
+const displayValue = computed(() => {
+  if (isBitstring.value) {
+    const hex = ((bitstringValue.value >>> 0).toString(16).toUpperCase().padStart(8, '0'))
+    return `${currentValueStr.value} (0x${hex})`
+  }
+  return currentValueStr.value
+})
+
 const commandTypes = computed<{ value: CommandType; label: string }[]>(() => [
   { value: 'single', label: t('control.cmdSingle') },
   { value: 'double', label: t('control.cmdDouble') },
@@ -172,8 +193,17 @@ const commandTypes = computed<{ value: CommandType; label: string }[]>(() => [
   { value: 'bitstring', label: t('control.cmdBitstring') },
 ])
 
-async function send() {
+// P0-9: 点击「发送」仅弹出二次确认(不直接 invoke),确认后才真正下发。
+function requestSend() {
   if (!props.connectionId) return
+  errorMsg.value = ''
+  showConfirm.value = true
+}
+
+async function confirmSend() {
+  // 防重复触发(回车同时命中按钮原生 click 与 backdrop keydown 时只发一次)。
+  if (!props.connectionId || !showConfirm.value) return
+  showConfirm.value = false
   errorMsg.value = ''
   sending.value = true
   lastResult.value = null
@@ -210,9 +240,19 @@ async function send() {
 
 function handleKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape') {
+    // 确认弹窗打开时 Escape 只关确认层,不关主对话框。
+    if (showConfirm.value) {
+      showConfirm.value = false
+      return
+    }
     emit('close')
   } else if (e.key === 'Enter') {
-    send()
+    // P0-9: 回车不再直接下发;确认弹窗打开时回车=确认,否则=打开确认弹窗。
+    if (showConfirm.value) {
+      confirmSend()
+    } else {
+      requestSend()
+    }
   }
 }
 
@@ -392,13 +432,38 @@ const caSelectValue = computed<number>({
         </div>
         <div class="modal-footer">
           <button class="btn btn-secondary" @click="emit('close')">{{ t('common.close') }}</button>
-          <button class="btn btn-primary" :disabled="sending" @click="send">
+          <button class="btn btn-primary" :disabled="sending" @click="requestSend">
             {{ sending ? t('control.sending') : t('control.send') }}
           </button>
         </div>
       </div>
     </div>
     </Transition>
+    <!-- P0-9: 二次确认弹窗。确认后才真正 invoke 遥控命令;取消/关闭不发送。 -->
+    <div
+      v-if="showConfirm"
+      class="confirm-backdrop"
+      @mousedown.self="showConfirm = false"
+      @keydown.esc="showConfirm = false"
+    >
+      <div class="confirm-box" role="dialog" aria-modal="true">
+        <div class="modal-title">{{ t('control.confirmTitle') }}</div>
+        <div class="confirm-hint">{{ t('control.confirmHint') }}</div>
+        <div class="confirm-detail">
+          <div class="confirm-row"><span>{{ t('control.targetCa') }}</span><b>CA {{ ca }}</b></div>
+          <div class="confirm-row"><span>{{ t('control.ioa') }}</span><b>{{ ioa }}</b></div>
+          <div class="confirm-row"><span>{{ t('control.commandType') }}</span><b>{{ commandTypeLabel }}</b></div>
+          <div class="confirm-row"><span>{{ t('control.valueLabel') }}</span><b class="confirm-value">{{ displayValue }}</b></div>
+          <div class="confirm-row"><span>{{ t('control.controlMode') }}</span><b>{{ controlModeLabel }}</b></div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-secondary" @click="showConfirm = false">{{ t('common.cancel') }}</button>
+          <button class="btn btn-primary" :disabled="sending" autofocus @click="confirmSend">
+            {{ sending ? t('control.sending') : t('control.confirmOk') }}
+          </button>
+        </div>
+      </div>
+    </div>
   </Teleport>
 </template>
 
@@ -666,5 +731,66 @@ const caSelectValue = computed<number>({
 
 .btn-secondary:hover {
   background: var(--c-surface2);
+}
+
+/* P0-9: 二次确认弹窗 */
+.confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1001;
+}
+
+.confirm-box {
+  background: var(--c-base);
+  border: 1px solid var(--c-surface1);
+  border-radius: 8px;
+  padding: 20px;
+  min-width: 380px;
+  max-width: 90vw;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6);
+}
+
+.confirm-hint {
+  font-size: 12px;
+  color: var(--c-overlay0);
+  margin-bottom: 12px;
+}
+
+.confirm-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border: 1px solid var(--c-surface0);
+  border-radius: 4px;
+  padding: 10px 12px;
+  margin-bottom: 4px;
+}
+
+.confirm-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  font-size: 12px;
+}
+
+.confirm-row span {
+  color: var(--c-overlay0);
+  flex-shrink: 0;
+}
+
+.confirm-row b {
+  color: var(--c-text);
+  font-family: var(--font-mono);
+  text-align: right;
+  word-break: break-all;
+}
+
+.confirm-value {
+  color: var(--c-red) !important;
 }
 </style>

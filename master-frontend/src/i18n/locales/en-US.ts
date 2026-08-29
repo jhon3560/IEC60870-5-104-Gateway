@@ -284,6 +284,9 @@ const dict: DictShape = {
     cot10: '10 - Activation Termination',
     sending: 'Sending...',
     send: 'Send',
+    confirmTitle: 'Confirm Control Command',
+    confirmHint: 'Review the command details before sending:',
+    confirmOk: 'Confirm & Send',
   },
   about: {
     whatsNew: 'What\'s New',

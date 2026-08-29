@@ -230,6 +230,9 @@ export type DictShape = {
     cot10: string
     sending: string
     send: string
+    confirmTitle: string
+    confirmHint: string
+    confirmOk: string
   }
   about: {
     whatsNew: string
@@ -576,6 +579,9 @@ const dict: DictShape = {
     cot10: '10 - 激活终止',
     sending: '发送中...',
     send: '发送',
+    confirmTitle: '确认遥控命令',
+    confirmHint: '请核对以下命令信息,确认无误后再下发:',
+    confirmOk: '确认下发',
   },
   about: {
     whatsNew: '本次更新',
