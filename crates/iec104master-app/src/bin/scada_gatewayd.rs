@@ -249,9 +249,28 @@ struct LoginReq {
 // ---------------------------------------------------------------------------
 // WS 广播
 // ---------------------------------------------------------------------------
-// ---------------------------------------------------------------------------
-// WS 广播
-// ---------------------------------------------------------------------------
+
+/// P2-36: WS 连接数上限(超限拒绝握手,防单客户端/批量连接撑爆内存)。
+const WS_MAX_CONNECTIONS: usize = 128;
+static WS_ACTIVE_CONNECTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 连接计数守卫: 建连时计数 +1,连接结束(Drop)时 -1。
+struct WsConnSlot;
+impl Drop for WsConnSlot {
+    fn drop(&mut self) {
+        WS_ACTIVE_CONNECTIONS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// 尝试占一个 WS 连接名额;满则拒绝(不占名额)。
+fn try_acquire_ws_slot() -> Option<WsConnSlot> {
+    if WS_ACTIVE_CONNECTIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= WS_MAX_CONNECTIONS {
+        WS_ACTIVE_CONNECTIONS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        None
+    } else {
+        Some(WsConnSlot)
+    }
+}
 
 async fn ws_handler(
     ws: WebSocketUpgrade,
@@ -259,14 +278,25 @@ async fn ws_handler(
     headers: axum::http::HeaderMap,
     uri: axum::http::Uri,
 ) -> Response {
+    // P2-36: 连接数上限 —— 超限拒绝握手(429)。
+    let Some(slot) = try_acquire_ws_slot() else {
+        log::warn!("WS 连接数已达上限({WS_MAX_CONNECTIONS}),拒绝新握手");
+        return (StatusCode::TOO_MANY_REQUESTS, "WS 连接数超限").into_response();
+    };
     // 握手时记录会话(机器令牌通道为 None,不参与会话失效)。
     // 桌面壳跨源不带 Cookie,经 ?token= 传会话票据。
     let token = scada.api_token();
     let session = session_from_request(&headers, &uri, &token);
-    ws.on_upgrade(move |socket| ws_loop(socket, scada, session))
+    // P2-36: 消息/帧/写缓冲上限 —— 单客户端无法用超大帧或停滞读取撑爆内存。
+    // axum 0.8 已移除 0.7 的 max_send_queue(消息数),等效约束为字节化
+    // max_write_buffer_size(出站背压,慢客户端不再无界堆积)。
+    ws.max_message_size(8 * 1024 * 1024)      // 入站单消息 8MB
+        .max_frame_size(64 * 1024)            // 入站单帧 64KB(前端仅发小命令帧)
+        .max_write_buffer_size(1024 * 1024)   // 出站缓冲 1MB(须 > write_buffer_size 128KiB)
+        .on_upgrade(move |socket| ws_loop(socket, scada, session, slot))
 }
 
-async fn ws_loop(socket: WebSocket, scada: AppState, session: Option<String>) {
+async fn ws_loop(socket: WebSocket, scada: AppState, session: Option<String>, _slot: WsConnSlot) {
     let (mut tx, mut rx) = socket.split();
     let mut events = scada.runtime.subscribe();
     let auth = scada.auth.clone();
@@ -862,6 +892,33 @@ mod tests {
         let uri2: axum::http::Uri = "/api/soe?station_id=S1".parse().unwrap();
         let q2 = Query::<SoeQuery>::try_from_uri(&uri2).unwrap();
         assert_eq!(q2.station_id, None, "snake_case 参数应被忽略");
+    }
+
+    /// P2-36: WS 连接数上限 —— 满员后拒绝新握手,释放后恢复可用。
+    #[test]
+    fn ws_connection_cap_rejects_when_full() {
+        use std::sync::atomic::Ordering;
+        // 先记录当前占用,结束后还原(防并行测试相互踩踏)。
+        let before = WS_ACTIVE_CONNECTIONS.load(Ordering::SeqCst);
+        let mut held: Vec<WsConnSlot> = Vec::new();
+        // 填满剩余名额。
+        while let Some(s) = try_acquire_ws_slot() {
+            held.push(s);
+        }
+        assert_eq!(
+            WS_ACTIVE_CONNECTIONS.load(Ordering::SeqCst),
+            WS_MAX_CONNECTIONS,
+            "应恰好占满 {WS_MAX_CONNECTIONS} 个名额"
+        );
+        assert!(try_acquire_ws_slot().is_none(), "满员后应拒绝新握手");
+        drop(held);
+        assert_eq!(
+            WS_ACTIVE_CONNECTIONS.load(Ordering::SeqCst),
+            before,
+            "连接结束应归还名额"
+        );
+        assert!(try_acquire_ws_slot().is_some(), "释放后应可再建连");
+        WS_ACTIVE_CONNECTIONS.store(before, Ordering::SeqCst);
     }
 }
 
