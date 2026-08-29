@@ -16,6 +16,7 @@ use iec104sim_core::types::{AsduTypeId, DataCategory};
 use iec104sim_core::layout::AsduLayout;
 use iec104sim_core::log_collector::LogCollector;
 use iec104sim_core::master::{MasterConfig, MasterConnection, MasterError, MasterState, SharedReceivedData, TlsConfig, TlsVersionPolicy};
+use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -975,14 +976,30 @@ pub struct LinkRuntime {
 /// 任务投递抽象: 生产环境(同步命令线程)走 Tauri 全局运行时;
 /// 测试环境(#[tokio::test])走当前 tokio 上下文。
 /// tokio 上下文存在时返回 JoinHandle(供仲裁任务 abort)。
+///
+/// P1-10: 后台任务 panic 必须可见。JoinHandle 常被调用方丢弃,panic 的
+/// JoinError 无人观测 → 任务静默死亡但链路状态仍显示在线。这里把 future
+/// 包一层 catch_unwind,panic 时落 `log::error!`(含消息与调用点)再终止。
 pub fn spawn_task<F>(fut: F) -> Option<tokio::task::JoinHandle<()>>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    let guarded = std::panic::AssertUnwindSafe(fut)
+        .catch_unwind()
+        .map(|res| {
+            if let Err(payload) = res {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(|s| s.as_str()))
+                    .unwrap_or("(非字符串 panic payload)");
+                log::error!("后台任务 panic(已被捕获,任务终止): {msg}");
+            }
+        });
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        Some(handle.spawn(fut))
+        Some(handle.spawn(guarded))
     } else {
-        tauri::async_runtime::spawn(fut);
+        tauri::async_runtime::spawn(guarded);
         None
     }
 }
@@ -1764,6 +1781,19 @@ pub struct StationDetailDto {
 mod tests {
     use super::*;
     use iec104sim_core::slave::{SlaveServer, SlaveTransportConfig, Station};
+
+    /// P1-10 回归: spawn_task 必须捕获后台任务 panic 并落日志,
+    /// 不能让 JoinError 因 JoinHandle 被丢弃而无人观测(任务静默死亡)。
+    #[tokio::test]
+    async fn spawn_task_catches_panic_and_completes() {
+        let handle = spawn_task(async move {
+            panic!("boom: test panic visibility");
+        })
+        .expect("tokio 上下文应存在");
+        // 若未包 catch_unwind,await 会返回 Err(JoinError);现在应 Ok。
+        let res = handle.await;
+        assert!(res.is_ok(), "panic 应被 catch_unwind 捕获而非冒泡为 JoinError: {res:?}");
+    }
 
     fn free_port() -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
