@@ -434,14 +434,16 @@ fn router(scada: AppState, token: String, auth: Arc<AuthManager>, require_pwd_ch
         .route("/stations/{sid}/params", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::get_params(&s, &sid)) }))
         .route("/params", post(|State(s): State<AppState>, Json(p): Json<iec104master_app_lib::scada_db::StationParams>| async move { result(svc::save_params(&s, p)) }))
         // SOE
-        .route("/trend", get(|State(s): State<AppState>, Query(q): Query<iec104master_app_lib::scada_service::TrendQuery>| async move { result(svc::trend_query(&s, q)) }))
+        .route("/trend", get(|State(s): State<AppState>, Query(q): Query<iec104master_app_lib::scada_service::TrendQuery>| async move { result(spawn_blocking_result(move || svc::trend_query(&s, q)).await) }))
         .route("/soe", get(|State(s): State<AppState>, Query(q): Query<SoeQuery>| async move { result(svc::query_soe(&s, q.station_id.as_deref(), q.before_id, q.limit)) }))
         // 运行时状态
         .route("/status", get(|State(s): State<AppState>, Query(q): Query<LocalQuery>| async move {
-            if q.local.as_deref().is_some_and(|v| v == "1" || v == "true") {
-                ok(svc::all_status_local(&s))
-            } else {
-                ok(svc::all_status(&s))
+            let local = q.local.as_deref().is_some_and(|v| v == "1" || v == "true");
+            match spawn_blocking_result(move || {
+                if local { Ok(svc::all_status_local(&s)) } else { Ok(svc::all_status(&s)) }
+            }).await {
+                Ok(v) => ok(v),
+                Err(e) => fail(e),
             }
         }))
         .route("/stations/{sid}/detail", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::station_detail(&s, &sid)) }))
@@ -467,7 +469,8 @@ fn router(scada: AppState, token: String, auth: Arc<AuthManager>, require_pwd_ch
         .route("/cluster/config", get(|State(s): State<AppState>| async move { ok(svc::get_cluster_config(&s)) }))
         .route("/cluster/config", post(|State(s): State<AppState>, Json(c): Json<iec104master_app_lib::scada_cluster::ClusterConfig>| async move { result(svc::save_cluster_config(&s, c)) }))
         .route("/cluster/config-dump", get(|State(s): State<AppState>| async move {
-            match svc::get_config_dump(&s) {
+            let s2 = s.clone();
+            match spawn_blocking_result(move || svc::get_config_dump(&s2)).await {
                 Ok(d) => {
                     let plain = serde_json::to_string(&d).unwrap_or_default();
                     let enc = s
@@ -498,7 +501,7 @@ fn router(scada: AppState, token: String, auth: Arc<AuthManager>, require_pwd_ch
                 .map(|c| iec104master_app_lib::scada_cluster::decrypt_sync_payload(&body, &c.api_token()))
                 .unwrap_or(body);
             match serde_json::from_str::<iec104master_app_lib::scada_db::ConfigDump>(&plain) {
-                Ok(d) => result(svc::apply_config_sync(&s, d)),
+                Ok(d) => result(spawn_blocking_result(move || svc::apply_config_sync(&s, d)).await),
                 Err(e) => fail(format!("同步负载解析失败: {e}")),
             }
         }))
