@@ -34,7 +34,7 @@ thiserror = "1"
 ureq = "2"
 base64 = "0.22"
 axum = { version = "0.8", features = ["ws"] }
-tower-http = { version = "0.6", features = ["cors", "fs"] }
+tower-http = { version = "0.6", features = ["cors", "fs", "set-header"] }
 futures-util = "0.3"
 env_logger = "0.11"
 csv = "1"
@@ -50,3 +50,4 @@ rumqttc = { version = "0.25" }
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 tokio-modbus = { version = "0.17", features = ["tcp-server"] }
+tower = { version = "0.5", features = ["util"] }

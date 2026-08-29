@@ -2304,6 +2304,7 @@ dependencies = [
  "tokio",
  "tokio-modbus",
  "tokio-serial",
+ "tower",
  "tower-http",
  "ureq",
  "uuid",

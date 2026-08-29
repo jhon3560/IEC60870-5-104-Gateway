@@ -556,10 +556,28 @@ fn router(scada: AppState, token: String, auth: Arc<AuthManager>, require_pwd_ch
         ])
         .allow_headers([axum::http::header::CONTENT_TYPE, axum::http::header::AUTHORIZATION])
         .allow_credentials(true);
+    // P1-15: 全局安全响应头(SetResponseHeaderLayer,对所有 /api 与静态页生效)。
+    //   - X-Content-Type-Options: nosniff —— 防 MIME 类型嗅探;
+    //   - X-Frame-Options: DENY —— 防点击劫持(前端无 iframe 嵌套,可 DENY);
+    //   - Referrer-Policy: no-referrer —— 防经 Referer 泄露令牌/内网地址。
+    // 说明: 本项目默认 HTTP 明文局域网部署,不强制 HSTS;Cookie 不追加 Secure
+    // (桌面壳走 http://127.0.0.1 跨源),HTTPS 场景可在反向代理层补全。
     Router::new()
         .nest("/api", api)
         .fallback_service(static_svc)
         .layer(cors)
+        .layer(tower_http::set_header::SetResponseHeaderLayer::overriding(
+            axum::http::header::X_CONTENT_TYPE_OPTIONS,
+            axum::http::HeaderValue::from_static("nosniff"),
+        ))
+        .layer(tower_http::set_header::SetResponseHeaderLayer::overriding(
+            axum::http::header::X_FRAME_OPTIONS,
+            axum::http::HeaderValue::from_static("DENY"),
+        ))
+        .layer(tower_http::set_header::SetResponseHeaderLayer::overriding(
+            axum::http::header::REFERRER_POLICY,
+            axum::http::HeaderValue::from_static("no-referrer"),
+        ))
 }
 
 fn init_logging() {
@@ -707,3 +725,96 @@ fn daemon_db_path() -> std::path::PathBuf {
             base.join("com.iec104master.dev/scada.db")
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    /// 测试用网关状态: 临时目录 SQLite 库 + 认证管理器。
+    /// 每次调用独立目录(cargo test 并行跑,同一路径会互踩)。
+    static TEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fn test_state() -> (AppState, Arc<AuthManager>) {
+        let seq = TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("scada-gw-test-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("scada-gatewayd-test.db");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", db_path.display(), suffix));
+        }
+        let db = Arc::new(Database::open(db_path).unwrap());
+        let auth = AuthManager::new(db.clone());
+        (ScadaState::with_auth(db, Some(auth.clone())), auth)
+    }
+
+    /// 构建完整 router 后对指定 URI 发一次请求,返回响应。
+    fn get(uri: &str, token: &str) -> Response {
+        let (scada, auth) = test_state();
+        let app = router(scada, token.to_string(), auth, false);
+        app.oneshot(
+            axum::http::Request::builder()
+                .uri(uri)
+                .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .block_on_ok()
+    }
+
+    trait BlockOnOk:
+        std::future::Future<Output = Result<Response, std::convert::Infallible>> + Sized
+    {
+        fn block_on_ok(self) -> Response {
+            tokio::runtime::Runtime::new().unwrap().block_on(self).unwrap()
+        }
+    }
+    impl<F: std::future::Future<Output = Result<Response, std::convert::Infallible>>> BlockOnOk for F {}
+
+    /// P1-15: 所有响应(含 401)均携带安全响应头。
+    #[test]
+    fn security_headers_present_on_all_responses() {
+        let res = get("/api/health", "test-token");
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            res.headers()
+                .get(axum::http::header::X_FRAME_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert_eq!(
+            res.headers()
+                .get(axum::http::header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+    }
+
+    /// P1-15: 未认证请求同样携带安全响应头(防点击劫持不能因 401 缺失)。
+    #[test]
+    fn security_headers_present_even_when_unauthorized() {
+        let (scada, auth) = test_state();
+        let app = router(scada, "test-token".into(), auth, false);
+        let res = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/health")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .block_on_ok();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            res.headers()
+                .get(axum::http::header::X_FRAME_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+    }
+}
+
