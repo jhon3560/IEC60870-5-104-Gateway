@@ -89,7 +89,10 @@
     <div class="sec-title">遥控测试(经活跃链路)</div>
     <div class="ctrl-panel">
       <ScSelect v-model="ctrlKind" :options="ctrlKinds" />
-      <input v-model.number="ctrlIoa" class="sc-inp ioa" type="number" placeholder="IOA" />
+      <input v-model.number="ctrlIoa" list="ctrl-points" class="sc-inp ioa" type="number" placeholder="IOA" />
+      <datalist id="ctrl-points">
+        <option v-for="(p, ioa) in ctrlPoints" :key="ioa" :value="String(ioa)">{{ p.targetName }} ({{ p.category }})</option>
+      </datalist>
       <input v-model.number="ctrlValue" class="sc-inp" type="number" step="any" placeholder="值" />
       <label class="chk"><input type="checkbox" v-model="ctrlSelect" /> 预选(SbO)</label>
       <input v-model.number="ctrlQu" class="sc-inp qu" type="number" placeholder="QU" />
@@ -98,6 +101,7 @@
       <span v-else-if="ctrlMsg" class="ctrl-msg" :class="{ err: ctrlErr }">{{ ctrlMsg }}</span>
       <span v-else-if="!station?.activeLink" class="ctrl-msg err">无活跃链路,遥控不可用</span>
     </div>
+    <div v-if="ctrlIoaHint" class="ctrl-hint ctrl-ioa-hint dim" :class="{ warn: !ctrlIoaInTable }">{{ ctrlIoaHint }}</div>
     <div class="ctrl-hint dim">遥控结果=发送结果(经活跃链路下发);子站返校/否定确认请查看该链路通信日志。</div>
     <div v-if="ctrlBusy" class="ctrl-hint dim">上一条遥控仍在发送,发送按钮已锁定,防止同一 IOA 连发。</div>
   </div>
@@ -133,6 +137,11 @@ const ctrlKinds = [
   { value: 'bitstring', label: '位串命令 C_BO' },
 ]
 const ctrlIoa = ref<number>(1)
+/** P1-24: 当前子站点表配置(IOA → 名称/分类/单位),遥控 IOA 回显与选择联动。 */
+const ctrlPoints = ref<Record<number, { targetName: string; category: string; unit: string }>>({})
+/** P1-24: IOA 回显文案(含未配置告警),防纯手输误遥控。 */
+const ctrlIoaHint = ref('')
+const ctrlIoaInTable = ref(false)
 const ctrlValue = ref<number>(1)
 const ctrlSelect = ref(false)
 const ctrlQu = ref<number>(0)
@@ -184,6 +193,8 @@ const linkCfgErr = ref('')
 watch(stationId, async (id) => {
   linkConfigs.value = {}
   linkCfgErr.value = ''
+  ctrlPoints.value = {}
+  refreshCtrlIoaHint()
   if (!id) return
   try {
     const links = await api.getLinks(id)
@@ -194,7 +205,37 @@ watch(stationId, async (id) => {
     linkCfgErr.value = text
     showToast(`加载链路配置失败: ${text}`, 'err')
   }
+  // P1-24: 加载点表配置供遥控 IOA 回显(失败不影响链路启停,仅回显为空)。
+  try {
+    const pts = await api.getPoints(id)
+    const map: Record<number, { targetName: string; category: string; unit: string }> = {}
+    for (const p of pts) map[p.pointId] = { targetName: p.targetName, category: p.category, unit: p.unit }
+    ctrlPoints.value = map
+  } catch {
+    ctrlPoints.value = {}
+  }
+  refreshCtrlIoaHint()
 }, { immediate: true })
+
+/// P1-24: 按当前 IOA 生成回显文案(名称/分类/单位;未配置则告警)。
+function refreshCtrlIoaHint() {
+  const ioa = ctrlIoa.value
+  if (!Number.isInteger(ioa) || ioa < 0) {
+    ctrlIoaHint.value = ''
+    ctrlIoaInTable.value = false
+    return
+  }
+  const p = ctrlPoints.value[ioa]
+  if (p) {
+    ctrlIoaInTable.value = true
+    ctrlIoaHint.value = `IOA ${ioa} = ${p.targetName}(${p.category}${p.unit ? `, ${p.unit}` : ''})`
+  } else {
+    ctrlIoaInTable.value = false
+    ctrlIoaHint.value = `IOA ${ioa} 未在点表配置,谨慎下发`
+  }
+}
+
+watch(ctrlIoa, () => refreshCtrlIoaHint())
 
 function linkRowId(linkId: string) {
   return linkConfigs.value[linkId]?.rowId ?? 0
@@ -443,4 +484,5 @@ onUnmounted(() => {
 .ctrl-msg { font-size: 12px; color: var(--sc-ok); }
 .ctrl-msg.err { color: var(--sc-err); }
 .ctrl-hint { font-size: 11px; margin-top: 8px; }
+.ctrl-ioa-hint.warn { color: var(--sc-warn); }
 </style>

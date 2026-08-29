@@ -9,6 +9,7 @@ import DebugConsole from '../src/views/scada/DebugConsole.vue'
 const mocks = vi.hoisted(() => ({
   sendControl: vi.fn().mockResolvedValue({ ok: true }),
   getLinks: vi.fn().mockResolvedValue([]),
+  getPoints: vi.fn().mockResolvedValue([]),
   stopLink: vi.fn().mockResolvedValue({ ok: true }),
   startLink: vi.fn().mockResolvedValue({ ok: true }),
   getLinkLogs: vi.fn().mockResolvedValue([]),
@@ -55,6 +56,7 @@ vi.mock('../src/api/scada', async (importOriginal) => {
     api: {
       ...actual.api,
       getLinks: mocks.getLinks,
+      getPoints: mocks.getPoints,
       sendControl: mocks.sendControl,
       stopLink: mocks.stopLink,
       startLink: mocks.startLink,
@@ -169,6 +171,23 @@ describe('DebugConsole 遥控结果反馈 (R3-1)', () => {
     expect(btn.attributes('disabled')).toBeDefined()
     // 禁用按钮不派发 click;提示文案直接可见。
     expect(wrapper.find('.ctrl-msg').text()).toContain('无活跃链路')
+    expect(mocks.sendControl).not.toHaveBeenCalled()
+  })
+
+  it('P1-24: IOA 从点表联动回显名称/分类/单位,未配置则告警', async () => {
+    mocks.getPoints.mockResolvedValue([
+      { id: 1, stationId: 'S1', pointId: 101, targetName: '有功功率', category: 'YC', asduTypeId: 13, unit: 'MW', scale: null, offset: null, invert: false, rangeLo: null, rangeHi: null },
+    ])
+    const wrapper = mount(DebugConsole, { props: { initialStation: 'S1' } })
+    await flushPromises()
+    const input = wrapper.find('input.ioa')
+    await input.setValue(101)
+    await flushPromises()
+    expect(wrapper.find('.ctrl-ioa-hint').text()).toContain('有功功率')
+    expect(wrapper.find('.ctrl-ioa-hint').text()).toContain('YC')
+    await input.setValue(999)
+    await flushPromises()
+    expect(wrapper.find('.ctrl-ioa-hint').text()).toContain('未在点表配置')
     expect(mocks.sendControl).not.toHaveBeenCalled()
   })
 })
