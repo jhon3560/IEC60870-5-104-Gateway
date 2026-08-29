@@ -21,6 +21,11 @@ use std::time::{Duration, Instant};
 const BATCH_LINES: usize = 2000;
 const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+/// P1-12: 失败重试缓冲上限。写失败保留 buf 下次重试,但持续失败时只保留最近 N 行,
+/// 超限丢最旧行并计入 stats.dropped_lines,防内存无界增长。
+const MAX_RETRY_LINES: usize = 20_000;
+/// P1-12: 失败重试退避。距上次失败不足该间隔不重试,防紧循环轰击宕机后端。
+const RETRY_BACKOFF: Duration = Duration::from_secs(5);
 /// 行缓冲上限: Influx 宕机时超出即丢,避免内存膨胀。
 const CHANNEL_CAP: usize = 20_000;
 
@@ -369,6 +374,9 @@ fn sink_loop(
     let agent = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build();
     let mut buf: Vec<String> = Vec::with_capacity(BATCH_LINES);
     let mut last_flush = Instant::now();
+    // P1-12: 上次失败时刻。失败后保留 buf 重试,但距上次失败不足 RETRY_BACKOFF
+    // 不再尝试,防止紧循环轰击宕机后端。
+    let mut last_fail_at: Option<Instant> = None;
 
     loop {
         let cfg_now = cfg.read().unwrap().clone();
@@ -377,6 +385,15 @@ fn sink_loop(
             buf.clear();
             while rx.try_recv().is_ok() {}
         }
+        // P1-12: 是否可触发一次冲批(时间/积压触发 + 失败退避)。
+        let ready = |buf_len: usize, last_flush: &Instant, last_fail_at: &Option<Instant>| -> bool {
+            if buf_len == 0 { return false; }
+            if last_flush.elapsed() < FLUSH_INTERVAL && buf_len < BATCH_LINES { return false; }
+            if let Some(t) = last_fail_at {
+                if t.elapsed() < RETRY_BACKOFF { return false; }
+            }
+            true
+        };
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(item) => {
                 let line = match &item {
@@ -388,13 +405,20 @@ fn sink_loop(
                 if let Some(l) = line {
                     buf.push(l);
                 }
-                if buf.len() >= BATCH_LINES || last_flush.elapsed() >= FLUSH_INTERVAL {
-                    flush(&agent, &cfg_now, &backend, &stats, &mut buf, &mut last_flush);
+                // P1-12: 严格上限——失败回退期内持续流入也超不过 MAX_RETRY_LINES,
+                // 超限丢最旧行并计数(下次 flush 前的内存有界保证)。
+                if buf.len() > MAX_RETRY_LINES {
+                    let overflow = buf.len() - MAX_RETRY_LINES;
+                    stats.write().unwrap().dropped_lines += overflow as u64;
+                    buf.drain(..overflow);
+                }
+                if ready(buf.len(), &last_flush, &last_fail_at) {
+                    flush(&agent, &cfg_now, &backend, &stats, &mut buf, &mut last_flush, &mut last_fail_at);
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if !buf.is_empty() && last_flush.elapsed() >= FLUSH_INTERVAL {
-                    flush(&agent, &cfg_now, &backend, &stats, &mut buf, &mut last_flush);
+                if ready(buf.len(), &last_flush, &last_fail_at) {
+                    flush(&agent, &cfg_now, &backend, &stats, &mut buf, &mut last_flush, &mut last_fail_at);
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -403,7 +427,7 @@ fn sink_loop(
     // 退出前最后一冲。
     let cfg_now = cfg.read().unwrap().clone();
     if !buf.is_empty() && cfg_now.enabled {
-        flush(&agent, &cfg_now, &backend, &stats, &mut buf, &mut last_flush);
+        flush(&agent, &cfg_now, &backend, &stats, &mut buf, &mut last_flush, &mut last_fail_at);
     }
 }
 
@@ -414,6 +438,7 @@ fn flush(
     stats: &Arc<RwLock<InfluxStats>>,
     buf: &mut Vec<String>,
     last_flush: &mut Instant,
+    last_fail_at: &mut Option<Instant>,
 ) {
     if buf.is_empty() {
         return;
@@ -423,11 +448,11 @@ fn flush(
     let result = backend.read().unwrap().write(agent, cfg, &body);
 
     let n = buf.len();
-    buf.clear();
     *last_flush = Instant::now();
     let mut st = stats.write().unwrap();
     match result {
         Ok(()) => {
+            buf.clear();
             st.ok_batches += 1;
             st.ok_lines += n as u64;
             st.last_ok_at = Some(chrono::Utc::now().timestamp() as u64);
@@ -436,6 +461,13 @@ fn flush(
         Err(e) => {
             st.err_batches += 1;
             st.last_error = e;
+            *last_fail_at = Some(Instant::now());
+            // P1-12: 失败保留 buf 下次重试,不整批丢弃;超上限丢最旧行并计数。
+            if buf.len() > MAX_RETRY_LINES {
+                let overflow = buf.len() - MAX_RETRY_LINES;
+                st.dropped_lines += overflow as u64;
+                buf.drain(..overflow);
+            }
         }
     }
 }
@@ -784,6 +816,63 @@ mod tests {
         assert_eq!(b.kind(), "victoria");
         cfg.storage_type = "influx".into();
         assert_eq!(make_backend(&cfg).kind(), "influx");
+    }
+
+    /// P1-12 回归: 写失败不再整批丢弃——先失败若干次(计数 err_batches),
+    /// 恢复后同一批行应被重试写入(ok_lines 与最初行数一致),丢失为 0。
+    #[test]
+    fn sink_retries_batch_after_failure_and_counts_drops() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FlakyBackend {
+            writes: Arc<AtomicUsize>,
+            ok_lines: Arc<AtomicUsize>,
+            seen_bodies: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        impl StorageBackend for FlakyBackend {
+            fn kind(&self) -> &'static str { "mock" }
+            fn write(&self, _agent: &ureq::Agent, _cfg: &InfluxConfig, body: &str) -> Result<(), String> {
+                let w = self.writes.fetch_add(1, Ordering::SeqCst);
+                if w < 2 {
+                    return Err("backend down".into()); // 前两次失败
+                }
+                self.ok_lines.fetch_add(body.lines().count(), Ordering::SeqCst);
+                self.seen_bodies.lock().unwrap().push(body.to_string());
+                Ok(())
+            }
+            fn test(&self, _agent: &ureq::Agent, _cfg: &InfluxConfig) -> Result<String, String> {
+                Ok("mock (OK)".into())
+            }
+        }
+
+        let writes = Arc::new(AtomicUsize::new(0));
+        let ok_lines = Arc::new(AtomicUsize::new(0));
+        let seen_bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = Box::new(FlakyBackend { writes: writes.clone(), ok_lines: ok_lines.clone(), seen_bodies: seen_bodies.clone() });
+        let cfg = InfluxConfig {
+            storage_type: "influx".into(),
+            enabled: true,
+            url: "http://127.0.0.1:8086".into(),
+            query_url: None,
+            vm_cluster: false,
+            sync_storage: false,
+            database: "scada".into(),
+            username: String::new(),
+            password: String::new(),
+            snapshot_interval_s: 0,
+        };
+        let sink = InfluxSink::new_with_backend(cfg, backend);
+        sink.push_point("RTU001", sample_point(), 1752300000000);
+        sink.push_point("RTU001", sample_point(), 1752300001000);
+        // 等首冲(1s 间隔)+ 两次失败重试退避(5s)+ 成功冲批。
+        std::thread::sleep(Duration::from_millis(13_000));
+
+        let stats = sink.stats();
+        assert!(stats.err_batches >= 2, "前两次写应失败计数: err_batches={}", stats.err_batches);
+        assert_eq!(stats.ok_lines, 2, "失败的行必须保留并重试成功,不得整批丢弃");
+        assert_eq!(stats.dropped_lines, 0, "无积压超限时不应丢行");
+        let bodies = seen_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1, "两次失败后应恰好成功写入一次");
     }
 
     /// 注入 mock 后端验证 sink 循环把行协议 body 交给 trait.write(不再内联 HTTP)。
