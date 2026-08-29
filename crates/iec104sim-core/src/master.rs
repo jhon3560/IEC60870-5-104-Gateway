@@ -1914,7 +1914,7 @@ fn process_received_frame<W: RawWrite>(
             // S-frame piggybacks an RSN.
             let peer_rsn = u16::from_le_bytes([data[4], data[5]]) >> 1;
             freed_acks = drain_acked(&mut s.pending_acks, peer_rsn);
-        } else if data.len() >= 12 {
+        } else if data.len() >= layout.min_frame_len() {
             // I-frame.
             let peer_ssn = u16::from_le_bytes([data[2], data[3]]) >> 1;
             let peer_rsn = u16::from_le_bytes([data[4], data[5]]) >> 1;
@@ -1947,7 +1947,7 @@ fn process_received_frame<W: RawWrite>(
         }
     } else if ctrl1 & 0x01 == 0x01 {
         log_frame(data, log_collector);
-    } else if data.len() >= 12 {
+    } else if data.len() >= layout.min_frame_len() {
         parse_and_store_asdu(data, received_data, log_collector, control_tx, ca_inbox, configured_cas, broadcast_address, layout);
         if let Some(rsn) = force_ack {
             let s_frame = build_s_frame(rsn);

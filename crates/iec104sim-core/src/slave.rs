@@ -1744,7 +1744,7 @@ async fn handle_client_read_loop(
                         format!("S frame N(R)={}", nr), data.to_vec(),
                     ));
                 }
-            } else if ctrl1 & 0x01 == 0 && data.len() >= 12 {
+            } else if ctrl1 & 0x01 == 0 && data.len() >= layout.min_frame_len() {
                 { let mut s = seq.lock().await; observe_recv_iframe(&mut s, &data); }
                 // w 窗口：累计未确认接收 I 帧数达到 w 时主动回 S 帧。
                 let w = protocol_timing.read().await.w;
@@ -2267,7 +2267,7 @@ fn handle_client_blocking(
                     }
                     _ => {}
                 }
-            } else if ctrl1 & 0x01 == 0 && data.len() >= 12 {
+            } else if ctrl1 & 0x01 == 0 && data.len() >= layout.min_frame_len() {
                 rt.block_on(async { let mut s = seq.lock().await; observe_recv_iframe(&mut s, &data); });
                 let asdu_type = data[6];
                 // COT 字节布局:bit0..5=cause,bit6=negative-confirm,bit7=test(IEC 60870-5-101 §7.2.2.3)。
