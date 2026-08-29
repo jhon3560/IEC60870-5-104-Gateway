@@ -1265,7 +1265,6 @@ impl SlaveServer {
         let cyclic_stations = self.stations.clone();
         let cyclic_flag = self.shutdown_flag.clone();
         let cyclic_shutdown = self.shutdown_notify.clone();
-        let cyclic_log = self.log_collector.clone();
         let cyclic_remote_ops = self.remote_ops.clone();
         let cyclic_layout = self.transport.layout;
         let cyclic_protocol_timing = self.protocol_timing.clone();
@@ -1298,52 +1297,76 @@ impl SlaveServer {
 
                 let ops_snapshot = cyclic_remote_ops.read().await.clone();
                 let cyclic_k = cyclic_protocol_timing.read().await.k;
-                let stations_read = cyclic_stations.read().await;
-                let addrs_to_remove: Vec<SocketAddr> = {
-                    let mut conns = cyclic_connections.write().await;
-                    let to_remove = Vec::new();
-                    for (_addr, conn) in conns.iter_mut() {
-                        if !conn.started.load(std::sync::atomic::Ordering::SeqCst) { continue; }
-                        for station in stations_read.values() {
-                            if !station.cyclic_config.enabled { continue; }
-                            for point in station.data_points.all_sorted() {
-                                // 控制方向点位只应答命令,不参与周期/变位上送。
-                                if point.asdu_type.category().is_control() { continue; }
-                                let value_str = point.value.display();
-                                let sent_key = (station.common_address, point.ioa, point.asdu_type);
-                                if let Some(last) = conn.last_sent.get(&sent_key) {
-                                    if last == &value_str { continue; }
-                                }
-                                let ca_u16 = station.common_address;
-                                // H7: 周期上送同样受 k 窗口流控。
-                                wait_window(&conn.seq, cyclic_k).await;
-                                let asdu = {
-                                    let mut s = conn.seq.lock().await;
-                                    let mut bytes = encode_point_frame_ex(point, 3, &cyclic_layout, ca_u16, &mut *s, None);
-                                    if ops_snapshot.sync_tb_by_category.enabled_for(point.asdu_type.category())
-                                        && should_derive_tb(&station.data_points, point.asdu_type, point.ioa)
-                                    {
-                                        bytes.extend(encode_point_frame_ex(point, 3, &cyclic_layout, ca_u16, &mut *s, Some(true)));
-                                    }
-                                    bytes
-                                };
-                                bounded_extend(&conn.queue, &asdu).await;
-                                conn.last_sent.insert(sent_key, value_str);
+                // P0-5: 不得持 cyclic_connections 写锁期间做任何 await。旧实现每点
+                // wait_window 最长 1s,1000 点 × 停滞客户端 → 写锁被占 ~1000s,
+                // accept/stop/遥控全冻结。改为:
+                //   1) 站/点快照(值+TB 派生判定),立即释放 stations 读锁;
+                //   2) 每个连接短暂取写锁仅 clone seq/queue/last_sent,立即释放;
+                //   3) 锁外逐点 wait_window + 编码 + 入队;
+                //   4) 短暂重取写锁回写 last_sent。
+                let snap: Vec<(u16, DataPoint, String, bool)> = {
+                    let stations_read = cyclic_stations.read().await;
+                    let mut v = Vec::new();
+                    for station in stations_read.values() {
+                        if !station.cyclic_config.enabled {
+                            continue;
+                        }
+                        let ca = station.common_address;
+                        for point in station.data_points.all_sorted() {
+                            // 控制方向点位只应答命令,不参与周期/变位上送。
+                            if point.asdu_type.category().is_control() {
+                                continue;
                             }
+                            let derive_tb =
+                                ops_snapshot.sync_tb_by_category.enabled_for(point.asdu_type.category())
+                                && should_derive_tb(&station.data_points, point.asdu_type, point.ioa);
+                            v.push((ca, point.clone(), point.value.display(), derive_tb));
                         }
                     }
-                    to_remove
+                    v
                 };
-                drop(stations_read);
-                if !addrs_to_remove.is_empty() {
+                let conn_targets: Vec<(
+                    SocketAddr,
+                    SharedSeq,
+                    SharedQueue,
+                    HashMap<(u16, u32, AsduTypeId), String>,
+                )> = {
+                    let conns = cyclic_connections.write().await;
+                    conns
+                        .iter()
+                        .filter(|(_addr, c)| c.started.load(std::sync::atomic::Ordering::SeqCst))
+                        .map(|(addr, c)| (*addr, c.seq.clone(), c.queue.clone(), c.last_sent.clone()))
+                        .collect()
+                };
+                for (_addr, seq, queue, mut last_sent) in conn_targets {
+                    for (ca, point, value_str, derive_tb) in &snap {
+                        let sent_key = (*ca, point.ioa, point.asdu_type);
+                        if let Some(last) = last_sent.get(&sent_key) {
+                            if last == value_str {
+                                continue;
+                            }
+                        }
+                        // H7: 周期上送同样受 k 窗口流控(锁外等待)。
+                        wait_window(&seq, cyclic_k).await;
+                        let asdu = {
+                            let mut s = seq.lock().await;
+                            let mut bytes =
+                                encode_point_frame_ex(point, 3, &cyclic_layout, *ca, &mut *s, None);
+                            if *derive_tb {
+                                bytes.extend(encode_point_frame_ex(
+                                    point, 3, &cyclic_layout, *ca, &mut *s, Some(true),
+                                ));
+                            }
+                            bytes
+                        };
+                        bounded_extend(&queue, &asdu).await;
+                        last_sent.insert(sent_key, value_str.clone());
+                    }
+                    // 回写 last_sent(仅逐键插入,不整体覆盖,避免覆盖变位路径并发写入)。
                     let mut conns = cyclic_connections.write().await;
-                    for addr in addrs_to_remove {
-                        conns.remove(&addr);
-                        if let Some(ref lc) = cyclic_log {
-                            lc.try_add(LogEntry::new(
-                                Direction::Tx, FrameLabel::ConnectionEvent,
-                                format!("连接关闭 (cyclic): {}", addr),
-                            ));
+                    if let Some(c) = conns.get_mut(&_addr) {
+                        for (k, v) in last_sent {
+                            c.last_sent.insert(k, v);
                         }
                     }
                 }
