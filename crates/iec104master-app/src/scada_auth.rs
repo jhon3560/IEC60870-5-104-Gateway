@@ -17,6 +17,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const DEFAULT_USER: &str = "admin";
 pub const DEFAULT_PASSWORD: &str = "hxzn@8888";
 pub const SESSION_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+/// P2-38: 登录失败计数表上限 —— 超限淘汰最旧键,防 (ip, username) 组合
+/// 被海量用户名撑大内存(单 IP 换用户名刷表)。
+pub const MAX_FAIL_ENTRIES: usize = 4096;
 
 // ---------------------------------------------------------------------------
 // 密码哈希
@@ -53,7 +56,8 @@ pub struct AuthManager {
     db: Arc<Database>,
     sessions: RwLock<HashMap<String, Session>>,
     /// 登录限速: (ip, username) → (失败次数, 最近失败时刻)。
-    /// 连续 5 次失败锁 60 秒;gc 清理超 1 小时未活动的项。
+    /// 连续 5 次失败锁 60 秒;gc 清理超 1 小时未活动的项;
+    /// P2-38: 表容量封顶 MAX_FAIL_ENTRIES,超限淘汰最旧键。
     fails: RwLock<HashMap<(String, String), (u32, Instant)>>,
 }
 
@@ -135,6 +139,17 @@ impl AuthManager {
             let e = fails.entry(key).or_insert((0, Instant::now()));
             e.0 += 1;
             e.1 = Instant::now();
+            // P2-38: 表容量上限 —— (ip, username) 组合可被海量用户名撑大,
+            // 超限淘汰最旧一条(刚写入的是最新,不会被误删)。
+            if fails.len() > MAX_FAIL_ENTRIES {
+                if let Some(oldest_key) = fails
+                    .iter()
+                    .min_by_key(|(_, (_, last))| *last)
+                    .map(|(k, _)| k.clone())
+                {
+                    fails.remove(&oldest_key);
+                }
+            }
             return Err("用户名或密码错误".into());
         }
         self.fails.write().unwrap().remove(&(ip.to_string(), username.to_string()));
@@ -291,6 +306,36 @@ mod tests {
         assert!(am.login("10.0.0.1", "admin", "hxzn@8888").is_err());
         // 其他来源不受影响
         assert!(am.login("10.0.0.2", "admin", "hxzn@8888").is_ok());
+    }
+
+    /// P2-38: fails 表容量上限 —— 海量 (ip, username) 组合不撑大内存,
+    /// 超限淘汰最旧键,最近键保留。
+    #[test]
+    fn login_fail_table_bounded() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let am = AuthManager::new(db);
+        // 灌入超过上限的不同 (ip, username) 失败组合(每个键独立计数)。
+        for i in 0..(MAX_FAIL_ENTRIES + 64) {
+            let ip = format!("10.0.{}.{}", i / 250, i % 250);
+            let user = format!("u{i}");
+            assert!(am.login(&ip, &user, "bad").is_err(), "第 {i} 次失败应报错");
+        }
+        let n = am.fails.read().unwrap().len();
+        assert!(n <= MAX_FAIL_ENTRIES, "fails 表不得超上限,实际 {n}");
+        let fails = am.fails.read().unwrap();
+        // 最旧键(首个灌入的 u0)应已被淘汰,最近键仍保留。
+        assert!(
+            !fails.contains_key(&("10.0.0.0".to_string(), "u0".to_string())),
+            "最旧键应被淘汰"
+        );
+        let last_i = MAX_FAIL_ENTRIES + 63;
+        assert!(
+            fails.contains_key(&(
+                format!("10.0.{}.{}", last_i / 250, last_i % 250),
+                format!("u{last_i}")
+            )),
+            "最近键应保留"
+        );
     }
 
     #[test]
