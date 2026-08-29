@@ -50,7 +50,9 @@ if [ "$MODE" = system ]; then
     exit 1
   fi
   PREFIX=/opt/scada-gateway
-  SVC_USER=root
+  # P1-28: 服务以最小权限专用账号运行,不再以 root 运行。
+  SVC_USER=scada
+  id -u scada >/dev/null 2>&1 || useradd -r -d "${PREFIX}" -s /usr/sbin/nologin scada
 else
   PREFIX="$HOME/.scada-gateway"
   SVC_USER="$(id -un)"
@@ -62,6 +64,9 @@ echo "==> 安装到 ${PREFIX} (${MODE})"
 # 目录(保留已有 data/conf)
 install -d -m 755 "${PREFIX}"/{bin,webui,data,logs}
 mkdir -p "${PREFIX}/conf"
+# P1-28: 升级备份 —— 保留上一版二进制与数据库,便于回滚。
+[ -f "${PREFIX}/bin/scada_gatewayd" ] && cp -f "${PREFIX}/bin/scada_gatewayd" "${PREFIX}/bin/scada_gatewayd.prev"
+[ -f "${PREFIX}/data/scada.db" ] && cp -f "${PREFIX}/data/scada.db" "${PREFIX}/data/scada.db.bak"
 cp -f "${SRC}/bin/scada_gatewayd" "${PREFIX}/bin/"
 cp -f "${SRC}/bin/iec104master-app" "${PREFIX}/bin/" 2>/dev/null || true
 rm -rf "${PREFIX}/webui/dist"
@@ -80,6 +85,9 @@ fi
 
 # systemd 单元
 if [ "$MODE" = system ]; then
+  # P1-28: 数据/日志目录与令牌文件属主切到服务账号(兼容升级前 root 属主)。
+  chown -R "${SVC_USER}:${SVC_USER}" "${PREFIX}/data" "${PREFIX}/logs"
+  chown "${SVC_USER}:${SVC_USER}" "${ENV_FILE}"
   UNIT=/etc/systemd/system/scada-gateway.service
   cat > "${UNIT}" <<UNITEOF
 [Unit]
@@ -89,6 +97,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=${SVC_USER}
 EnvironmentFile=${PREFIX}/conf/scada-gateway.env
 Environment=SCADA_GATEWAY_DB=${PREFIX}/data/scada.db
 Environment=SCADA_GATEWAY_UI=${PREFIX}/webui/dist
@@ -97,6 +106,13 @@ ExecStart=${PREFIX}/bin/scada_gatewayd
 Restart=always
 RestartSec=5
 LimitNOFILE=65536
+# P1-28: 最小权限加固 —— 非 root 专用账号 + 禁止提权 + 系统只读
+# (数据/日志目录经 ReadWritePaths 放行)。
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=${PREFIX}/data ${PREFIX}/logs
 
 [Install]
 WantedBy=multi-user.target
@@ -126,6 +142,12 @@ Environment=SCADA_GATEWAY_LOG_DIR=${PREFIX}/logs
 ExecStart=${PREFIX}/bin/scada_gatewayd
 Restart=always
 RestartSec=5
+# P1-28: 用户级单元同样加固(数据/日志经 ReadWritePaths 放行;
+# ProtectHome 不设 —— 用户级前缀就在 $HOME 下)。
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+ReadWritePaths=${PREFIX}/data ${PREFIX}/logs
 
 [Install]
 WantedBy=default.target
