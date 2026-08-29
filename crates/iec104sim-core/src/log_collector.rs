@@ -43,9 +43,8 @@ impl LogCollector {
     }
 
     /// Add a log entry.
-    pub async fn add(&self, mut entry: LogEntry) {
+    pub async fn add(&self, entry: LogEntry) {
         if !self.is_enabled() { return; }
-        enrich_detail(&mut entry);
         let mut entries = self.entries.write().await;
         if entries.len() >= MAX_LOG_ENTRIES {
             entries.pop_front();
@@ -54,9 +53,8 @@ impl LogCollector {
     }
 
     /// Add a log entry (blocking version).
-    pub fn add_blocking(&self, mut entry: LogEntry) {
+    pub fn add_blocking(&self, entry: LogEntry) {
         if !self.is_enabled() { return; }
-        enrich_detail(&mut entry);
         let mut entries = self.entries.blocking_write();
         if entries.len() >= MAX_LOG_ENTRIES {
             entries.pop_front();
@@ -65,9 +63,8 @@ impl LogCollector {
     }
 
     /// Add a log entry (non-blocking, safe to call from sync code within async runtime).
-    pub fn try_add(&self, mut entry: LogEntry) {
+    pub fn try_add(&self, entry: LogEntry) {
         if !self.is_enabled() { return; }
-        enrich_detail(&mut entry);
         if let Ok(mut entries) = self.entries.try_write() {
             if entries.len() >= MAX_LOG_ENTRIES {
                 entries.pop_front();
@@ -76,14 +73,14 @@ impl LogCollector {
         }
     }
 
-    /// Get all log entries.
+    /// Get all log entries(在读取时按需追加单对象解析 detail,避免收包热路径逐帧解析)。
     pub async fn get_all(&self) -> Vec<LogEntry> {
-        self.entries.read().await.iter().cloned().collect()
+        self.entries.read().await.iter().cloned().map(|mut e| { enrich_detail(&mut e); e }).collect()
     }
 
     /// Get all log entries (blocking version).
     pub fn get_all_blocking(&self) -> Vec<LogEntry> {
-        self.entries.blocking_read().iter().cloned().collect()
+        self.entries.blocking_read().iter().cloned().map(|mut e| { enrich_detail(&mut e); e }).collect()
     }
 
     /// Get the most recent `n` entries.
@@ -91,7 +88,7 @@ impl LogCollector {
         let entries = self.entries.read().await;
         let start = entries.len().saturating_sub(n);
         // VecDeque 非连续内存,不能像 Vec 那样 `[start..]` 切片。
-        entries.iter().skip(start).cloned().collect()
+        entries.iter().skip(start).cloned().map(|mut e| { enrich_detail(&mut e); e }).collect()
     }
 
     /// Clear all log entries.
@@ -111,7 +108,9 @@ impl LogCollector {
         output.push_str(LogEntry::csv_header());
         output.push('\n');
         for entry in entries.iter() {
-            output.push_str(&entry.to_csv_row());
+            let mut e = entry.clone();
+            enrich_detail(&mut e);
+            output.push_str(&e.to_csv_row());
             output.push('\n');
         }
         output
@@ -122,14 +121,16 @@ impl LogCollector {
         let entries = self.entries.read().await;
         let mut output = String::new();
         for entry in entries.iter() {
-            let timestamp = entry.timestamp.format("%Y-%m-%d %H:%M:%S%.3f");
-            let dir = match entry.direction {
+            let mut e = entry.clone();
+            enrich_detail(&mut e);
+            let timestamp = e.timestamp.format("%Y-%m-%d %H:%M:%S%.3f");
+            let dir = match e.direction {
                 Direction::Rx => "RX",
                 Direction::Tx => "TX",
             };
             output.push_str(&format!(
                 "[{}] {} {} - {}\n",
-                timestamp, dir, entry.frame_label.name(), entry.detail
+                timestamp, dir, e.frame_label.name(), e.detail
             ));
         }
         output
@@ -148,6 +149,8 @@ impl LogCollector {
 
 /// 给单对象数据帧的日志在汇总头后追加解析出的具体值(IOA/值/品质/时标)。
 ///
+/// 在**读取时**按需调用(P1-5):收包热路径只存 raw_bytes,不做逐帧完整解析;
+/// 前端拉取日志时才解析追加,避免 GI 高峰期拖慢收包线程。
 /// 一处覆盖主/子站、收/发的所有 I 帧数据日志(它们都带 `raw_bytes`):
 ///   - 无 `raw_bytes`(连接事件等)→ 原样;
 ///   - 多对象帧 / U / S / 解析失败 → `format_single_object_detail` 返回 `None`,原样;
