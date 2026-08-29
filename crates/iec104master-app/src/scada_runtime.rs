@@ -579,21 +579,21 @@ impl StationRuntime {
                         if let Some(lr) = &active_runtime {
                             let now = tokio::time::Instant::now();
                             if p.gi_interval > 0 {
-                                let due = last_gi.map(|t| now.duration_since(t).as_secs() >= p.gi_interval as u64).unwrap_or(false);
+                                let due = last_gi.map(|t| now.duration_since(t).as_secs() >= p.gi_interval as u64).unwrap_or(true);
                                 if due {
                                     last_gi = Some(now);
                                     let _ = lr.send_gi().await;
                                 }
                             }
                             if p.counter_interval > 0 {
-                                let due = last_counter.map(|t| now.duration_since(t).as_secs() >= p.counter_interval as u64).unwrap_or(false);
+                                let due = last_counter.map(|t| now.duration_since(t).as_secs() >= p.counter_interval as u64).unwrap_or(true);
                                 if due {
                                     last_counter = Some(now);
                                     let _ = lr.send_counter_read().await;
                                 }
                             }
                             if p.clock_sync_interval > 0 {
-                                let due = last_clock.map(|t| now.duration_since(t).as_secs() >= p.clock_sync_interval as u64).unwrap_or(false);
+                                let due = last_clock.map(|t| now.duration_since(t).as_secs() >= p.clock_sync_interval as u64).unwrap_or(true);
                                 if due {
                                     last_clock = Some(now);
                                     let _ = lr.send_clock_sync().await;
@@ -2320,6 +2320,133 @@ mod tests {
         let ep = snap.get(&(258, "KWH")).expect("快照应含点 258/KWH");
         assert_eq!(ep.category, "KWH");
         assert_eq!(ep.value, "12345");
+
+        st.stop_all_links();
+    }
+
+    /// P0-1 回归: gi_interval=1 时周期总召必须重复触发(≥2 次 C_CI_NA_2/3s)。
+    /// 修复前 last_gi 初值 None + unwrap_or(false) → due 恒 false → 永不周期总召。
+    #[tokio::test]
+    async fn periodic_gi_repeats_with_gi_interval_1() {
+        use iec104sim_core::iec102::{
+            encode_iec102_frame, AccumulatedQuantity, Iec102Asdu, Iec102Object, Iec102TypeId,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        const STARTDT_ACT: [u8; 6] = [0x68, 0x04, 0x07, 0x00, 0x00, 0x00];
+        const STARTDT_CON: [u8; 6] = [0x68, 0x04, 0x0B, 0x00, 0x00, 0x00];
+
+        fn sum_frame(ca: u16, rri: u16, value: u32) -> Vec<u8> {
+            let asdu = Iec102Asdu {
+                type_id: Iec102TypeId::MItTa2,
+                cause: 3,
+                common_address: ca,
+                sq: false,
+                objects: vec![Iec102Object::Accumulated(AccumulatedQuantity {
+                    rri,
+                    value,
+                    value_bytes: 4,
+                    iv: false,
+                    cy: false,
+                    ca_adj: false,
+                    sequence: 0,
+                    timestamp: None,
+                })],
+            };
+            encode_iec102_frame(0, 0, &asdu)
+        }
+
+        // 1) 最小 102 从站: 计数收到的 C_CI_NA_2 召唤并逐个回送累计量。
+        let gi_count = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gc = gi_count.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let mut h = [0u8; 6];
+                if stream.read_exact(&mut h).await.is_err() {
+                    continue;
+                }
+                assert_eq!(h, STARTDT_ACT, "应收到 STARTDT ACT");
+                stream.write_all(&STARTDT_CON).await.unwrap();
+                loop {
+                    let mut hdr = [0u8; 2];
+                    if stream.read_exact(&mut hdr).await.is_err() {
+                        break;
+                    }
+                    let fl = hdr[1] as usize + 2;
+                    let mut cmd = hdr.to_vec();
+                    let mut rest = vec![0u8; fl - 2];
+                    if stream.read_exact(&mut rest).await.is_err() {
+                        break;
+                    }
+                    cmd.extend_from_slice(&rest);
+                    if cmd[6] == Iec102TypeId::CCiNa2 as u8 {
+                        gc.fetch_add(1, Ordering::SeqCst);
+                        let resp = sum_frame(1, 258, 12345);
+                        let _ = stream.write_all(&resp).await;
+                    }
+                }
+            }
+        });
+
+        // 2) DB 建站 + KWH 点(RRI=258)。
+        let (db, station_id) = test_db();
+        let pt = Point {
+            id: 0,
+            station_id: station_id.clone(),
+            point_id: 258,
+            target_name: "正向电度".into(),
+            category: "KWH".into(),
+            asdu_type_id: 2,
+            unit: "kWh".into(),
+            scale: None,
+            offset: None,
+            invert: false,
+            range_lo: None,
+            range_hi: None,
+            modbus_area: String::new(),
+            modbus_data_type: String::new(),
+            modbus_byte_order: "big".into(),
+        };
+        db.create_point(&pt).unwrap();
+
+        // 3) iec102 链路 + 快速参数(gi_interval=1 → 周期总召)。
+        let mut l = test_link(&station_id, "MB102", addr.port(), 100);
+        l.protocol = "iec102".into();
+        l.ip = "127.0.0.1".into();
+        l.common_addr = 1;
+        db.create_link(&l).unwrap();
+
+        let st = Arc::new(StationRuntime::new(station_id.clone(), db.clone(), Weak::new()));
+        {
+            let mut table = st.point_table.write().unwrap();
+            for p in db.list_points(&station_id).unwrap() {
+                table.insert((p.point_id, family_of_category(&p.category)), p);
+            }
+        }
+        {
+            let mut pr = st.params.write().unwrap();
+            pr.t0 = 1;
+            pr.t3 = 20;
+            pr.gi_interval = 1;
+        }
+
+        // 4) 启动链路,3 秒内应收到 ≥2 次 C_CI_NA_2(首召 + 周期召)。
+        st.start_link(l.clone());
+        let mut got = false;
+        for _ in 0..30 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if gi_count.load(Ordering::SeqCst) >= 2 {
+                got = true;
+                break;
+            }
+        }
+        let actual = gi_count.load(Ordering::SeqCst);
+        assert!(got, "gi_interval=1 时 3 秒内应收到 ≥2 次 C_CI_NA_2,实际 {actual}");
 
         st.stop_all_links();
     }
