@@ -459,6 +459,13 @@ async function doBulkImport() {
     bulkMsg.value = '无可导入行'
     return
   }
+  // P1-25: 覆盖导入二次确认 —— 显示将删除的现有测点数,取消则不执行,
+  // 防「勾上 replaceMode 即先清后导」的误操作。
+  if (replaceMode.value && !window.confirm(
+    `覆盖导入将先清空当前子站全部测点(现有 ${points.value.length} 个)再导入 ${args.length} 条。\n\n此操作不可撤销,确定继续?`,
+  )) {
+    return
+  }
   try {
     // 统一走 CSV 导入接口: 覆盖模式 = 服务端单事务先清后导,避免「先删后导」半途失败。
     const csv = [
@@ -479,6 +486,18 @@ async function doBulkImport() {
 }
 
 const csvFileInput = ref<HTMLInputElement | null>(null)
+
+/// P1-25: 统计 CSV 有效数据行(与后端一致: 跳过空行/# 注释/表头),供覆盖导入确认。
+function countCsvRows(text: string): number {
+  let n = 0
+  for (const line of text.split('\n')) {
+    const t = line.trim()
+    if (!t || t.startsWith('#')) continue
+    if (t === 'pointId' || t.startsWith('pointId,')) continue
+    n += 1
+  }
+  return n
+}
 
 async function clearPoints() {
   if (!selectedStationId.value) return
@@ -525,6 +544,20 @@ async function importCsv(ev: Event) {
   const file = (ev.target as HTMLInputElement).files?.[0]
   if (!file) return
   const text = await file.text()
+  // P1-25: 覆盖导入二次确认 + 0 行拒绝覆盖(CSV 有误 0 条时绝不能先清空点表)。
+  if (replaceMode.value) {
+    const valid = countCsvRows(text)
+    if (valid === 0) {
+      bulkMsg.value = 'CSV 无有效数据行,已取消覆盖导入'
+      showToast(bulkMsg.value, 'err')
+      return
+    }
+    if (!window.confirm(
+      `覆盖导入将先清空当前子站全部测点(现有 ${points.value.length} 个)再导入 ${valid} 条。\n\n此操作不可撤销,确定继续?`,
+    )) {
+      return
+    }
+  }
   try {
     const [added, skipped] = await api.importPointsCsv(selectedStationId.value, text, replaceMode.value)
     bulkMsg.value = `CSV${replaceMode.value ? '覆盖' : ''}导入完成: 新增 ${added} 条,跳过(重复/坏行) ${skipped} 条`
