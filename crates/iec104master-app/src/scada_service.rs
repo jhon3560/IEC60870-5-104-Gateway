@@ -603,7 +603,28 @@ pub fn link_logs(
 // 运行时操作(活跃链路,异步)
 // ---------------------------------------------------------------------------
 
+/// P1-14: 运行控制(总召/对时/计数量/遥控)前置集群归属校验。
+/// 本节点不拥有该子站时返回明确错误,阻止 HA 所有权让出窗口内双节点同时
+/// 遥控同一 RTU(读类接口有代理;控制类操作不做代理,避免双控窗口扩大)。
+fn ensure_local_control(scada: &Arc<ScadaState>, station_id: &str) -> Result<(), String> {
+    if station_is_local(scada, station_id) {
+        return Ok(());
+    }
+    let owner = scada
+        .runtime
+        .cluster
+        .read()
+        .unwrap()
+        .clone()
+        .and_then(|cm| cm.owner_peer_of(station_id));
+    match owner {
+        Some(peer) => Err(format!("子站 {station_id} 由对端节点 {peer} 采集,请在对端执行控制")),
+        None => Err(format!("子站 {station_id} 不由本节点采集,拒绝控制")),
+    }
+}
+
 pub async fn send_gi(scada: &Arc<ScadaState>, station_id: &str) -> Result<(), String> {
+    ensure_local_control(scada, station_id)?;
     let st = scada
         .runtime
         .stations
@@ -618,6 +639,7 @@ pub async fn send_gi(scada: &Arc<ScadaState>, station_id: &str) -> Result<(), St
 }
 
 pub async fn send_clock_sync(scada: &Arc<ScadaState>, station_id: &str) -> Result<(), String> {
+    ensure_local_control(scada, station_id)?;
     let st = scada
         .runtime
         .stations
@@ -632,6 +654,7 @@ pub async fn send_clock_sync(scada: &Arc<ScadaState>, station_id: &str) -> Resul
 }
 
 pub async fn send_counter_read(scada: &Arc<ScadaState>, station_id: &str) -> Result<(), String> {
+    ensure_local_control(scada, station_id)?;
     let st = scada
         .runtime
         .stations
@@ -646,6 +669,7 @@ pub async fn send_counter_read(scada: &Arc<ScadaState>, station_id: &str) -> Res
 }
 
 pub async fn send_control(scada: &Arc<ScadaState>, args: ControlArgs) -> Result<(), String> {
+    ensure_local_control(scada, &args.station_id)?;
     let st = scada
         .runtime
         .stations
@@ -1250,5 +1274,75 @@ mod csv_import_tests {
             worker_free_elapsed < Duration::from_secs(1),
             "worker 被阻塞 {worker_free_elapsed:?}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P1-14: 运行控制集群归属校验
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod cluster_control_gating_tests {
+    use super::*;
+    use crate::scada_cluster::{ClusterConfig, ClusterManager};
+    use crate::scada_db::Database;
+
+    /// 集群启用但本节点非活跃(standby): 总召/遥控必须拒绝,不能双节点同控。
+    #[tokio::test]
+    async fn control_ops_reject_non_owned_station_in_cluster() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let scada = Arc::new(ScadaState::new(db.clone()));
+        scada.db.create_group("g", None).unwrap();
+        scada.db.create_station(1, "RTU1", "站").unwrap();
+
+        // 集群启用、active_standby、本节点 role 非 active → RTU1 非本节点采集。
+        let mut cfg = ClusterConfig::default();
+        cfg.enabled = true;
+        cfg.mode = "active_standby".into();
+        let cm = ClusterManager::new(cfg, db, scada.runtime.clone(), String::new());
+        assert!(!cm.owns("RTU1"), "standby 节点不应拥有 RTU1");
+        *scada.runtime.cluster.write().unwrap() = Some(cm);
+
+        for (name, res) in [
+            ("send_gi", send_gi(&scada, "RTU1").await),
+            ("send_clock_sync", send_clock_sync(&scada, "RTU1").await),
+            ("send_counter_read", send_counter_read(&scada, "RTU1").await),
+        ] {
+            let err = res.unwrap_err();
+            assert!(
+                err.contains("不由本节点采集") || err.contains("由对端"),
+                "{name} 应拒绝非本节点控制的子站,实际: {err}"
+            );
+        }
+        let args = ControlArgs {
+            station_id: "RTU1".into(),
+            kind: "single".into(),
+            ioa: 1,
+            value: 0.0,
+            select: false,
+            qu: 0,
+        };
+        let err = send_control(&scada, args).await.unwrap_err();
+        assert!(
+            err.contains("不由本节点采集") || err.contains("由对端"),
+            "send_control 应拒绝非本节点控制的子站,实际: {err}"
+        );
+    }
+
+    /// 集群未启用(单机)时控制放行: 不出现归属拒绝,而是走到「无活跃链路」等运行时错误。
+    #[tokio::test]
+    async fn control_ops_allowed_when_cluster_disabled() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let scada = Arc::new(ScadaState::new(db.clone()));
+        scada.db.create_group("g", None).unwrap();
+        scada.db.create_station(1, "RTU1", "站").unwrap();
+
+        // 不挂集群(默认 None)→ station_is_local 恒为 true,控制放行到运行层。
+        let err = send_gi(&scada, "RTU1").await.unwrap_err();
+        assert!(
+            err.contains("未在运行") || err.contains("无活跃链路") || err.contains("活跃链路不存在"),
+            "单机模式应放行到运行时错误,不得出现归属拒绝,实际: {err}"
+        );
+        assert!(!err.contains("不由本节点采集") && !err.contains("由对端"), "实际: {err}");
     }
 }
