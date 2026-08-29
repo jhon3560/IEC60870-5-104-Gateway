@@ -1,7 +1,7 @@
-# pi agent 编码任务 · P0 致命缺陷修复(第 1 批: 全部 10 项)
+# pi agent 编码任务 · P1 严重缺陷修复(第 2 批: 后端 14 项 P1-1..P1-14)
 
-> 背景: workbuddy 审计报告(AUDIT-2026-08-29.md)的 10 项 P0 已被 dsh 逐行核实,**全部属实**。
-> 本批修复全部 10 项 P0,是当前最优先工作。不破坏 104/102/Modbus/OPCUA/MQTT/存储。
+> 背景: workbuddy 审计(AUDIT-2026-08-29.md)的 P1 层(实际 30 项,报告误标 26)已被 dsh 逐行核实全部属实。
+> 本批修复后端 14 项(P1-1..P1-14)。不破坏 104/102/Modbus/OPCUA/MQTT/存储。
 > 完成后填末尾「pi 修复记录」,并把 docs/REVIEW_LOOP.md 顶部 `# STATUS` 改为 WAITING_REVIEW。
 > 版本: 2026-08-29
 
@@ -15,98 +15,112 @@
 
 ---
 
-## P0-1 周期总召/电度召唤/时钟同步三项永不执行 (fix(runtime))
+## P1-1 TLS 从站路径无 S 帧处理分支 (fix(core))
 
-- 文件: crates/iec104master-app/src/scada_runtime.rs(约 582/589/596 行)
-- 问题: 三处 `last_gi/last_counter/last_clock` 的 `.map(|t| ...).unwrap_or(false)`,初值 None → due 恒 false → 永不触发(同文件 609 行 Influx 快照是 `.unwrap_or(true)` 正确写法)。
-- 修复: 三处 `.unwrap_or(false)` 统一改 `.unwrap_or(true)`。
-- 测试: 补断言 gi_interval=1 时 3 秒内收到 ≥2 次 C_CI_NA_2。
+- 文件: crates/iec104sim-core/src/slave.rs(约 2196-2247)
+- 问题: TLS 从站分派只有 U 帧(`ctrl1&0x03==0x03`)与 I 帧(`ctrl1&0x01==0`)分支,S 帧(`ctrl1&0x03==0x01`)被静默丢弃 → 主站只回 S 帧确认时从站 ack_ssn 永不前进,k 窗口在 TLS 上失效。
+- 修复: 在 I 帧分支前补 `else if ctrl1 & 0x03 == 0x01 { observe_recv_sframe(...) }`,与明文路径(约 1714-1716)一致。
+- 测试: 现有 TLS 用例保持通过;尽量补一条 TLS 下主站 S 帧确认推进 ack_ssn 的用例。
 
-## P0-2 HA 多数派公式在偶数节点失效 (fix(cluster))
+## P1-2 I 帧最小长度硬编码 12,绕过参数化 layout (fix(core))
 
-- 文件: crates/iec104master-app/src/scada_cluster.rs:558
-- 问题: `(healthy_peers + 1) >= (total + 1) / 2` 对 4/6 节点是"≥半数"而非"过半数",网络分区可脑裂双采集。
-- 修复: 改 `(healthy_peers + 1) * 2 > total`;抽出纯函数 `fn is_eligible(healthy_peers: usize, total: usize) -> bool`。
-- 测试: 补 2/3/4/5/6 节点全矩阵单测(含 2|2 分区两侧均 false)。
+- 文件: master.rs:1875/1908、slave.rs:1724/2247
+- 问题: 四处 `data.len() >= 12` 硬编码,非默认布局(如 1/1/1 时 min_frame_len=10)的 10~11 字节合法 I 帧被丢弃。
+- 修复: 四处统一改 `data.len() >= layout.min_frame_len()`(确认对应作用域内 layout 可用)。
+- 测试: 现有用例保持通过。
 
-## P0-3 主站写失败不回滚序号,k 窗口槽位泄漏 (fix(core))
+## P1-3 未知 ASDU 类型静默伪装成 M_SP_NA_1 (fix(core))
 
-- 文件: crates/iec104sim-core/src/master.rs `send_async_frame`(约 1439-1492)
-- 问题: 写 socket 前已 `pending_acks.push_back(ssn)` + `ssn = seq_inc(ssn)`(1442-1443),之后 6 处 `return Err`(1465/1470/1473/1478/1489/1491)均不回滚 → N(S) 空洞 + 槽位泄漏。
-- 修复: 在 ssn 已提交后的每条写失败 return Err 前回滚:
-  ```rust
-  let mut s = protocol.lock().unwrap();
-  s.ssn = seq_dec(s.ssn);
-  s.pending_acks.pop_back();
-  ```
-  注意: 当前写失败路径有的已不在 protocol 锁作用域内(1463 起 tls_mutex 分支在 1439 的锁作用域之外),需重新组织——把"回滚"封装成闭包或把写失败路径包进能拿到 protocol 锁的位置。mutex 锁失败(1465)、write 0(1470)、写超时(1473-1474)、写错误(1478)、plain write_all 失败(1489)、TLS 缺 mutex(1491)全部要回滚。
-- 新增 helper(紧邻 463 行 seq_inc): `fn seq_dec(n: u16) -> u16 { n.wrapping_sub(1) & 0x7FFF }`。
-- 测试: 尽量补一条"写失败后 ssn/pending_acks 回滚"的单测(可注入失败流)。
+- 文件: crates/iec104sim-core/src/master.rs:2098
+- 问题: `AsduTypeId::from_u8(asdu_type).unwrap_or(MSpNa1)` 使未知类型点以单点遥信入库,与真实点互相覆盖。
+- 修复: 解析失败时跳过该帧并 `log::warn!`,不要兜成 MSpNa1。
+- 测试: 补未知 type id 帧被跳过(不入库)的用例。
 
-## P0-4 主站 k 窗口等待无总超时,可永久阻塞 (fix(core))
+## P1-4 从站发送队列绕过 MAX_QUEUE_BYTES 无界增长 (fix(core))
 
-- 文件: crates/iec104sim-core/src/master.rs:1425-1437
-- 问题: k 窗口等待循环仅 `state != Connected` 或 `need_wait == false` 可退出,对端停 ACK 但 TESTFR 存活时永不退出,且全程持有 send_lock。
-- 修复: 与 STARTDT 等待(1405-1417)一致,加 `t1` 级总 deadline,超时 `return Err(MasterError::SendError("k 窗口等待 ACK 超时"))`。
+- 文件: crates/iec104sim-core/src/slave.rs(17 处 `queue.lock().await.extend_from_slice(...)`,见 1673/1686/1700/1707/1739/1774/1799/1812/1872/1902/1960/2025/2045/2098/2892/2910/2990)
+- 问题: 这些直接 `extend_from_slice`,无 `bounded_extend`(约 1580)的 4MB 上限,GI 批量上送/命令应答时对端读得慢可 OOM。
+- 修复: 把这些路径统一改走 `bounded_extend`(或等价的有界入队),保留丢弃计数/告警。
+- 测试: 现有用例保持通过;补一条超限丢弃的用例(如可行)。
 
-## P0-5 从站周期任务持两把锁 await(最长 1s/点) (fix(core))
+## P1-5 日志热路径每条报文完整解析 (fix(core))
 
-- 文件: crates/iec104sim-core/src/slave.rs(约 1299-1336)
-- 问题: `cyclic_stations.read()`(1301)+ `cyclic_connections.write()`(1303)两把锁持锁期间,内层循环对每点 `wait_window(...).await`(1319,每点最多 1s)。1000 点 × 停滞客户端 = 写锁被占 ~1000s,accept/stop/遥控全冻结。
-- 修复目标: **不在持 `cyclic_connections` 写锁期间做任何 await**。推荐结构:
-  1. 先 `cyclic_stations.read()` 快照出要发送的点(克隆 DataPoint 或所需字段),立即 drop;
-  2. 对每个连接: 短暂取 `cyclic_connections.write()` 仅用于 clone `Arc<SharedSeq>`/`Arc<SharedQueue>` 与读取 `last_sent`,立即 drop 写锁;
-  3. 锁外逐点 `wait_window(&seq_clone, k).await` + 编码 + `bounded_extend(&queue_clone, ...)`;
-  4. 最后短暂重取写锁更新 `last_sent`。
-- 测试: 现有 slave 周期/变位用例保持通过即可。
+- 文件: crates/iec104sim-core/src/log_collector.rs:155-163(`enrich_detail` → `format_single_object_detail` → `parse_frame_full`)
+- 问题: 收包线程对每一帧同步做完整解析 + hex_of,GI 高峰期拖慢收包。
+- 修复: 把 `enrich_detail` 的解析从"收包即做"改为"按需(前端拉取展示时)做",或对已解析结果做缓存。保持对外返回的 detail 语义不变。
+- 测试: 现有日志用例保持通过。
 
-## P0-6 Modbus 解码切片越界 panic,链路静默冻结 (fix(modbus))
+## P1-6 集群 evaluate 全段同步阻塞跑在 tokio worker (fix(cluster))
 
-- 文件: crates/iec104master-app/src/modbus/master.rs
-- 问题: `regs_to_u32`(306-312)/`decode_num`(315-323)/`read_bits_area`(396-399)/`read_regs_area`(432-436)对设备短响应无长度校验,切片/下标越界 panic;UDP transport 的 read_registers/read_bits 也不校验 `byte_cnt` 与请求数一致。
-- 修复:
-  1. `regs_to_u32`/decode_num 用 `regs.get(0)`/`regs.get(1)` 并 `ok_or("寄存器数据不足")` 返回 Err(改函数签名为 Result);
-  2. `read_regs_area`: `offset+width` 越界时返回 Err;`read_bits_area`: `bits.get(k)` 缺位返回 Err;
-  3. `poll_loop`(491-513)内 `catch_unwind`,退出前发 `MasterState::Error`(失败时);
-  4. 保存 `poll_handle`(已存于 inner.poll_handle)并周期性检查 `is_finished`(或 panic 时发 Error)。
-- 测试: 补短响应返回 Err 而非 panic 的用例。
+- 文件: crates/iec104master-app/src/scada_cluster.rs:457-707(`async fn evaluate`,体内零 await,含 ureq 3s×N + 仲裁 3s + 配置拉取 5s + SQLite 全量导入)
+- 问题: 心跳 2s 一次,单次 evaluate 可占 worker 数秒~数十秒,阻塞协议路径。
+- 修复: 把 evaluate 的同步主体(心跳 HTTP、配置拉取、SQLite 导入)整体移入 `tokio::task::spawn_blocking`(或改 async reqwest),async 外壳只做状态读写。
+- 测试: 现有 cluster 用例保持通过。
 
-## P0-7 OPC UA 在 async 内阻塞 join(),无超时 (fix(opcua))
+## P1-7 服务层同步函数被 axum handler 直接调用 (fix(gateway))
 
-- 文件: crates/iec104master-app/src/opcua/mod.rs:218-222
-- 问题: `disconnect()`(async fn)里对 `poll_thread`/`session_thread` 直接 `h.join()`,最多阻塞 tokio worker 10s 甚至永久。
-- 修复: 改 `tokio::task::spawn_blocking(move || h.join())` + `tokio::time::timeout(...)`,超时后放弃 join(detach)。
+- 文件: crates/iec104master-app/src/bin/scada_gatewayd.rs 路由(约 437 `/trend`、444 `all_status`、以及 config_changed 相关)
+- 问题: `trend_query`(16×10s HTTP)、`all_status`(N×5s)、`config_changed`(SQLite+序列化)同步跑在 worker 上,而写路由(423/425/430)已包 `spawn_blocking_result`。
+- 修复: 所有含 SQLite/ureq 的读 handler 统一包 `spawn_blocking_result`(52 行已有该 helper)。
+- 测试: 现有 REST 用例保持通过。
 
-## P0-8 硬编码默认口令 + 默认不强制改密 (fix(security))
+## P1-8 SQLite 未设 busy_timeout,并发写 SQLITE_BUSY (fix(db))
 
-- 文件: crates/iec104master-app/src/bin/scada_gatewayd.rs:648-650 + crates/iec104master-app/src/scada_auth.rs
-- 问题: `admin/hxzn@8888` 硬编码(公开),`SCADA_GATEWAY_REQUIRE_PWD_CHANGE` 默认 false,生产部署即被利用。
-- 修复(保守,不破坏局域网访问设计):
-  1. `SCADA_GATEWAY_REQUIRE_PWD_CHANGE` 默认改 `1`(即未改密前拒绝配置写/遥控);
-  2. 启动时若检测到默认口令未修改,显式 `log::warn!` 告警(引导用户改密);
-  3. 口令复杂度: scada_auth.rs 中改密校验(约 173 行附近)从"仅 ≥6 位"提升为"≥8 位"(长度 + 至少含字母和数字)。
-- 保留 `0.0.0.0:9090` 默认绑定(局域网访问是设计目标),由强制改密缓解凭据风险。
+- 文件: crates/iec104master-app/src/scada_db.rs:175(及 185 的第二处 PRAGMA)
+- 问题: 全库仅 WAL+foreign_keys,无 busy_timeout;SOE 归档(每 200ms 事务)与配置写/集群导入并发写直接 database is locked,SOE 静默丢批。
+- 修复: 两处 PRAGMA 批加 `PRAGMA busy_timeout=5000;`。
+- 测试: 现有 db 用例保持通过。
 
-## P0-9 遥控下发零确认 (fix(ui))
+## P1-9 集群配置同步丢 protocol 与 Modbus 参数列 (fix(db))
 
-- 文件: master-frontend/src/components/ControlDialog.vue(约 175-216 / 395)
-- 问题: `send()` 直接 invoke 遥控命令,无二次确认;Enter 键(211-216)也直接 send。
-- 修复: 发送前强制二次确认弹窗(显示 CA/IOA/命令类型/值/控制模式),确认后才 invoke;Enter 键不再直接 send(改为仅当确认弹窗打开时回车=确认)。参考同项目 DebugConsole.vue 的 window.confirm 模式。
+- 文件: crates/iec104master-app/src/scada_db.rs:1496-1518(集群 import_config 的 INSERT)
+- 问题: 同步 INSERT links(17 参数)缺 protocol/modbus_slave_id/modbus_baud/modbus_data_bits/modbus_stop_bits/modbus_parity;INSERT points(12 参数)缺 modbus_area/modbus_data_type/modbus_byte_order。同步后 Modbus/IEC102/OPCUA 链路回退 iec104、点表映射清空 → HA 切换后按错误协议采集。
+- 修复: 补全两处 INSERT 的列与参数(参照同文件 create_link 736-738 / create_point 811-812 的完整列)。
+- 测试: 补集群同步后 protocol/modbus 列保留的用例(或现有 HA 用例扩展)。
 
-## P0-10 路径白名单覆盖整个 HOME (fix(security))
+## P1-10 后台任务 panic 后无人感知 (fix(runtime))
 
-- 文件: crates/iec104master-app/src/commands.rs `path_is_allowed`(1172-1195)
-- 问题: 白名单含 `home.clone()` 整根,可覆盖 `~/.ssh`、`~/.bashrc` 等任意文件。
-- 修复:
-  1. 移除整根 HOME,仅保留 `Documents`/`Downloads`/`Desktop`/`temp_dir`;
-  2. 拒绝任何路径组件以 `.` 开头的隐藏文件/目录(防写入点文件、启动目录)。
-- 测试: 补 `path_is_allowed` 单测(~/Documents/a.csv 允许、~/.bashrc 拒绝、~/a.txt 拒绝)。
+- 文件: crates/iec104master-app/src/scada_runtime.rs:978-988(`spawn_task`)+ 411/524 调用点丢弃返回值
+- 问题: JoinHandle 被丢弃,panic 的 JoinError 无人观测,任务静默死亡但链路状态仍显示在线。
+- 修复: 让 `spawn_task` 内部包一层(捕获 panic / JoinError 落 `log::error!`);或统一监督任务检查 is_finished 并触发 reconcile。至少保证 panic 可见。
+- 测试: 现有用例保持通过。
+
+## P1-11 SOE 归档通道无界 + 发送失败静默 (fix(runtime))
+
+- 文件: crates/iec104master-app/src/scada_runtime.rs:241(unbounded)+ 820(`let _ =` 吞错)
+- 问题: unbounded 通道在 SQLite 持锁/磁盘慢时 SOE 内存无界堆积;归档线程 panic 后 send 全 Err 且被 `let _` 吞掉 → SOE 永久丢失无告警。
+- 修复: 改 `sync_channel(20_000)` + `try_send` 并统计 dropped 计数;send Err 时 `log::error!` + 递增计数器。
+- 测试: 现有 SOE 用例保持通过。
+
+## P1-12 Influx 写入失败整批(最多 2000 行)无条件丢弃 (fix(influx))
+
+- 文件: crates/iec104master-app/src/scada_influx.rs:421-440(`flush`)
+- 问题: `buf.clear()` 先于 match result,失败即丢整批,无重试。
+- 修复: 失败时保留 buf 内容(或写磁盘 spool)下次循环重试;设最大保留上限,超限按 `dropped_lines` 计数丢弃。
+- 测试: 现有 influx 用例保持通过;补失败重试/丢弃计数用例(如可行)。
+
+## P1-13 配置同步加密双向 fail-open (fix(cluster))
+
+- 文件: crates/iec104master-app/src/scada_cluster.rs:727-761(encrypt/decrypt_sync_payload)
+- 问题: 加密失败回退明文、解密失败回退原文解析(750/753/759),令牌为空时也直接明文;revision 仅时间戳×1000+随机数,无签名无重放防护。
+- 修复(保守分两步,先做 fail-closed):
+  1. `decrypt_sync_payload` 解密失败/base64 失败/过短时返回 `Err`(不再回退原文);`encrypt_sync_payload` 加密失败返回 `Err`;
+  2. `/api/cluster/config-sync`(gatewayd.rs:490-504)在集群未启用时直接拒绝明文(不再 `unwrap_or(body)`);
+  3. (可选,本批不做)完整 HMAC+nonce+时间窗,留待后续。
+- 测试: 补解密失败不再回退原文的用例。
+
+## P1-14 遥控/总召/对时未做集群归属校验 (fix(gateway))
+
+- 文件: crates/iec104master-app/src/scada_service.rs:606-660(send_gi/send_clock_sync/send_counter_read/send_control)
+- 问题: 四个运行控制函数直接取活跃链路发送,未像 station_detail/list_link_status/trend_query 那样前置 `station_is_local`/代理;HA 所有权让出窗口内可双节点同时遥控同一 RTU。
+- 修复: 四个函数统一前置 `station_is_local` 校验(本节点不拥有时返回明确错误;若项目已有 `owner_peer_of` 代理则代理)。
+- 测试: 现有控制用例保持通过。
 
 ---
 
 ## 完成标准
 
-1. `cargo test --workspace` 全绿(现有 38 套件 + 新增,0 失败);
+1. `cargo test --workspace` 全绿(0 失败);
 2. `cd master-frontend && npx vue-tsc -b && npm test` 全绿;
 3. 每项独立提交,中文 commit;
 4. 末尾填「pi 修复记录」并把 REVIEW_LOOP.md 顶部 `# STATUS` 改为 WAITING_REVIEW。
@@ -115,29 +129,30 @@
 
 ## pi 修复记录
 
-(待 pi 填写: 逐项结果 / commit 号 / 测试结果)
+> 批次: P1 后端 14 项(P1-1..P1-14),模型 deepseek/deepseek-v4-flash,2026-08-29。
+> 全部独立提交,中文 commit;仅改任务书指定文件,未触碰时序库存储模式。
 
----
+| 项 | 修复 | commit | 测试 |
+|---|---|---|---|
+| P1-1 | TLS 从站分派补 S 帧分支(`ctrl1&0x03==0x01` → observe_recv_sframe),与明文路径一致;新增诊断访问器 `SlaveServer::peer_ack_ssn` | `bec72ea` | 新增 `tls_sframe_ack_opens_k_window`(k=2 下 spontaneous 批量上送,主站 S 帧确认须把 ack_ssn 推进到 ≥500,无修复时卡 0);tls_e2e 全绿 |
+| P1-2 | master.rs ×2 / slave.rs 明文+TLS ×2 的 `data.len() >= 12` 统一改 `layout.min_frame_len()` | `30dbc2c` | 现有 layout/master/slave 用例全绿 |
+| P1-3 | 未知 ASDU 类型不再 `unwrap_or(MSpNa1)`,改为跳过 + `log::warn!` | `82582e2` | 新增 `unknown_asdu_type_frame_is_skipped_not_stored`(type=250 帧不入库) |
+| P1-4 | 从站发送队列 17 处直接 `extend_from_slice` 统一改走 `bounded_extend`(4MB 上限,含 outcome.replies 逐帧、encode_segment_and_enqueue、ACT_TERM) | `59cdfdb` | 现有 slave/控制/GI 用例全绿 |
+| P1-5 | `enrich_detail` 从收包热路径移到读取路径(get_all/get_recent/export 按需解析),对外 detail 语义不变 | `2114331` | log_collector 7 用例全绿 |
+| P1-6 | `evaluate` 同步主体(心跳 HTTP/仲裁/配置拉取/SQLite 导入)整体移入 `spawn_blocking`,异步外壳 `evaluate_async` 仅投递 | `dfc2eb8` | scada_cluster 5 用例全绿 |
+| P1-7 | `/trend`、`/status`(local+聚合)、`/cluster/config-dump`、`/cluster/config-sync` 读/导入 handler 统一包 `spawn_blocking_result` | `ac2ce3b` | 现有 REST/service 用例全绿 |
+| P1-8 | 两处 PRAGMA 批补 `PRAGMA busy_timeout=5000;`(open 与 open_in_memory) | `e353d5d` | scada_db 用例全绿 |
+| P1-9 | `import_config` 的 links INSERT 补 protocol/modbus_slave_id/baud/data_bits/stop_bits/parity,points INSERT 补 modbus_area/data_type/byte_order | `397912f` | 新增 `cluster_import_config_keeps_protocol_and_modbus_columns`(export→import 往返保留;无修复时 FAILED) |
+| P1-10 | `spawn_task` 内包 `catch_unwind`,panic 落 `log::error!`(含消息),不再静默死亡 | `6bffef0` | 新增 `spawn_task_catches_panic_and_completes` |
+| P1-11 | SOE 归档通道 `unbounded_channel` → `channel(20_000)`;`try_send` + 丢弃计数 `soe_dropped` + Full/Disconnected 告警 | `a3f88ab` | scada_runtime 用例全绿 |
+| P1-12 | Influx `flush` 失败不再 `buf.clear()` 整批丢弃:保留 buf 重试,`MAX_RETRY_LINES=20_000` 上限丢最旧计数,`RETRY_BACKOFF=5s` 防紧循环 | `7bae91c` | 新增 `sink_retries_batch_after_failure_and_counts_drops`(先败 2 次后同批重试成功,ok_lines=2,dropped=0) |
+| P1-13 | `encrypt/decrypt_sync_payload` 失败返回 `Err`(不再回退明文/原文);`/api/cluster/config-sync` 集群未启用直接拒绝(不再 `unwrap_or(body)`);pull_config 解密失败丢弃 | `1fa283b` | `sync_payload_encrypt_roundtrip` 更新:令牌不符/base64 损坏/过短均 Err |
+| P1-14 | send_gi/send_clock_sync/send_counter_read/send_control 前置 `ensure_local_control`(station_is_local),非本节点返回明确错误,不做代理避免双控窗口扩大 | `3e1078f` | 新增 `cluster_control_gating_tests`(standby 拒绝 / 单机放行) |
 
-### 修复结果(2026-08-29,pi 完成)
+### 验证结果
 
-| 项 | 结果 | commit | 新增/验证测试 |
-|----|------|--------|--------------|
-| P0-1 周期总召/电度召唤/时钟同步永不执行 | ✅ 三处 `unwrap_or(false)`→`unwrap_or(true)`;已验证还原后测试失败、修复后通过 | `2163ebd` | `periodic_gi_repeats_with_gi_interval_1`(gi_interval=1 时 3s 内 ≥2 次 C_CI_NA_2) |
-| P0-2 HA 多数派公式偶数节点失效 | ✅ 改严格过半 `(h+1)*2 > total`,抽纯函数 `is_eligible` | `474aa69` | `strict_majority_matrix_2_to_6_nodes`(含 2\|2、3\|3 分区两侧均不合格) |
-| P0-3 主站写失败不回滚序号 | ✅ 新增 `seq_dec`,6 条写失败路径统一经 `rollback_ssn` 闭包回滚(锁失败/write 0/超时/错误/plain 失败/TLS 缺 mutex) | `c7dacae` | `send_failure_rolls_back_ssn_and_pending_acks`(SO_LINGER(0) RST 注入;还原后测试失败) |
-| P0-4 k 窗口等待无总超时 | ✅ 加 t1 级总 deadline,超时返 `SendError(k 窗口等待 ACK 超时)` | `62be86c` | `k_window_wait_times_out_after_t1`(窗口满+对端停 ACK,t1=1s 后返回;还原后测试永久阻塞被 timeout 击杀) |
-| P0-5 从站周期任务持两锁 await | ✅ 重构为:站/点快照→短暂取写锁克隆 seq/queue/last_sent→锁外逐点 `wait_window`+编码+入队→短暂回写 last_sent(逐键插入) | `cfe57a1` | 既有 slave 周期/变位用例全绿(46 项) |
-| P0-6 Modbus 解码越界 panic | ✅ `regs_to_u32`/`decode_num` 改 Result+`get(0/1)`;`read_regs_area`/`read_bits_area` 越界返 Err;UDP `byte_cnt` 与请求数一致性校验;`poll_loop` 包 `catch_unwind` panic 兜底置 Error | `035b548` | `short_registers_return_err_not_panic`、`area_decode_short_response_returns_err`、`udp_short_response_rejected` |
-| P0-7 OPC UA async 内阻塞 join | ✅ 改 `spawn_blocking(move || h.join())` + 12s `timeout`,超时 detach;锁守卫随 let 释放避免 future 非 Send | `1964748` | 既有 opcua 用例全绿(3 项) |
-| P0-8 硬编码默认口令+不强制改密 | ✅ `SCADA_GATEWAY_REQUIRE_PWD_CHANGE` 默认 `1`;启动检测默认口令未改时 `log::warn!` 告警;改密复杂度 ≥8 位且含字母+数字 | `166be8d` | `change_password_complexity_policy`(短/纯数字/纯字母拒绝,含字母数字通过) |
-| P0-9 遥控下发零确认 | ✅ 发送前二次确认弹窗(CA/IOA/命令类型/值含位串 hex/控制模式);确认后才 invoke;Enter 不再直发(确认弹窗打开时回车=确认,带防重复触发);Escape 在确认层只关确认层 | `343a059` | vue-tsc 0 错 + 前端 73 测试全绿 |
-| P0-10 路径白名单覆盖整个 HOME | ✅ 移除 `home.clone()` 整根;拒绝任何以 `.` 开头的路径组件;保留 Documents/Downloads/Desktop/temp_dir | `fdedb66` | `path_whitelist_rejects_home_root_and_hidden`(Documents/a.csv 允许、.bashrc/.ssh/a.txt 拒绝) |
-
-### 验收结果(2026-08-29)
-
-- `cargo test --workspace`:**38 套件全绿,0 失败**(现有 74+197+18+15+… 全部通过;基线中偶发的端口占用型 `master_emits_cot8_broadcast_gi_deactivation` 本次亦通过)。
-- `cd master-frontend && npx vue-tsc -b`:**0 错误**;`npm test`:14 文件 / 73 用例全绿。
-- 每项独立提交,中文 commit,格式 `fix(scope): 简述(动机/影响)`;共 10 个提交:`2163ebd 474aa69 c7dacae 62be86c cfe57a1 035b548 1964748 166be8d 343a059 fdedb66`。
-- 仅改动任务书指定文件(runtime/cluster/core master+slave/modbus/opcua/auth/gatewayd/ControlDialog+i18n/commands),未触碰其它模块与时序库存储模式。
-- `docs/REVIEW_LOOP.md` 顶部 `# STATUS` 已改为 **WAITING_REVIEW**。
+- `cargo test --workspace`: 全绿,0 失败(核心 200 + 应用 86 + 全部集成套件)。
+- `cd master-frontend && npx vue-tsc -b`: 0 错误。
+- `cd master-frontend && npm test`: 73/73 通过。
+- 未触碰时序库存储模式;未改动任务书未提及模块(仅 slave.rs/master.rs/log_collector.rs/tls_e2e.rs + app 侧任务书指定文件)。
+- 说明: P1-4 任务书列 17 处行号已因 P0 修复偏移,按当前代码逐一覆盖全部 `queue.lock().await.extend_from_slice`(明文读循环 15 处 + encode_segment_and_enqueue 2 处 + ACT_TERM 1 处)。

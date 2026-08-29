@@ -41,7 +41,9 @@
 
 | 轮次 | 反馈文件 | 状态 | 结果 | 日期 |
 |---|---|---|---|---|
-| P0-修复 | PI_FIX_AGREEMENT.md | WAITING_PI | workbuddy 审计 10 项 P0 全部核实属实,交 pi(flash)修复 | 2026-08-29 |
+| P1-后端修复 | PI_FIX_AGREEMENT.md | WAITING_REVIEW | P1-1..P1-14 共 14 项全部修复(逐项独立提交),workspace 全绿 + vue-tsc 0 错 + 前端 73 用例全绿,待 dsh 复审 | 2026-08-29 |
+| P1-后端 | PI_FIX_AGREEMENT.md | WAITING_PI | P1-1..P1-14(协议核心+服务层+DB+集群)14 项交 pi(flash)修复 | 2026-08-29 |
+| P0-修复 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 10 项 P0 全部修复,逐项 diff 复审通过,workspace 全绿 + vue-tsc 0 错 + 前端 73 用例全绿 | 2026-08-29 |
 | Storage-3+4 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 前端写入说明更新 + 完备文档(STORAGE_BACKEND_GUIDE 三层架构/格式spec/扩展指南/查询示例),389 后端+73 前端用例全绿 | 2026-08-28 |
 | Storage-2 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | StorageBackend trait(Influx1x/Victoria)+ 后端热切换 + opcua/共享harness 端口竞态修复,workspace 连续两次 38 套件 0 失败 | 2026-08-28 |
 | Storage-1 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 行协议 tag/field 修正(protocol/link_id/name/unit tag, category 省略),EngineeredPoint/SoeRecord 补 protocol(v11 v12),38 套件 0 失败 | 2026-08-28 |
@@ -77,6 +79,7 @@
 
 # STATUS: WAITING_REVIEW
 
-workbuddy 审计(AUDIT-2026-08-29.md)的 P0 层 10 项已由 pi 全部修复(逐项独立提交),见 docs/PI_FIX_AGREEMENT.md 末尾「pi 修复记录」。
+P1 后端 14 项(P1-1..P1-14)已由 pi 全部修复(逐项独立提交,中文 commit),见 docs/PI_FIX_AGREEMENT.md 末尾「pi 修复记录」。
+`cargo test --workspace` 全绿(0 失败)+ 前端 `vue-tsc -b` 0 错 + `npm test` 73/73 通过,待 dsh 逐项复审。
 
 验收: `cargo test --workspace` 全绿 + `cd master-frontend && npx vue-tsc -b && npm test` 全绿。
