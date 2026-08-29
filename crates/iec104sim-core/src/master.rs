@@ -2413,18 +2413,12 @@ fn build_gi_command(layout: &crate::layout::AsduLayout, ca: u16, qoi: u8, cot: u
 }
 
 fn build_clock_sync_command(layout: &crate::layout::AsduLayout, ca: u16) -> Vec<u8> {
+    // P2-14: 复用 asdu_encode::encode_cp56time2a —— 含星期(DOW)位与正确位布局,
+    // 严格校验 DOW 的从站可正常对时;同时省去 format!().parse() 的重复堆分配。
     let now = chrono::Utc::now();
-    let ms = (now.timestamp_subsec_millis() as u16) + ((now.format("%S").to_string().parse::<u16>().unwrap_or(0)) * 1000);
-    let min = now.format("%M").to_string().parse::<u8>().unwrap_or(0);
-    let hour = now.format("%H").to_string().parse::<u8>().unwrap_or(0);
-    let day = now.format("%d").to_string().parse::<u8>().unwrap_or(1);
-    let month = now.format("%m").to_string().parse::<u8>().unwrap_or(1);
-    let year = (now.format("%Y").to_string().parse::<u16>().unwrap_or(2024) % 100) as u8;
-    let ms_bytes = ms.to_le_bytes();
-
     let mut f = i_frame_prefix(layout, 103, 0x01, 6, ca);
     layout.write_ioa(&mut f, 0);
-    f.extend_from_slice(&[ms_bytes[0], ms_bytes[1], min, hour, day, month, year]);
+    f.extend_from_slice(&crate::asdu_encode::encode_cp56time2a(now, false));
     finish_i_frame(f)
 }
 
@@ -2925,6 +2919,24 @@ mod tests {
         let frame = build_clock_sync_command(&crate::layout::AsduLayout::default(), 0xFFFF);
         assert_eq!(frame[10], 0xFF);
         assert_eq!(frame[11], 0xFF);
+    }
+
+    /// P2-14: 对时帧 CP56Time2a 必须带星期(DOW)字段(此前手搓编码恒为 0,
+    /// 严格校验 DOW 的从站会拒收)。帧布局: APCI(6)+ASDU头(6)+IOA(3)+CP56(7),
+    /// CP56 起始于索引 15,其中 b4 = (DOW<<5)|day, DOW∈[1,7] 故高 3 位非 0。
+    #[test]
+    fn build_clock_sync_cp56_has_dow_bits() {
+        let frame = build_clock_sync_command(&crate::layout::AsduLayout::default(), 1);
+        assert_eq!(frame.len(), 22, "帧长应含 7 字节 CP56Time2a");
+        let cp56 = &frame[15..22];
+        assert_eq!(cp56.len(), 7);
+        let dow = cp56[4] >> 5;
+        assert!((1..=7).contains(&dow), "DOW 应为 1..=7,实际 {dow}({:#04x})", cp56[4]);
+        assert_eq!(cp56[2] & 0x80, 0, "IV 位应为 0(有效时间)");
+        // 时分秒字段不得越界(encode_cp56time2a 按位域截断,非 format 解析)。
+        assert_eq!(cp56[2] & 0x3F, cp56[2], "minute 应限制在 6 位");
+        assert_eq!(cp56[3] & 0x1F, cp56[3], "hour 应限制在 5 位");
+        assert_eq!(cp56[5] & 0x0F, cp56[5], "month 应限制在 4 位");
     }
 
     #[test]
