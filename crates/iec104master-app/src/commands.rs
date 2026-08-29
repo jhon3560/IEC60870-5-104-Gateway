@@ -1167,8 +1167,10 @@ pub async fn set_logging_enabled(
 
 #[tauri::command]
 
-/// H10: 路径白名单——拒绝任意路径读写。允许范围: 用户主目录、文档、下载、
+/// H10: 路径白名单——拒绝任意路径读写。允许范围: 用户文档/下载/桌面、
 /// 系统临时目录(经规范化后判定,防 .. 穿越)。
+/// P0-10: 移除整根 HOME(原含 home.clone() 可覆盖 ~/.ssh、~/.bashrc 等任意文件),
+/// 并拒绝任何以 `.` 开头的路径组件(隐藏文件/目录)。
 fn path_is_allowed(path: &str) -> bool {
     let Ok(p) = std::path::Path::new(path).canonicalize() else {
         // 目标不存在(写场景): 校验其父目录。
@@ -1181,9 +1183,12 @@ fn path_is_allowed(path: &str) -> bool {
         };
         return path_is_allowed(&parent.to_string_lossy());
     };
+    // P0-10: 拒绝任何路径组件以 `.` 开头(如 ~/.ssh、~/.bashrc)。
+    if p.iter().any(|c| c.to_string_lossy().starts_with('.')) {
+        return false;
+    }
     let home = std::env::var("HOME").unwrap_or_default();
     let dirs = [
-        home.clone(),
         std::env::var("XDG_DOCUMENTS_DIR").unwrap_or_default(),
         format!("{home}/Documents"),
         format!("{home}/Downloads"),
@@ -1403,8 +1408,7 @@ mod tests {
 
     #[test]
     fn tls_version_str_maps_all_variants() {
-        assert_eq!(tls_version_str(TlsVersionPolicy::Auto), "auto");
-        assert_eq!(tls_version_str(TlsVersionPolicy::Tls12Only), "tls12_only");
+        assert_eq!(tls_version_str(TlsVersionPolicy::Auto), "auto");        assert_eq!(tls_version_str(TlsVersionPolicy::Tls12Only), "tls12_only");
         assert_eq!(tls_version_str(TlsVersionPolicy::Tls13Only), "tls13_only");
     }
 
@@ -1477,5 +1481,36 @@ mod tests {
             let decoded = nva as f32 / 32767.0;
             assert_eq!(super::normalized_raw_string(decoded), nva.to_string(), "nva={}", nva);
         }
+    }
+
+    /// P0-10 回归: 路径白名单不再覆盖整根 HOME,且拒绝隐藏文件/目录。
+    #[test]
+    fn path_whitelist_rejects_home_root_and_hidden() {
+        use std::fs;
+        // 独立临时 HOME(置于 target/ 下,避免落在 temp_dir 白名单内干扰断言)。
+        let base = std::env::current_dir().unwrap().join("target");
+        let home = base.join(format!("p0-10-home-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join("Documents")).unwrap();
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::env::set_var("HOME", &home);
+
+        // ~/Documents/a.csv 允许(白名单内,无隐藏组件)。
+        assert!(path_is_allowed(&home.join("Documents/a.csv").to_string_lossy()),
+            "~/Documents/a.csv 应允许");
+        // ~/.bashrc 拒绝(隐藏文件,且已被移出白名单根)。
+        assert!(!path_is_allowed(&home.join(".bashrc").to_string_lossy()),
+            "~/.bashrc 应拒绝");
+        // ~/.ssh/config 拒绝(隐藏目录)。
+        assert!(!path_is_allowed(&home.join(".ssh/config").to_string_lossy()),
+            "~/.ssh/config 应拒绝");
+        // ~/a.txt 拒绝(不在 Documents/Downloads/Desktop/temp 白名单内)。
+        assert!(!path_is_allowed(&home.join("a.txt").to_string_lossy()),
+            "~/a.txt 应拒绝");
+        // 临时目录内允许。
+        assert!(path_is_allowed(&std::env::temp_dir().to_string_lossy()),
+            "系统临时目录应允许");
+
+        let _ = fs::remove_dir_all(&home);
     }
 }
