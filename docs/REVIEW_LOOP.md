@@ -41,7 +41,7 @@
 
 | 轮次 | 反馈文件 | 状态 | 结果 | 日期 |
 |---|---|---|---|---|
-| P2-高价值 | PI_FIX_AGREEMENT.md | WAITING_PI | P2-12/14/20/36/37/38(协议正确性+安全加固)6 项交 pi(flash)修复 | 2026-08-29 |
+| P2-高价值修复 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 6 项全修复(N(S)跳号计数/CP56 DOW/tag转义/WS上限/ServeDir白名单/锁定表有界),diff 复审通过,workspace 全绿 | 2026-08-29 |
 | P1-安全前端修复 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 16 项全修复,关键 diff 复审通过(安全头/SSRF保守/脱敏不破坏同步/迁移事务化),workspace 全绿 + 前端 81 用例全绿 | 2026-08-29 |
 | P1-后端修复 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 14 项全修复,关键 diff 复审通过(TLS S帧/加解密fail-closed/归属校验/队列有界/Influx重试),workspace 全绿 | 2026-08-29 |
 | P0-修复 | PI_FIX_AGREEMENT.md | REVIEW_PASSED | 10 项 P0 全部修复,逐项 diff 复审通过,workspace 全绿 + vue-tsc 0 错 + 前端 73 用例全绿 | 2026-08-29 |
