@@ -210,7 +210,7 @@ async fn auth_check(
     // 2. 用户通道: Cookie 会话或 Bearer 会话票据(桌面壳跨源)。
     if let Some(sid) = session_from_request(req.headers(), req.uri(), &token) {
         if let Some((_, default_pwd)) = auth.validate_session(&sid) {
-            // 严格模式(SCADA_GATEWAY_REQUIRE_PWD_CHANGE=1,默认关闭):
+            // 严格模式(SCADA_GATEWAY_REQUIRE_PWD_CHANGE 默认 1=开启):
             // 默认密码未修改前拒绝配置写与遥控(仅 GET 与 /auth/* 放行)。
             if default_pwd && require_pwd_change {
                 let p = req.uri().path().strip_prefix("/api").unwrap_or(req.uri().path());
@@ -644,12 +644,19 @@ async fn main() {
     // 为所有 enabled 子站拉起链路(集群模式下仅本节点拥有的子站)。
     scada.runtime.start_all();
 
-    // 严格模式: 1=true 时,默认密码未改前拒绝配置写/遥控(默认 0=允许默认密码正常操作)。
+    // 严格模式(默认开启): 1=true 时,默认密码未改前拒绝配置写/遥控。
+    // P0-8: 原默认 0(允许默认密码直接操作),生产部署即被利用,改默认 1。
     let require_pwd_change = std::env::var("SCADA_GATEWAY_REQUIRE_PWD_CHANGE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+        .unwrap_or(true);
     if require_pwd_change {
         log::info!("已启用默认密码严格模式: 未改密前配置写/遥控将被拒绝。");
+        // P0-8: 启动时检测默认口令未修改 → 显式告警引导改密。
+        if auth.using_default_password(iec104master_app_lib::scada_auth::DEFAULT_USER) {
+            log::warn!(
+                "检测到管理员仍在使用默认口令(hxzn@8888): 请立即登录并修改密码;修改前配置写/遥控被拒绝。"
+            );
+        }
     }
     let bind = std::env::var("SCADA_GATEWAY_BIND").unwrap_or_else(|_| "0.0.0.0:9090".into());
     let token = std::env::var("SCADA_GATEWAY_TOKEN").unwrap_or_default();

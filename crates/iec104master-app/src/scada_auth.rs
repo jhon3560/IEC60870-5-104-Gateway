@@ -169,9 +169,15 @@ impl AuthManager {
     }
 
     /// 修改密码(须登录态;校验旧密码)。
+    /// P0-8: 复杂度从「仅 ≥6 位」提升为「≥8 位且同时含字母和数字」。
     pub fn change_password(&self, username: &str, old: &str, new: &str) -> Result<(), String> {
-        if new.chars().count() < 6 {
-            return Err("新密码至少 6 位".into());
+        if new.chars().count() < 8 {
+            return Err("新密码至少 8 位".into());
+        }
+        let has_letter = new.chars().any(|c| c.is_ascii_alphabetic());
+        let has_digit = new.chars().any(|c| c.is_ascii_digit());
+        if !(has_letter && has_digit) {
+            return Err("新密码须同时包含字母和数字".into());
         }
         let hash: Option<String> = self
             .db
@@ -300,5 +306,22 @@ mod tests {
         assert!(am.login("127.0.0.1", "admin", "hxzn@8888").is_err());
         assert!(am.login("127.0.0.1", "admin", "newpass1").is_ok());
         assert_eq!(am.validate_session(&sid), Some(("admin".into(), false)), "改密后既有会话不再被 403 拦");
+    }
+
+    /// P0-8 回归: 口令复杂度 ≥8 位且同时含字母和数字。
+    #[test]
+    fn change_password_complexity_policy() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let am = AuthManager::new(db);
+        // 太短(<8)
+        assert!(am.change_password("admin", "hxzn@8888", "abc1234").is_err(), "7 位应拒绝");
+        // 长度够但纯数字
+        assert!(am.change_password("admin", "hxzn@8888", "12345678").is_err(), "纯数字应拒绝");
+        // 长度够但纯字母
+        assert!(am.change_password("admin", "hxzn@8888", "abcdefgh").is_err(), "纯字母应拒绝");
+        // 长度够且含字母+数字 → 通过(改密成功)
+        assert!(am.change_password("admin", "hxzn@8888", "scada2026x").is_ok(), "含字母数字应通过");
+        assert!(am.login("127.0.0.1", "admin", "hxzn@8888").is_err(), "旧密码应失效");
+        assert!(am.login("127.0.0.1", "admin", "scada2026x").is_ok());
     }
 }
