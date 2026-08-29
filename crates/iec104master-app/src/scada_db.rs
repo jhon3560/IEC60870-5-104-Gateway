@@ -1204,6 +1204,45 @@ mod tests {
     }
 
     #[test]
+    fn cluster_import_config_keeps_protocol_and_modbus_columns() {
+        // 回归 P1-9:集群 import_config 的 INSERT 曾缺 protocol/modbus_* 列,
+        // 同步后 Modbus/IEC102/OPCUA 链路回退 iec104、点表映射清空 → HA 切换后按错误协议采集。
+        let db = Database::open_in_memory().unwrap();
+        let g = db.create_group("g", None).unwrap();
+        let s = db.create_station(g.id, "RTU001", "a").unwrap();
+        let mut link = sample_link(&s.station_id, "MB1");
+        link.protocol = "modbus_tcp".into();
+        link.modbus_slave_id = 7;
+        link.modbus_baud = 19200;
+        link.modbus_data_bits = 8;
+        link.modbus_stop_bits = 2;
+        link.modbus_parity = "even".into();
+        db.create_link(&link).unwrap();
+        let mut pt = sample_point(&s.station_id, 100);
+        pt.modbus_area = "holding".into();
+        pt.modbus_data_type = "u16".into();
+        pt.modbus_byte_order = "little".into();
+        db.create_point(&pt).unwrap();
+
+        // 导出 → 导入到全新库(模拟集群同步)。
+        let dump = db.export_config().unwrap();
+        let db2 = Database::open_in_memory().unwrap();
+        db2.import_config(&dump).unwrap();
+
+        let l2 = db2.list_links(&s.station_id).unwrap().remove(0);
+        assert_eq!(l2.protocol, "modbus_tcp", "protocol 列必须保留");
+        assert_eq!(l2.modbus_slave_id, 7);
+        assert_eq!(l2.modbus_baud, 19200);
+        assert_eq!(l2.modbus_data_bits, 8);
+        assert_eq!(l2.modbus_stop_bits, 2);
+        assert_eq!(l2.modbus_parity, "even");
+        let p2 = db2.list_points(&s.station_id).unwrap().remove(0);
+        assert_eq!(p2.modbus_area, "holding", "modbus_area 列必须保留");
+        assert_eq!(p2.modbus_data_type, "u16");
+        assert_eq!(p2.modbus_byte_order, "little");
+    }
+
+    #[test]
     fn group_tree_operations() {
         let db = Database::open_in_memory().unwrap();
         let root = db.create_group("华北", None).unwrap();
@@ -1496,23 +1535,26 @@ impl Database {
         for l in &dump.links {
             tx.execute(
                 "INSERT INTO links (id, station_id, link_id, name, ip, port, common_addr, role, priority, enabled, \
-                 use_tls, ca_file, cert_file, key_file, accept_invalid_certs, accept_invalid_hostnames, tls_version) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                 use_tls, ca_file, cert_file, key_file, accept_invalid_certs, accept_invalid_hostnames, tls_version, protocol, \
+                 modbus_slave_id, modbus_baud, modbus_data_bits, modbus_stop_bits, modbus_parity) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
                 params![
                     l.id, l.station_id, l.link_id, l.name, l.ip, l.port, l.common_addr,
                     l.role, l.priority, l.enabled as i32,
                     l.use_tls as i32, l.ca_file, l.cert_file, l.key_file,
-                    l.accept_invalid_certs as i32, l.accept_invalid_hostnames as i32, l.tls_version,
+                    l.accept_invalid_certs as i32, l.accept_invalid_hostnames as i32, l.tls_version, l.protocol,
+                    l.modbus_slave_id, l.modbus_baud, l.modbus_data_bits, l.modbus_stop_bits, l.modbus_parity,
                 ],
             )?;
         }
         for p in &dump.points {
             tx.execute(
-                "INSERT INTO points (id, station_id, point_id, target_name, category, asdu_type_id, unit, scale, offset, invert, range_lo, range_hi) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                "INSERT INTO points (id, station_id, point_id, target_name, category, asdu_type_id, unit, scale, offset, invert, range_lo, range_hi, modbus_area, modbus_data_type, modbus_byte_order) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
                 params![
                     p.id, p.station_id, p.point_id, p.target_name, p.category, p.asdu_type_id,
                     p.unit, p.scale, p.offset, p.invert as i32, p.range_lo, p.range_hi,
+                    p.modbus_area, p.modbus_data_type, p.modbus_byte_order,
                 ],
             )?;
         }
