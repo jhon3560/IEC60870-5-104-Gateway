@@ -93,10 +93,13 @@
       <input v-model.number="ctrlValue" class="sc-inp" type="number" step="any" placeholder="值" />
       <label class="chk"><input type="checkbox" v-model="ctrlSelect" /> 预选(SbO)</label>
       <input v-model.number="ctrlQu" class="sc-inp qu" type="number" placeholder="QU" />
-      <button class="sc-btn primary" @click="doControl">发送</button>
-      <span v-if="ctrlMsg" class="ctrl-msg" :class="{ err: ctrlErr }">{{ ctrlMsg }}</span>
+      <button class="sc-btn primary" :disabled="ctrlBusy || !station?.activeLink" @click="doControl">发送</button>
+      <span v-if="ctrlBusy" class="ctrl-msg dim">发送中…</span>
+      <span v-else-if="ctrlMsg" class="ctrl-msg" :class="{ err: ctrlErr }">{{ ctrlMsg }}</span>
+      <span v-else-if="!station?.activeLink" class="ctrl-msg err">无活跃链路,遥控不可用</span>
     </div>
     <div class="ctrl-hint dim">遥控结果=发送结果(经活跃链路下发);子站返校/否定确认请查看该链路通信日志。</div>
+    <div v-if="ctrlBusy" class="ctrl-hint dim">上一条遥控仍在发送,发送按钮已锁定,防止同一 IOA 连发。</div>
   </div>
   <div class="right sc-empty" v-else>请选择子站</div>
 </div>
@@ -135,6 +138,8 @@ const ctrlSelect = ref(false)
 const ctrlQu = ref<number>(0)
 const ctrlMsg = ref('')
 const ctrlErr = ref(false)
+/** P1-23: 遥控发送 in-flight 锁 —— await 期间锁定发送按钮,防同一 IOA 连发。 */
+const ctrlBusy = ref(false)
 
 function dotColor(s: StationStatus) {
   if (!s.enabled) return 'var(--sc-mute)'
@@ -318,8 +323,20 @@ function validateControl(): string | null {
 }
 
 async function doControl() {
+  if (ctrlBusy.value) {
+    showToast('上一条遥控仍在发送,请稍候', 'err')
+    return
+  }
   if (!stationId.value) {
     showToast('请先选择子站', 'err')
+    return
+  }
+  // P1-23: 无活跃链路时禁用发送并提示(按钮同时置灰)。
+  if (!station.value?.activeLink) {
+    const m = '无活跃链路,无法下发遥控'
+    ctrlMsg.value = m
+    ctrlErr.value = true
+    showToast(m, 'err')
     return
   }
   const bad = validateControl()
@@ -339,19 +356,25 @@ async function doControl() {
     `经活跃链路: ${station.value?.activeLink ?? '—'}`,
   ].join('\n')
   if (!window.confirm(`确认向子站 ${stationId.value} 下发遥控?\n\n${detail}\n\n此操作将向现场设备发送控制命令。`)) return
-  await run(
-    '遥控发送中…',
-    () => api.sendControl({
-      stationId: stationId.value,
-      kind: ctrlKind.value,
-      ioa: ctrlIoa.value,
-      value: ctrlValue.value,
-      select: ctrlSelect.value,
-      qu: ctrlQu.value,
-    }),
-    // 发送结果 + 上下文(P2-4): 显示经哪条链路下发;返校确认见链路日志。
-    `已发送 · 经活跃链路 ${station.value?.activeLink ?? '—'}(返校结果见通信日志)`,
-  )
+  // P1-23: 加锁 —— confirm 与发送全程锁定发送按钮,防重复点击连发。
+  ctrlBusy.value = true
+  try {
+    await run(
+      '遥控发送中…',
+      () => api.sendControl({
+        stationId: stationId.value,
+        kind: ctrlKind.value,
+        ioa: ctrlIoa.value,
+        value: ctrlValue.value,
+        select: ctrlSelect.value,
+        qu: ctrlQu.value,
+      }),
+      // 发送结果 + 上下文(P2-4): 显示经哪条链路下发;返校确认见链路日志。
+      `已发送 · 经活跃链路 ${station.value?.activeLink ?? '—'}(返校结果见通信日志)`,
+    )
+  } finally {
+    ctrlBusy.value = false
+  }
 }
 
 async function doStartStation() {

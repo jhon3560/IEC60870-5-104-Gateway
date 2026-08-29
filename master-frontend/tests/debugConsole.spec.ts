@@ -28,6 +28,14 @@ vi.mock('../src/composables/useScada', async () => {
         { linkId: 'L1', name: '主链路', enabled: true, state: 'up', detail: '', stats: { rxPoints: 10, reconnects: 0 } },
       ],
     },
+    // P1-23: 无活跃链路子站(验证遥控发送按钮禁用)。
+    S2: {
+      stationId: 'S2',
+      name: '备用站',
+      enabled: true,
+      activeLink: null,
+      links: [],
+    },
   })
   return {
     useScada: () => ({
@@ -135,6 +143,33 @@ describe('DebugConsole 遥控结果反馈 (R3-1)', () => {
     const msg = wrapper.find('.ctrl-msg')
     expect(msg.text()).toBe('链路 L1 未连接')
     expect(msg.classes()).toContain('err')
+  })
+
+  it('P1-23: 发送期间按钮锁定,重复点击不会连发遥控', async () => {
+    let resolveSend!: (v: unknown) => void
+    mocks.sendControl.mockImplementationOnce(() => new Promise((res) => { resolveSend = res }))
+    const wrapper = mount(DebugConsole, { props: { initialStation: 'S1' } })
+    await flushPromises()
+    const btn = wrapper.find('button.primary')
+    await btn.trigger('click') // 确认后发送挂起
+    await flushPromises()
+    expect(btn.attributes('disabled')).toBeDefined() // 发送中锁定
+    await btn.trigger('click') // busy 期间再点 → 忽略
+    await flushPromises()
+    expect(mocks.sendControl).toHaveBeenCalledTimes(1)
+    resolveSend({ ok: true })
+    await flushPromises()
+    expect(btn.attributes('disabled')).toBeUndefined() // 完成后解锁
+  })
+
+  it('P1-23: 无活跃链路时发送按钮禁用,并显示不可用提示', async () => {
+    const wrapper = mount(DebugConsole, { props: { initialStation: 'S2' } })
+    await flushPromises()
+    const btn = wrapper.find('button.primary')
+    expect(btn.attributes('disabled')).toBeDefined()
+    // 禁用按钮不派发 click;提示文案直接可见。
+    expect(wrapper.find('.ctrl-msg').text()).toContain('无活跃链路')
+    expect(mocks.sendControl).not.toHaveBeenCalled()
   })
 })
 
