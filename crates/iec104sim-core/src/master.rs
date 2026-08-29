@@ -464,6 +464,11 @@ fn seq_inc(n: u16) -> u16 {
     (n + 1) & 0x7FFF
 }
 
+/// Decrement a 15-bit sequence number with wraparound (P0-3 写失败回滚用)。
+fn seq_dec(n: u16) -> u16 {
+    n.wrapping_sub(1) & 0x7FFF
+}
+
 /// An IEC 104 master connection.
 pub struct MasterConnection {
     pub config: MasterConfig,
@@ -1460,22 +1465,44 @@ async fn send_async_frame(
     }
     // U-frame: leave control field untouched.
 
+    // P0-3: I-frame 序号在写前已提交(ssn 推进 + pending_acks 入队);
+    // 任一写失败路径若不回滚会留下 N(S) 空洞与 k 窗口槽位泄漏。
+    // 回滚只在写成功前执行;写成功后序号不可回收(对端可能已收到该帧)。
+    let rollback_ssn = || {
+        if is_iframe {
+            if let Ok(mut s) = protocol.lock() {
+                s.ssn = seq_dec(s.ssn);
+                s.pending_acks.pop_back();
+            }
+        }
+    };
+
     if let Some(mutex) = tls_mutex {
         let mut stream_guard = mutex.lock()
-            .map_err(|e| MasterError::SendError(format!("mutex lock failed: {}", e)))?;
+            .map_err(|e| {
+                rollback_ssn();
+                MasterError::SendError(format!("mutex lock failed: {}", e))
+            })?;
         let write_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let mut written = 0;
         while written < frame.len() {
             match stream_guard.write(&frame[written..]) {
-                Ok(0) => return Err(MasterError::SendError(format!("{}: write returned 0", detail))),
+                Ok(0) => {
+                    rollback_ssn();
+                    return Err(MasterError::SendError(format!("{}: write returned 0", detail)));
+                }
                 Ok(n) => written += n,
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     if std::time::Instant::now() >= write_deadline {
+                        rollback_ssn();
                         return Err(MasterError::SendError(format!("{}: write timed out", detail)));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
-                Err(e) => return Err(MasterError::SendError(format!("{}: {}", detail, e))),
+                Err(e) => {
+                    rollback_ssn();
+                    return Err(MasterError::SendError(format!("{}: {}", detail, e)));
+                }
             }
         }
     } else {
@@ -1486,9 +1513,15 @@ async fn send_async_frame(
             MasterStream::Plain(s) => {
                 let _g = plain_write_lock.lock().unwrap();
                 (&*s).write_all(&frame)
-                    .map_err(|e| MasterError::SendError(format!("{}: {}", detail, e)))?;
+                    .map_err(|e| {
+                        rollback_ssn();
+                        MasterError::SendError(format!("{}: {}", detail, e))
+                    })?;
             }
-            MasterStream::Tls(_) => return Err(MasterError::SendError(format!("{}: TLS stream missing mutex", detail))),
+            MasterStream::Tls(_) => {
+                rollback_ssn();
+                return Err(MasterError::SendError(format!("{}: TLS stream missing mutex", detail)));
+            }
         }
     }
 
@@ -2982,6 +3015,65 @@ mod tests {
         let added = conn.extend_configured_cas(&[2, 3, 4]);
         assert_eq!(added, vec![3, 4]);
         assert_eq!(conn.configured_cas(), vec![1, 2, 3, 4]);
+    }
+
+    /// P0-3 回归: 写失败(对端 RST)后 ssn 回退、pending_acks 回滚。
+    /// 修复前 ssn 在写前已提交,写失败不回滚 → N(S) 空洞 + k 窗口槽位泄漏。
+    #[tokio::test]
+    async fn send_failure_rolls_back_ssn_and_pending_acks() {
+        use tokio::net::{TcpListener as AsyncTcpListener, TcpStream as AsyncTcpStream};
+
+        // 1) 真实 TCP 对;服务端 SO_LINGER(0) 关闭 → 立即 RST。
+        let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = AsyncTcpStream::connect(addr).await.unwrap().into_std().unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        server.set_linger(Some(std::time::Duration::from_secs(0))).unwrap();
+        drop(server);
+        // 等 RST 送达本地栈,保证后续 write 必然 ECONNRESET。
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        // 2) 准备协议状态: 已 STARTDT,ssn=5,无 pending_acks。
+        let protocol = Arc::new(std::sync::Mutex::new(ProtocolState::new(
+            std::time::Duration::from_secs(15),
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(20),
+            12,
+            8,
+        )));
+        {
+            let mut s = protocol.lock().unwrap();
+            s.startdt_acked = true;
+            s.ssn = 5;
+        }
+        let stream: Arc<RwLock<Option<MasterStream>>> =
+            Arc::new(RwLock::new(Some(MasterStream::Plain(client))));
+        let (state_tx, _rx) = tokio::sync::watch::channel(MasterState::Connected);
+
+        // 3) 发送总召 I 帧 → 写失败必须回滚。
+        let frame = build_gi_command(&crate::layout::AsduLayout::default(), 1, 0x14, 6, true);
+        let res = send_async_frame(
+            &Arc::new(tokio::sync::Mutex::new(())),
+            &Arc::new(std::sync::Mutex::new(())),
+            &protocol,
+            &Arc::new(tokio::sync::Notify::new()),
+            &stream,
+            &None,
+            &None,
+            &state_tx,
+            frame,
+            "test",
+            FrameLabel::GeneralInterrogation,
+            1,
+            None,
+        )
+        .await;
+        assert!(res.is_err(), "写已 RST 的 socket 应失败");
+
+        // 4) 序号与窗口必须回滚到写前状态。
+        let s = protocol.lock().unwrap();
+        assert_eq!(s.ssn, 5, "写失败后 ssn 应回滚到 5");
+        assert!(s.pending_acks.is_empty(), "写失败后 pending_acks 应为空");
     }
 }
 
