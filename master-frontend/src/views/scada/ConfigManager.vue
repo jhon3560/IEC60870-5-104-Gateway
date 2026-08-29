@@ -91,28 +91,35 @@
             <span v-if="bulkMsg" class="dim small" style="margin-left: 8px">{{ bulkMsg }}</span>
           </div>
         </div>
-        <table class="tbl">
-          <thead><tr>
-            <th>点号</th><th>名称</th><th>分类</th><th>类型</th><th>单位</th><th>比例</th><th>偏移</th><th>取反</th><th>操作</th>
-          </tr></thead>
-          <tbody>
-            <tr v-for="p in points" :key="p.id">
-              <td class="mono">{{ p.pointId }}</td>
-              <td>{{ p.targetName }}</td>
-              <td>{{ CATEGORY_LABEL[p.category] ?? p.category }}</td>
-              <td class="mono">{{ p.asduTypeId }}</td>
-              <td>{{ p.unit || '—' }}</td>
-              <td class="mono">{{ p.scale ?? '—' }}</td>
-              <td class="mono">{{ p.offset ?? '—' }}</td>
-              <td>{{ p.invert ? '是' : '' }}</td>
-              <td>
-                <button class="btn mini" @click="openPointEdit(p)">编辑</button>
-                <button class="btn mini danger" @click="deletePoint(p)">删除</button>
-              </td>
-            </tr>
-            <tr v-if="points.length === 0"><td colspan="9" class="empty">未配置测点</td></tr>
-          </tbody>
-        </table>
+        <div ref="ptsScrollEl" class="pts-scroll" @scroll="onPtsScroll">
+          <table class="tbl pts-head">
+            <thead><tr>
+              <th>点号</th><th>名称</th><th>分类</th><th>类型</th><th>单位</th><th>比例</th><th>偏移</th><th>取反</th><th>操作</th>
+            </tr></thead>
+          </table>
+          <!-- P1-26: 万级点表虚拟滚动 —— 固定行高 + 可视区切片 + translateY(spacer 方案,同 DataTable)。 -->
+          <div v-if="points.length > 0" :style="{ height: ptsTotalHeight + 'px', position: 'relative' }">
+            <table class="tbl pts-body" :style="{ transform: `translateY(${ptsOffsetY}px)` }">
+              <tbody>
+                <tr v-for="p in visiblePoints" :key="p.id">
+                  <td class="mono">{{ p.pointId }}</td>
+                  <td>{{ p.targetName }}</td>
+                  <td>{{ CATEGORY_LABEL[p.category] ?? p.category }}</td>
+                  <td class="mono">{{ p.asduTypeId }}</td>
+                  <td>{{ p.unit || '—' }}</td>
+                  <td class="mono">{{ p.scale ?? '—' }}</td>
+                  <td class="mono">{{ p.offset ?? '—' }}</td>
+                  <td>{{ p.invert ? '是' : '' }}</td>
+                  <td>
+                    <button class="btn mini" @click="openPointEdit(p)">编辑</button>
+                    <button class="btn mini danger" @click="deletePoint(p)">删除</button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div v-else class="empty pts-empty">未配置测点</div>
+        </div>
       </div>
 
       <div class="section">
@@ -246,7 +253,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { api, CATEGORY_LABEL, LINK_STATE_COLOR, LINK_STATE_LABEL, ROLE_LABEL, type LinkConfig, type PointConfig, type StationParams, type TreeNode } from '../../api/scada'
 import { useScada } from '../../composables/useScada'
 import { showToast } from '../../composables/useToast'
@@ -270,6 +277,26 @@ const bulkMsg = ref('')
 const replaceMode = ref(false)
 const paramsMsg = ref('')
 const linkStates = reactive<Record<string, string>>({})
+
+// P1-26: 万级点表虚拟滚动(与 DataTable 同款 spacer 方案): 固定行高 + 可视区切片。
+const PTS_ROW_HEIGHT = 30
+const PTS_OVERSCAN = 10
+const ptsScrollEl = ref<HTMLDivElement | null>(null)
+const ptsScrollTop = ref(0)
+const ptsScrollHeight = ref(400)
+const ptsTotalHeight = computed(() => points.value.length * PTS_ROW_HEIGHT)
+const ptsVisibleStart = computed(() => Math.max(0, Math.floor(ptsScrollTop.value / PTS_ROW_HEIGHT) - PTS_OVERSCAN))
+const ptsVisibleEnd = computed(() => {
+  const count = Math.ceil(ptsScrollHeight.value / PTS_ROW_HEIGHT) + PTS_OVERSCAN * 2
+  return Math.min(points.value.length, ptsVisibleStart.value + count)
+})
+const visiblePoints = computed(() => points.value.slice(ptsVisibleStart.value, ptsVisibleEnd.value))
+const ptsOffsetY = computed(() => ptsVisibleStart.value * PTS_ROW_HEIGHT)
+function onPtsScroll(e: Event) {
+  const el = e.target as HTMLElement
+  ptsScrollTop.value = el.scrollTop
+  ptsScrollHeight.value = el.clientHeight
+}
 
 const currentStation = computed(() => {
   for (const g of tree.value) {
@@ -321,6 +348,9 @@ async function selectStation(id: string) {
   } catch (e) {
     console.warn(e)
   }
+  // P1-26: 切站重置虚拟滚动位置,防残留 scrollTop 让新站表格空白。
+  ptsScrollTop.value = 0
+  nextTick(() => { if (ptsScrollEl.value) ptsScrollEl.value.scrollTop = 0 })
 }
 
 async function addRootGroup() {
@@ -671,6 +701,10 @@ onMounted(async () => {
 .tbl th { text-align: left; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--sc-text-3); padding: 6px 8px; border-bottom: 1px solid var(--sc-border); }
 .tbl td { font-size: 12px; color: var(--sc-text-1); padding: 6px 8px; border-bottom: 1px solid var(--sc-line); }
 .tbl tbody tr:hover td { background: var(--sc-bg-4); }
+/* P1-26: 万级点表虚拟滚动容器 —— 表头吸顶,表体按行高撑高 + translateY。 */
+.pts-scroll { max-height: 56vh; overflow: auto; border: 1px solid var(--sc-line); border-radius: var(--sc-radius-sm); }
+.pts-head th { position: sticky; top: 0; background: var(--sc-bg-2); z-index: 1; }
+.pts-empty { padding: 24px; text-align: center; color: var(--sc-text-4); }
 .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; }
 .params-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }
 .p-item { display: flex; flex-direction: column; gap: 3px; background: var(--sc-bg-3); border: 1px solid var(--sc-line); border-radius: var(--sc-radius-sm); padding: 10px 12px; }
