@@ -5,7 +5,7 @@
 use iec104sim_core::data_point::DataPointValue;
 use iec104sim_core::master::{MasterConfig, MasterConnection, TlsConfig};
 use iec104sim_core::slave::{
-    RemoteOperationConfig, SlaveServer, SlaveTlsConfig, SlaveTransportConfig, Station,
+    ProtocolTimingConfig, RemoteOperationConfig, SlaveServer, SlaveTlsConfig, SlaveTransportConfig, Station,
 };
 use iec104sim_core::types::AsduTypeId;
 use std::process::Command;
@@ -515,4 +515,122 @@ async fn test_tls_mtls_full_protocol() {
     cap.stop().expect("failed to stop capture");
 
     capture::assert_tls_encrypted(&cap.pcap_path, port);
+}
+
+// =========================================================================
+// Test: TLS 从站正确处理主站 S 帧 (P1-1 回归)
+// =========================================================================
+// 背景: TLS 从站分派路径原先只有 U 帧/I 帧分支,S 帧(ctrl1&0x03==0x01)被静默
+// 丢弃 → 主站只回 S 帧确认时从站 ack_ssn 永不前进,k 窗口在 TLS 上失效
+// (wait_window 只能靠 1s 强制放行兜底,每次批量上送都白等 1 秒)。
+// 复现路径选 spontaneous 上送(TLS 的 GI 走 send_gi_response_blocking 整批直发,
+// 不经 wait_window,故不受影响):从站 k=2,发 250 个逐点帧(SP 段超 253B
+// 上限,自动打包回退逐点)后 in_flight=250 ≥ k,第二批必须等主站 S 帧把
+// ack_ssn 推进到 500(N(R)=250,移位形式)才能立即放行。
+// 修复后 ack_ssn 应迅速爬升到 500;修复前永远停在 0。
+// 本测试不需要 tcpdump/tshark(区别于同文件其他抓包用例)。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tls_sframe_ack_opens_k_window() {
+    let port = free_port();
+    let certs = cert_gen::generate();
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = cert_gen::write_to_dir(&certs, tmp.path());
+
+    let transport = SlaveTransportConfig {
+        bind_address: "127.0.0.1".to_string(),
+        port,
+        tls: SlaveTlsConfig {
+            enabled: true,
+            cert_file: String::new(),
+            key_file: String::new(),
+            ca_file: String::new(),
+            require_client_cert: false,
+            pkcs12_file: paths.server_pkcs12.to_str().unwrap().to_string(),
+            pkcs12_password: cert_gen::PKCS12_PASS.to_string(),
+        },
+        ..Default::default()
+    };
+    let mut slave = SlaveServer::new(transport);
+    slave
+        .set_protocol_timing(ProtocolTimingConfig {
+            t0: 30, t1: 2, t2: 1, t3: 3, k: 2, w: 1,
+        })
+        .await;
+    let mut station = Station::new(1, "TLS SFrame");
+    station.batch_add_points(100, 500, AsduTypeId::MSpNa1, "SP").unwrap();
+    slave.add_station(station).await.unwrap();
+    slave.start().await.unwrap();
+    sleep(Duration::from_millis(300)).await;
+
+    let config = MasterConfig {
+        target_address: "127.0.0.1".to_string(),
+        port,
+        common_address: 1,
+        t1: 2,
+        t2: 1,
+        t3: 3,
+        k: 12,
+        w: 8,
+        tls: TlsConfig {
+            enabled: true,
+            ca_file: paths.ca_cert.to_str().unwrap().to_string(),
+            cert_file: String::new(),
+            key_file: String::new(),
+            pkcs12_file: String::new(),
+            pkcs12_password: String::new(),
+            accept_invalid_certs: false,
+            accept_invalid_hostnames: false,
+            version: iec104sim_core::master::TlsVersionPolicy::default(),
+        },
+        ..Default::default()
+    };
+    let mut master = MasterConnection::new(config);
+    master.connect().await.expect("TLS 连接应成功");
+    sleep(Duration::from_millis(300)).await;
+
+    // 250 点(COT=3 变位上送)→ 250 个逐点帧,in_flight=250 ≥ k=2。
+    let first: Vec<(u32, AsduTypeId)> = (100..350).map(|ioa| (ioa, AsduTypeId::MSpNa1)).collect();
+    slave.queue_spontaneous(1, &first).await;
+
+    // 主站 w=8 收到 8 帧即强制回 S 帧;修复后从站 ack_ssn 应爬升到 500。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut ack_ssn = 0u16;
+    loop {
+        ack_ssn = slave.peer_ack_ssn().await.unwrap_or(0);
+        if ack_ssn >= 500 || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    // 250 自发帧(+STARTDT 后 M_EI)全部被主站 S 帧确认 → ack_ssn ≥ 500(移位形式)。
+    assert!(
+        ack_ssn >= 500,
+        "TLS 从站未处理主站 S 帧确认:ack_ssn 停在 {} (期望 ≥500),k 窗口失效",
+        ack_ssn
+    );
+
+    // ack_ssn 推进后 k 窗口打开,第二批 250 点无需等待即发出,且全部送达。
+    let second: Vec<(u32, AsduTypeId)> = (350..600).map(|ioa| (ioa, AsduTypeId::MSpNa1)).collect();
+    slave.queue_spontaneous(1, &second).await;
+
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut seen = 0usize;
+    loop {
+        {
+            let data = master.received_data.read().await;
+            seen = data.ca_map(1).map(|m| m.len()).unwrap_or(0);
+        }
+        if seen >= 500 || tokio::time::Instant::now() >= deadline2 {
+            break;
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(
+        seen, 500,
+        "TLS 下 spontaneous 应送达全部 500 点(仅收到 {} 点)",
+        seen
+    );
+
+    master.disconnect().await.unwrap();
+    slave.stop().await.unwrap();
 }

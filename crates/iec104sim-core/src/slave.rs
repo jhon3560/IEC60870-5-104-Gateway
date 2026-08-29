@@ -1083,6 +1083,17 @@ impl SlaveServer {
         *self.protocol_timing.read().await
     }
 
+    /// 测试/诊断用:返回任一已建立连接的 ack_ssn(对方最近一次 N(R),移位形式)。
+    /// 无连接时返回 None。用于验证主站 S 帧确认是否推进了从站发送窗口。
+    pub async fn peer_ack_ssn(&self) -> Option<u16> {
+        let conns = self.connections.read().await;
+        for conn in conns.values() {
+            let s = conn.seq.lock().await.ack_ssn;
+            return Some(s);
+        }
+        None
+    }
+
     pub fn with_log_collector(mut self, collector: Arc<LogCollector>) -> Self {
         self.log_collector = Some(collector);
         self
@@ -2266,6 +2277,16 @@ fn handle_client_blocking(
                         }
                     }
                     _ => {}
+                }
+            } else if ctrl1 & 0x03 == 0x01 && data.len() >= 6 {
+                // S 帧:仅承载 N(R),推进我方 ack_ssn(k 窗口 sender 端)。与明文路径一致(P1-1)。
+                rt.block_on(async { let mut s = seq.lock().await; observe_recv_sframe(&mut s, &data); });
+                if let Some(ref lc) = log_collector {
+                    let nr = u16::from_le_bytes([data[4], data[5]]) >> 1;
+                    lc.try_add(LogEntry::with_raw_bytes(
+                        Direction::Rx, FrameLabel::SFrame,
+                        format!("S frame N(R)={}", nr), data.to_vec(),
+                    ));
                 }
             } else if ctrl1 & 0x01 == 0 && data.len() >= layout.min_frame_len() {
                 rt.block_on(async { let mut s = seq.lock().await; observe_recv_iframe(&mut s, &data); });
