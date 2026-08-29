@@ -212,7 +212,7 @@ impl ClusterManager {
         let cm = self.clone();
         crate::scada_runtime::spawn_task(async move {
             // 启动即评估: 备节点不应在首个心跳周期前短暂拉起链路(双连接)。
-            cm.evaluate().await;
+            cm.evaluate_async().await;
             cm.loop_run().await;
         });
     }
@@ -226,7 +226,7 @@ impl ClusterManager {
         // 触发一轮即时评估(所有权变化立即生效,不等下个心跳)。
         let cm = self.clone();
         crate::scada_runtime::spawn_task(async move {
-            cm.evaluate().await;
+            cm.evaluate_async().await;
         });
     }
 
@@ -461,11 +461,18 @@ impl ClusterManager {
             }
             let secs = self.cfg.read().unwrap().heartbeat_interval_s.max(1) as u64;
             tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
-            self.evaluate().await;
+            self.evaluate_async().await;
         }
     }
 
-    async fn evaluate(self: &Arc<Self>) {
+    /// 异步外壳:同步主体(心跳 HTTP/仲裁/配置拉取/SQLite 导入)整体移入
+    /// `spawn_blocking`,避免占死 tokio worker 阻塞协议路径(P1-6)。
+    async fn evaluate_async(self: &Arc<Self>) {
+        let this = self.clone();
+        let _ = tokio::task::spawn_blocking(move || this.evaluate()).await;
+    }
+
+    fn evaluate(self: &Arc<Self>) {
         let cfg = self.config();
         let enabled_now = cfg.enabled;
         let transition = enabled_now != self.was_enabled.load(Ordering::SeqCst);
