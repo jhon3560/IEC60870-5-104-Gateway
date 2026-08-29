@@ -165,6 +165,17 @@ pub struct SoeRecord {
 
 const SCHEMA_VERSION: i32 = 12;
 
+/// 探测表是否存在(P1-30: 迁移幂等 —— 表可能因历史崩溃残留缺失,
+/// 相关索引/重建逻辑按存在性跳过,避免 no such table 中断迁移)。
+fn table_exists(conn: &rusqlite::Connection, name: &str) -> Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+        params![name],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
 pub struct Database {
     pub conn: Mutex<Connection>,
 }
@@ -189,15 +200,19 @@ impl Database {
     }
 
     fn migrate(&self) -> Result<()> {
-        let conn = self.conn.lock()?;
+        let mut conn = self.conn.lock()?;
         let ver: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if ver >= SCHEMA_VERSION {
             return Ok(());
         }
+        // P1-30: 每个版本段用独立事务包裹(execute_batch 改 transaction.execute_batch)。
+        // 段内任一步失败整体回滚(含 user_version),迁移中途崩溃后可安全重跑;
+        // v6→v7 的 DROP points + RENAME 之间崩溃不再残留不可重入中间态。
         if ver < 2 {
+            let tx = conn.transaction()?;
             // 预发布阶段:旧版 schema 直接重建(无生产数据)。
-            conn.execute_batch(
+            tx.execute_batch(
                 r#"
                 DROP TABLE IF EXISTS soe_archive;
                 DROP TABLE IF EXISTS station_params;
@@ -288,29 +303,45 @@ impl Database {
                 );
                 "#,
             )?;
+            tx.commit()?;
         }
         // v2 → v5: 应用设置表(InfluxDB 配置等)+ 用户表(登录鉴权)。
-        conn.execute_batch(
-            r#"
-            CREATE TABLE IF NOT EXISTS app_settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT NOT NULL UNIQUE,
-                password_hash TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_soe_station_ts ON soe_archive(station_id, ts DESC);
-            CREATE INDEX IF NOT EXISTS idx_points_station ON points(station_id);
-            PRAGMA user_version = 5;
-            "#,
-        )?;
+        {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                "#,
+            )?;
+            // P1-30: 索引按表存在性创建 —— 历史崩溃残留(如 v6→v7 中途
+            // DROP 了 points)下重跑迁移,不得因 no such table 中断。
+            if table_exists(&tx, "soe_archive")? {
+                tx.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_soe_station_ts ON soe_archive(station_id, ts DESC);",
+                )?;
+            }
+            if table_exists(&tx, "points")? {
+                tx.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_points_station ON points(station_id);",
+                )?;
+            }
+            tx.execute_batch("PRAGMA user_version = 5;")?;
+            tx.commit()?;
+        }
         // v5 → v6: links.accept_invalid_hostnames 补列(H5,已有库)。
         {
+            let tx = conn.transaction()?;
             let mut has_col = false;
-            let mut stmt = conn.prepare("PRAGMA table_info(links)")?;
+            let mut stmt = tx.prepare("PRAGMA table_info(links)")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
             for name in rows.flatten() {
                 if name == "accept_invalid_hostnames" {
@@ -318,52 +349,94 @@ impl Database {
                 }
             }
             if !has_col {
-                conn.execute_batch(
+                tx.execute_batch(
                     "ALTER TABLE links ADD COLUMN accept_invalid_hostnames INTEGER NOT NULL DEFAULT 0;",
                 )?;
             }
-            conn.execute_batch("PRAGMA user_version = 6;")?;
+            drop(stmt);
+            tx.execute_batch("PRAGMA user_version = 6;")?;
+            tx.commit()?;
         }
         // v6 → v7: 点表唯一约束由 (station_id, point_id) 放宽为
         // (station_id, point_id, category),支持 YX/YC 同号段(牟平现场)。
         // SQLite 无法 ALTER 唯一约束,需重建 points 表。
+        // P1-30: 整体包事务(DROP points 与 RENAME 之间崩溃自动回滚,不再残留
+        // 「points 已删、points_new 有数据、user_version 仍 6」的不可重入中间态);
+        // 执行前探测表存在性,兜底恢复旧版崩溃留下的历史残留(与 v7→v8 幂等模式一致)。
         {
-            conn.execute_batch(
-                r#"
-                DROP TABLE IF EXISTS points_new;
-                CREATE TABLE points_new (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    station_id TEXT NOT NULL,
-                    point_id INTEGER NOT NULL,
-                    target_name TEXT NOT NULL DEFAULT '',
-                    category TEXT NOT NULL DEFAULT 'YC',
-                    asdu_type_id INTEGER NOT NULL DEFAULT 0,
-                    unit TEXT NOT NULL DEFAULT '',
-                    scale REAL,
-                    offset REAL,
-                    invert INTEGER NOT NULL DEFAULT 0,
-                    range_lo REAL,
-                    range_hi REAL,
-                    UNIQUE(station_id, point_id, category),
-                    FOREIGN KEY (station_id) REFERENCES stations(station_id) ON DELETE CASCADE
-                );
-                INSERT INTO points_new
-                    SELECT id, station_id, point_id, target_name, category, asdu_type_id,
-                           unit, scale, offset, invert, range_lo, range_hi FROM points;
-                DROP TABLE points;
-                ALTER TABLE points_new RENAME TO points;
-                CREATE INDEX IF NOT EXISTS idx_points_station ON points(station_id);
-                PRAGMA user_version = 7;
-                "#,
-            )?;
+            let tx = conn.transaction()?;
+            let points_exists = table_exists(&tx, "points")?;
+            let points_new_exists = table_exists(&tx, "points_new")?;
+            if !points_exists {
+                // 旧版崩溃残留: points 已被 DROP。points_new 有数据 → 恢复为 points;
+                // 两表皆无(异常空库)→ 重建空表保底。
+                if points_new_exists {
+                    tx.execute_batch("ALTER TABLE points_new RENAME TO points;")?;
+                } else {
+                    tx.execute_batch(
+                        "CREATE TABLE points (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            station_id TEXT NOT NULL,
+                            point_id INTEGER NOT NULL,
+                            target_name TEXT NOT NULL DEFAULT '',
+                            category TEXT NOT NULL DEFAULT 'YC',
+                            asdu_type_id INTEGER NOT NULL DEFAULT 0,
+                            unit TEXT NOT NULL DEFAULT '',
+                            scale REAL,
+                            offset REAL,
+                            invert INTEGER NOT NULL DEFAULT 0,
+                            range_lo REAL,
+                            range_hi REAL,
+                            UNIQUE(station_id, point_id, category),
+                            FOREIGN KEY (station_id) REFERENCES stations(station_id) ON DELETE CASCADE
+                        );",
+                    )?;
+                }
+                tx.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_points_station ON points(station_id);",
+                )?;
+                tx.execute_batch("PRAGMA user_version = 7;")?;
+                tx.commit()?;
+            } else {
+                tx.execute_batch(
+                    r#"
+                    DROP TABLE IF EXISTS points_new;
+                    CREATE TABLE points_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        station_id TEXT NOT NULL,
+                        point_id INTEGER NOT NULL,
+                        target_name TEXT NOT NULL DEFAULT '',
+                        category TEXT NOT NULL DEFAULT 'YC',
+                        asdu_type_id INTEGER NOT NULL DEFAULT 0,
+                        unit TEXT NOT NULL DEFAULT '',
+                        scale REAL,
+                        offset REAL,
+                        invert INTEGER NOT NULL DEFAULT 0,
+                        range_lo REAL,
+                        range_hi REAL,
+                        UNIQUE(station_id, point_id, category),
+                        FOREIGN KEY (station_id) REFERENCES stations(station_id) ON DELETE CASCADE
+                    );
+                    INSERT INTO points_new
+                        SELECT id, station_id, point_id, target_name, category, asdu_type_id,
+                               unit, scale, offset, invert, range_lo, range_hi FROM points;
+                    DROP TABLE points;
+                    ALTER TABLE points_new RENAME TO points;
+                    CREATE INDEX IF NOT EXISTS idx_points_station ON points(station_id);
+                    "#,
+                )?;
+                tx.execute_batch("PRAGMA user_version = 7;")?;
+                tx.commit()?;
+            }
         }
         // v7 → v8: soe_archive 增加 category 列 —— 同号段 YX/YC 变位事件按
         // point_id 无法区分信号族,归档/查询时带上分类避免歧义。
         // 幂等: 若迁移中途崩溃(ALTER 成功但 user_version 未落盘),重跑时
         // 先探测列是否存在,已存在则跳过 ALTER,避免 duplicate column 报错。
         {
+            let tx = conn.transaction()?;
             let mut has_col = false;
-            let mut stmt = conn.prepare("PRAGMA table_info(soe_archive)")?;
+            let mut stmt = tx.prepare("PRAGMA table_info(soe_archive)")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
             for name in rows.flatten() {
                 if name == "category" {
@@ -371,17 +444,20 @@ impl Database {
                 }
             }
             if !has_col {
-                conn.execute_batch(
+                tx.execute_batch(
                     "ALTER TABLE soe_archive ADD COLUMN category TEXT NOT NULL DEFAULT '';",
                 )?;
             }
-            conn.execute_batch("PRAGMA user_version = 8;")?;
+            drop(stmt);
+            tx.execute_batch("PRAGMA user_version = 8;")?;
+            tx.commit()?;
         }
         // v8 → v9: links 增加 protocol 列 —— 多协议支持打底(Modbus/IEC102)。
         // 幂等: 探测列是否存在,已存在则跳过 ALTER(迁移中途崩溃可重跑)。
         {
+            let tx = conn.transaction()?;
             let mut has_col = false;
-            let mut stmt = conn.prepare("PRAGMA table_info(links)")?;
+            let mut stmt = tx.prepare("PRAGMA table_info(links)")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
             for name in rows.flatten() {
                 if name == "protocol" {
@@ -389,15 +465,18 @@ impl Database {
                 }
             }
             if !has_col {
-                conn.execute_batch(
+                tx.execute_batch(
                     "ALTER TABLE links ADD COLUMN protocol TEXT NOT NULL DEFAULT 'iec104';",
                 )?;
             }
-            conn.execute_batch("PRAGMA user_version = 9;")?;
+            drop(stmt);
+            tx.execute_batch("PRAGMA user_version = 9;")?;
+            tx.commit()?;
         }
         // v9 → v10: points 增加 Modbus 点表三列(area/数据类型/字节序)。
         // 幂等: 逐列探测,已存在则跳过 ALTER。
         {
+            let tx = conn.transaction()?;
             let cols = [
                 ("modbus_area", "TEXT NOT NULL DEFAULT ''"),
                 ("modbus_data_type", "TEXT NOT NULL DEFAULT ''"),
@@ -405,7 +484,7 @@ impl Database {
             ];
             for (name, ddl) in cols {
                 let mut has_col = false;
-                let mut stmt = conn.prepare("PRAGMA table_info(points)")?;
+                let mut stmt = tx.prepare("PRAGMA table_info(points)")?;
                 let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
                 for n in rows.flatten() {
                     if n == name {
@@ -413,16 +492,18 @@ impl Database {
                     }
                 }
                 if !has_col {
-                    conn.execute_batch(&format!(
+                    tx.execute_batch(&format!(
                         "ALTER TABLE points ADD COLUMN {name} {ddl};",
                     ))?;
                 }
             }
-            conn.execute_batch("PRAGMA user_version = 10;")?;
+            tx.execute_batch("PRAGMA user_version = 10;")?;
+            tx.commit()?;
         }
         // v10 → v11: links 增加 Modbus 串口/从站参数五列。
         // 幂等: 逐列探测,已存在则跳过 ALTER。
         {
+            let tx = conn.transaction()?;
             let cols = [
                 ("modbus_slave_id", "INTEGER NOT NULL DEFAULT 1"),
                 ("modbus_baud", "INTEGER NOT NULL DEFAULT 9600"),
@@ -432,7 +513,7 @@ impl Database {
             ];
             for (name, ddl) in cols {
                 let mut has_col = false;
-                let mut stmt = conn.prepare("PRAGMA table_info(links)")?;
+                let mut stmt = tx.prepare("PRAGMA table_info(links)")?;
                 let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
                 for n in rows.flatten() {
                     if n == name {
@@ -440,19 +521,21 @@ impl Database {
                     }
                 }
                 if !has_col {
-                    conn.execute_batch(&format!(
+                    tx.execute_batch(&format!(
                         "ALTER TABLE links ADD COLUMN {name} {ddl};",
                     ))?;
                 }
             }
-            conn.execute_batch("PRAGMA user_version = 11;")?;
+            tx.execute_batch("PRAGMA user_version = 11;")?;
+            tx.commit()?;
         }
         // v11 → v12: soe_archive 增加 protocol 列 —— SOE 事件带上溯源协议
         // (与 EngineeredPoint.protocol 对齐,soe_line 写出 protocol tag)。
         // 幂等: 探测列是否存在,已存在则跳过 ALTER(迁移中途崩溃可重跑)。
         {
+            let tx = conn.transaction()?;
             let mut has_col = false;
-            let mut stmt = conn.prepare("PRAGMA table_info(soe_archive)")?;
+            let mut stmt = tx.prepare("PRAGMA table_info(soe_archive)")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
             for name in rows.flatten() {
                 if name == "protocol" {
@@ -460,11 +543,13 @@ impl Database {
                 }
             }
             if !has_col {
-                conn.execute_batch(
+                tx.execute_batch(
                     "ALTER TABLE soe_archive ADD COLUMN protocol TEXT NOT NULL DEFAULT '';",
                 )?;
             }
-            conn.execute_batch("PRAGMA user_version = 12;")?;
+            drop(stmt);
+            tx.execute_batch("PRAGMA user_version = 12;")?;
+            tx.commit()?;
         }
         Ok(())
     }
@@ -1301,6 +1386,43 @@ mod tests {
         let q = db.query_soe(Some(&s.station_id), None, 10).unwrap();
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].category, "YX");
+    }
+
+    /// v6→v7 迁移幂等性(P1-30): 模拟旧版崩溃残留 —— points 已被 DROP、
+    /// points_new 残留有数据、user_version 仍 6;重跑 migrate() 应兜底恢复
+    /// (points_new → points,数据不丢),并继续迁移到最新版本不报错。
+    /// 事务化后新崩溃在段内自动回滚,不会再生此残留;此处验证对历史残留的兜底。
+    #[test]
+    fn migrate_v6_to_v7_is_idempotent() {
+        let db = Database::open_in_memory().unwrap();
+        let g = db.create_group("g", None).unwrap();
+        let s = db.create_station(g.id, "RTU001", "a").unwrap();
+        db.create_point(&sample_point(&s.station_id, 1)).unwrap();
+        db.create_point(&sample_point(&s.station_id, 2)).unwrap();
+        db.create_point(&sample_point(&s.station_id, 3)).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            // 模拟旧版崩溃残留: points 已删,points_new 残留(带数据),user_version 仍 6。
+            conn.execute_batch(
+                "ALTER TABLE points RENAME TO points_new; PRAGMA user_version = 6;",
+            )
+            .unwrap();
+        }
+        db.migrate().unwrap();
+        let ver: i32 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 12, "重跑迁移后 user_version 应为 12(当前 SCHEMA_VERSION)");
+        // points 恢复且原 3 个测点数据仍在。
+        let pts = db.list_points(&s.station_id).unwrap();
+        assert_eq!(pts.len(), 3, "points_new 数据应恢复到 points");
+        assert!(pts.iter().any(|p| p.point_id == 2));
+        // v7 唯一约束 (station_id, point_id, category) 生效(同号同分类重复被拒)。
+        let dup = sample_point(&s.station_id, 1);
+        assert!(db.create_point(&dup).is_err(), "同号同分类重复应被唯一约束拒绝");
     }
 
     /// v8→v9 迁移幂等性: 模拟「protocol 列已 ALTER 但 user_version 未落盘」后重跑,
