@@ -566,6 +566,9 @@ fn router(scada: AppState, token: String, auth: Arc<AuthManager>, require_pwd_ch
         .nest("/api", api)
         .fallback_service(static_svc)
         .layer(cors)
+        // P1-16: 全局请求体上限 8MB(axum 默认 2MB,CSV 导入放宽到 8MB;
+        // 超限返回 413,防止超大请求体拖垮解析/导入)。
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(8 * 1024 * 1024))
         .layer(tower_http::set_header::SetResponseHeaderLayer::overriding(
             axum::http::header::X_CONTENT_TYPE_OPTIONS,
             axum::http::HeaderValue::from_static("nosniff"),

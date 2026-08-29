@@ -411,10 +411,20 @@ pub fn delete_point(scada: &Arc<ScadaState>, id: i64) -> Result<(), String> {
     err(scada.db.delete_point(id))
 }
 
+/// 单次批量导入/创建测点条数上限(P1-16): 与导入文档一致(10 万点),
+/// 防超大批量请求把导入事务/DB 写拖垮。
+pub const MAX_POINTS_PER_IMPORT: usize = 100_000;
+
 pub fn bulk_create_points(
     scada: &Arc<ScadaState>,
     args: Vec<PointArgs>,
 ) -> Result<(usize, usize), String> {
+    if args.len() > MAX_POINTS_PER_IMPORT {
+        return Err(format!(
+            "批量创建测点数量({})超过上限 {MAX_POINTS_PER_IMPORT}",
+            args.len()
+        ));
+    }
     let pts: Vec<Point> = args.iter().map(|a| a.to_point(0)).collect();
     let (added, skipped) = err(scada.db.bulk_create_points(&pts))?;
     if let Some(first) = args.first() {
@@ -944,6 +954,14 @@ pub fn import_points_csv(
     if args.is_empty() {
         return Err(format!("未解析到有效行(坏行 {bad})"));
     }
+    // P1-16: 条数上限(与文档一致)。0 行已在上方拒绝;超限直接报错,
+    // 覆盖模式下绝不会「先清后导」超限数据导致点表被清空后失败。
+    if args.len() > MAX_POINTS_PER_IMPORT {
+        return Err(format!(
+            "CSV 有效行数({})超过上限 {MAX_POINTS_PER_IMPORT}",
+            args.len()
+        ));
+    }
     let (added, skipped) = if replace {
         // 覆盖导入: 先清后导(单事务)。
         let pts: Vec<Point> = args.iter().map(|a| a.to_point(0)).collect();
@@ -1273,6 +1291,54 @@ mod csv_import_tests {
         assert!(
             worker_free_elapsed < Duration::from_secs(1),
             "worker 被阻塞 {worker_free_elapsed:?}"
+        );
+    }
+
+    /// P1-16: 批量创建/CSV 导入条数超过上限直接拒绝,不触碰 DB(覆盖模式
+    /// 下绝不会先清后导超限数据导致点表被清空后失败)。
+    #[test]
+    fn bulk_import_rejects_over_limit() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let scada = ScadaState::new(db);
+        scada.db.create_group("g", None).unwrap();
+        scada.db.create_station(1, "RTU1", "站").unwrap();
+        let args: Vec<PointArgs> = (0..=MAX_POINTS_PER_IMPORT)
+            .map(|i| PointArgs {
+                station_id: "RTU1".into(),
+                point_id: i as i32,
+                target_name: format!("P{i}"),
+                category: "YC".into(),
+                asdu_type_id: 13,
+                unit: "".into(),
+                scale: None,
+                offset: None,
+                invert: false,
+                range_lo: None,
+                range_hi: None,
+                modbus_area: String::new(),
+                modbus_data_type: String::new(),
+                modbus_byte_order: "big".into(),
+            })
+            .collect();
+        let err = bulk_create_points(&scada, args).unwrap_err();
+        assert!(err.contains("上限"), "应提示超过上限: {err}");
+        assert_eq!(
+            scada.db.list_points("RTU1").unwrap().len(),
+            0,
+            "超限请求不得写入任何测点"
+        );
+
+        // CSV 路径同一上限: 超限直接拒绝,不落入覆盖导入。
+        let mut csv = String::new();
+        for i in 0..=MAX_POINTS_PER_IMPORT {
+            csv.push_str(&format!("{i},测点{i},YC,13\n"));
+        }
+        let err2 = import_points_csv(&scada, "RTU1", &csv, true).unwrap_err();
+        assert!(err2.contains("上限"), "CSV 应提示超过上限: {err2}");
+        assert_eq!(
+            scada.db.list_points("RTU1").unwrap().len(),
+            0,
+            "超限 CSV 不得清空/写入点表"
         );
     }
 }
