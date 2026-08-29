@@ -1427,6 +1427,12 @@ async fn send_async_frame(
 
         // Block until pending_acks.len() < k. Re-check on each Notify or
         // every ~100ms; bail out if the connection drops.
+        // P0-4: 加 t1 总 deadline——对端停 ACK 但 TESTFR 存活时,窗口可能永不释放,
+        // 无总超时则本调用(及 send_lock)永久阻塞。超时按发送失败处理。
+        let k_deadline = {
+            let s = protocol.lock().unwrap();
+            std::time::Instant::now() + s.t1
+        };
         loop {
             if !matches!(*state_tx.borrow(), MasterState::Connected) {
                 return Err(MasterError::NotConnected);
@@ -1436,6 +1442,9 @@ async fn send_async_frame(
                 s.pending_acks.len() >= s.k as usize
             };
             if !need_wait { break; }
+            if std::time::Instant::now() >= k_deadline {
+                return Err(MasterError::SendError(format!("{}: k 窗口等待 ACK 超时", detail)));
+            }
             let notif = ack_notify.notified();
             tokio::pin!(notif);
             let _ = tokio::time::timeout(std::time::Duration::from_millis(200), notif).await;
@@ -3074,6 +3083,63 @@ mod tests {
         let s = protocol.lock().unwrap();
         assert_eq!(s.ssn, 5, "写失败后 ssn 应回滚到 5");
         assert!(s.pending_acks.is_empty(), "写失败后 pending_acks 应为空");
+    }
+
+    /// P0-4 回归: k 窗口满且对端停 ACK(但连接存活)时,
+    /// 发送必须在 t1 总超时后返回 Err,而不是永久阻塞(还占着 send_lock)。
+    #[tokio::test]
+    async fn k_window_wait_times_out_after_t1() {
+        use tokio::net::{TcpListener as AsyncTcpListener, TcpStream as AsyncTcpStream};
+
+        // 1) 真实 TCP 对;服务端保持连接但不读不答(永不 ACK)。
+        let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = AsyncTcpStream::connect(addr).await.unwrap().into_std().unwrap();
+        let (_server, _) = listener.accept().await.unwrap();
+
+        // 2) k=4 且窗口已满,t1=1s。
+        let protocol = Arc::new(std::sync::Mutex::new(ProtocolState::new(
+            std::time::Duration::from_secs(1), // t1
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(20),
+            4, // k
+            8,
+        )));
+        {
+            let mut s = protocol.lock().unwrap();
+            s.startdt_acked = true;
+            for i in 0..4 {
+                s.pending_acks.push_back(i);
+            }
+        }
+        let stream: Arc<RwLock<Option<MasterStream>>> =
+            Arc::new(RwLock::new(Some(MasterStream::Plain(client))));
+        let (state_tx, _rx) = tokio::sync::watch::channel(MasterState::Connected);
+
+        // 3) 发送 I 帧 → t1 后必须超时返回,不能永久等待。
+        let frame = build_gi_command(&crate::layout::AsduLayout::default(), 1, 0x14, 6, true);
+        let start = std::time::Instant::now();
+        let res = send_async_frame(
+            &Arc::new(tokio::sync::Mutex::new(())),
+            &Arc::new(std::sync::Mutex::new(())),
+            &protocol,
+            &Arc::new(tokio::sync::Notify::new()),
+            &stream,
+            &None,
+            &None,
+            &state_tx,
+            frame,
+            "test",
+            FrameLabel::GeneralInterrogation,
+            1,
+            None,
+        )
+        .await;
+        let elapsed = start.elapsed();
+        let msg = res.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(msg.contains("k 窗口等待 ACK 超时"), "应报 k 窗口超时,实际 {msg:?}");
+        assert!(elapsed.as_secs() >= 1, "应在 t1=1s 后才超时,实际 {elapsed:?}");
+        assert!(elapsed.as_secs() < 10, "不得永久阻塞,实际 {elapsed:?}");
     }
 }
 
