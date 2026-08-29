@@ -469,26 +469,29 @@ fn router(scada: AppState, token: String, auth: Arc<AuthManager>, require_pwd_ch
         .route("/cluster/config", get(|State(s): State<AppState>| async move { ok(svc::get_cluster_config(&s)) }))
         .route("/cluster/config", post(|State(s): State<AppState>, Json(c): Json<iec104master_app_lib::scada_cluster::ClusterConfig>| async move { result(svc::save_cluster_config(&s, c)) }))
         .route("/cluster/config-dump", get(|State(s): State<AppState>| async move {
+            // P1-18: 集群未启用(或无管理器/令牌为空)时该端点不透出任何配置 ——
+            // 加密形同虚设的明文泄露路径直接封死(404);启用时 payload 已脱敏
+            // (口令置空)再 AES-GCM 加密返回。
+            let cm = s.runtime.cluster.read().unwrap().clone();
+            let Some(cm) = cm else {
+                return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "集群未启用" })))
+                    .into_response();
+            };
+            if !cm.config().enabled || cm.api_token().is_empty() {
+                return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "集群未启用" })))
+                    .into_response();
+            }
             let s2 = s.clone();
             match spawn_blocking_result(move || svc::get_config_dump(&s2)).await {
                 Ok(d) => {
                     let plain = serde_json::to_string(&d).unwrap_or_default();
-                    let enc = s
-                        .runtime
-                        .cluster
-                        .read()
-                        .unwrap()
-                        .as_ref()
-                        .map(|c| {
-                            iec104master_app_lib::scada_cluster::encrypt_sync_payload(
-                                &plain, &c.api_token(),
-                            )
-                            .unwrap_or_else(|e| {
-                                log::error!("config-dump 加密失败: {e}");
-                                plain.clone()
-                            })
-                        })
-                        .unwrap_or(plain);
+                    let enc = iec104master_app_lib::scada_cluster::encrypt_sync_payload(
+                        &plain, &cm.api_token(),
+                    )
+                    .unwrap_or_else(|e| {
+                        log::error!("config-dump 加密失败: {e}");
+                        plain.clone()
+                    });
                     Response::builder()
                         .header("Content-Type", "text/plain")
                         .body(axum::body::Body::from(enc))
@@ -825,6 +828,24 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("DENY")
         );
+    }
+
+    /// P1-18: 集群未启用时 /api/cluster/config-dump 返回 404,不透出明文配置。
+    #[test]
+    fn config_dump_rejected_when_cluster_disabled() {
+        let (scada, auth) = test_state();
+        // 不挂集群管理器(runtime.cluster = None)= 集群未启用。
+        let app = router(scada, "test-token".into(), auth, false);
+        let res = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/cluster/config-dump")
+                    .header(axum::http::header::AUTHORIZATION, "Bearer test-token")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .block_on_ok();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 }
 

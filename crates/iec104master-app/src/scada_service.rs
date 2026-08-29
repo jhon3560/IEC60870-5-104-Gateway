@@ -791,7 +791,18 @@ pub fn save_cluster_config(
 }
 
 pub fn get_config_dump(scada: &Arc<ScadaState>) -> Result<crate::scada_db::ConfigDump, String> {
-    err(scada.db.export_config())
+    let mut dump = err(scada.db.export_config())?;
+    // P1-18: 脱敏 —— dump 携带的存储配置(JSON 串)不回显明文口令;
+    // 集群启用的推送同步(broadcast_config)仍走 export_config 原样加密传输。
+    if let Some(raw) = &dump.influx_config {
+        if let Ok(mut cfg) = serde_json::from_str::<crate::scada_influx::InfluxConfig>(raw) {
+            cfg.password.clear();
+            if let Ok(redacted) = serde_json::to_string(&cfg) {
+                dump.influx_config = Some(redacted);
+            }
+        }
+    }
+    Ok(dump)
 }
 
 /// 应用对端同步来的配置(仅当 revision 更新)。
@@ -1410,5 +1421,50 @@ mod cluster_control_gating_tests {
             "单机模式应放行到运行时错误,不得出现归属拒绝,实际: {err}"
         );
         assert!(!err.contains("不由本节点采集") && !err.contains("由对端"), "实际: {err}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P1-18: config-dump 脱敏
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod config_dump_tests {
+    use super::*;
+    use crate::scada_db::Database;
+
+    /// P1-18: config-dump 携带的存储配置不回显明文口令。
+    #[test]
+    fn config_dump_redacts_influx_password() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let scada = Arc::new(ScadaState::new(db.clone()));
+        scada.db.create_group("g", None).unwrap();
+        scada.db.create_station(1, "RTU1", "站").unwrap();
+        // 同步存储开启、带明文口令的存储配置入库。
+        let cfg = crate::scada_influx::InfluxConfig {
+            storage_type: "influx".into(),
+            enabled: true,
+            url: "http://127.0.0.1:8086".into(),
+            query_url: None,
+            vm_cluster: false,
+            database: "scada".into(),
+            username: "root".into(),
+            password: "super-secret-pw".into(),
+            snapshot_interval_s: 60,
+            sync_storage: true,
+        };
+        let raw = serde_json::to_string(&cfg).unwrap();
+        db.set_setting("influx_config", &raw).unwrap();
+
+        let dump = get_config_dump(&scada).unwrap();
+        let redacted = dump.influx_config.expect("sync_storage 开启应携带 influx_config");
+        assert!(
+            !redacted.contains("super-secret-pw"),
+            "dump 不得含明文口令: {redacted}"
+        );
+        let parsed: crate::scada_influx::InfluxConfig =
+            serde_json::from_str(&redacted).unwrap();
+        assert_eq!(parsed.password, "", "口令应被置空");
+        assert_eq!(parsed.username, "root", "用户名等其余字段保留");
     }
 }
