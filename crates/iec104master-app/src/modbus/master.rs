@@ -303,22 +303,25 @@ fn reg_width(data_type: &str) -> usize {
 }
 
 /// 双寄存器 → u32(按字节序)。big=高字在前(reg[0] 高),little/word_swap=低字在前。
-fn regs_to_u32(regs: &[u16], byte_order: &str) -> u32 {
+/// P0-6: 对端短响应时不得下标越界 panic,改为返回 Err。
+fn regs_to_u32(regs: &[u16], byte_order: &str) -> Result<u32, String> {
+    let hi = *regs.get(0).ok_or("寄存器数据不足")?;
+    let lo = *regs.get(1).ok_or("寄存器数据不足")?;
     let (hi, lo) = match byte_order {
-        "little" | "word_swap" => (regs[1], regs[0]),
-        _ => (regs[0], regs[1]),
+        "little" | "word_swap" => (lo, hi),
+        _ => (hi, lo),
     };
-    ((hi as u32) << 16) | lo as u32
+    Ok(((hi as u32) << 16) | lo as u32)
 }
 
-/// 按数据类型 + 字节序把寄存器解码为数值。
-fn decode_num(regs: &[u16], data_type: &str, byte_order: &str) -> f64 {
+/// 按数据类型 + 字节序把寄存器解码为数值。P0-6: 短响应返回 Err 而非 panic。
+fn decode_num(regs: &[u16], data_type: &str, byte_order: &str) -> Result<f64, String> {
     match data_type {
-        "i16" => (regs[0] as i16) as f64,
-        "u32" => regs_to_u32(regs, byte_order) as f64,
-        "i32" => regs_to_u32(regs, byte_order) as i32 as f64,
-        "f32" => f32::from_bits(regs_to_u32(regs, byte_order)) as f64,
-        _ => regs[0] as f64, // u16 默认
+        "i16" => Ok((*regs.get(0).ok_or("寄存器数据不足")? as i16) as f64),
+        "u32" => Ok(regs_to_u32(regs, byte_order)? as f64),
+        "i32" => Ok(regs_to_u32(regs, byte_order)? as i32 as f64),
+        "f32" => Ok(f32::from_bits(regs_to_u32(regs, byte_order)?) as f64),
+        _ => Ok(*regs.get(0).ok_or("寄存器数据不足")? as f64), // u16 默认
     }
 }
 
@@ -395,7 +398,11 @@ async fn read_bits_area(
         };
         for k in 0..cnt as usize {
             let p = pts[i + k].clone();
-            out.push((p, DataPointValue::SinglePoint { value: bits[k] }));
+            // P0-6: 设备短响应(位不足)时返回 Err,不得 bits[k] 越界 panic。
+            let on = *bits
+                .get(k)
+                .ok_or_else(|| format!("位响应不足: 请求 {cnt} 位,实际 {} 位", bits.len()))?;
+            out.push((p, DataPointValue::SinglePoint { value: on }));
         }
         i = j;
     }
@@ -433,7 +440,15 @@ async fn read_regs_area(
             let p = pts[k].clone();
             let offset = (p.point_id as u16 - start) as usize;
             let width = reg_width(&p.modbus_data_type);
-            let v = decode_num(&regs[offset..offset + width], &p.modbus_data_type, &p.modbus_byte_order);
+            // P0-6: 设备短响应(寄存器不足)时返回 Err,不得切片越界 panic。
+            let regs_slice = regs.get(offset..offset + width).ok_or_else(|| {
+                format!(
+                    "寄存器响应不足: 点 {} 需 {width} 个寄存器(偏移 {offset}),实际 {} 个",
+                    p.point_id,
+                    regs.len()
+                )
+            })?;
+            let v = decode_num(regs_slice, &p.modbus_data_type, &p.modbus_byte_order)?;
             let val = map_value(&p.category, v);
             out.push((p, val));
         }
@@ -488,7 +503,11 @@ async fn poll_once(inner: &Arc<ModbusInner>) -> Result<(), String> {
 }
 
 /// 轮询引擎: 周期轮询,连续 3 次失败判 Failed(发送 MasterState::Error)。
+/// P0-6: poll_once 包 catch_unwind——解码短响应等 panic 不得让轮询任务静默死亡
+/// (poll_handle 已存 inner,但无人巡检 is_finished 时链路会假活: 状态 Connected
+/// 却不再出数据)。panic 计入失败计数,3 次后置 Error 退出。
 async fn poll_loop(inner: Arc<ModbusInner>) {
+    use futures_util::FutureExt;
     let mut tick = tokio::time::interval(inner.config.poll_interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -496,13 +515,23 @@ async fn poll_loop(inner: Arc<ModbusInner>) {
         if inner.stop_flag.load(Ordering::SeqCst) {
             break;
         }
-        match poll_once(&inner).await {
-            Ok(()) => {
+        let result = std::panic::AssertUnwindSafe(poll_once(&inner)).catch_unwind().await;
+        match result {
+            Ok(Ok(())) => {
                 inner.fail_count.store(0, Ordering::SeqCst);
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 let n = inner.fail_count.fetch_add(1, Ordering::SeqCst) + 1;
                 log::warn!("Modbus 轮询失败({n}/3): {e}");
+                if n >= 3 {
+                    inner.state_tx.send_replace(MasterState::Error);
+                    break;
+                }
+            }
+            Err(_payload) => {
+                // panic 兜底: 链路不静默死亡,计入失败计数。
+                let n = inner.fail_count.fetch_add(1, Ordering::SeqCst) + 1;
+                log::error!("Modbus 轮询 panic 已捕获({n}/3),继续轮询");
                 if n >= 3 {
                     inner.state_tx.send_replace(MasterState::Error);
                     break;
@@ -809,6 +838,53 @@ mod step2_tests {
         let r = t.read_holding_registers(100, 1).await;
         assert!(r.is_err(), "无从站响应应返回错误(超时/无响应)");
     }
+
+    /// P0-6 回归: UDP 短响应(字节数与请求不一致)必须被拒绝,不得让上层切片越界。
+    #[tokio::test]
+    async fn udp_short_response_rejected() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = server.local_addr().unwrap();
+
+        // 0 → 寄存器请求(2 个)回 1 个寄存器;1 → 位请求(16 位)回 1 字节。
+        let mode = Arc::new(StdMutex::new(0usize));
+        let m = mode.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let (n, from) = match server.recv_from(&mut buf).await {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                let req = &buf[..n];
+                if n < 8 {
+                    continue;
+                }
+                let tx = req[0..2].to_vec();
+                let unit = req[6];
+                let func = req[7];
+                let cur = { *m.lock().unwrap() };
+                *m.lock().unwrap() += 1;
+                let resp_pdu: Vec<u8> = match (func, cur) {
+                    (0x03, 0) => vec![0x03, 0x02, 0x00, 0x2A], // 请求 2 寄存器只回 1
+                    (0x01, 1) => vec![0x01, 0x01, 0xFF],      // 请求 16 位只回 1 字节
+                    other => vec![other.0 | 0x80, 0x01],
+                };
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&tx);
+                resp.extend_from_slice(&[0x00, 0x00]);
+                resp.extend_from_slice(&((1 + resp_pdu.len()) as u16).to_be_bytes());
+                resp.push(unit);
+                resp.extend_from_slice(&resp_pdu);
+                let _ = server.send_to(&resp, from).await;
+            }
+        });
+
+        let mut t = UdpTransport::connect(srv_addr, 1).await.unwrap();
+        let r1 = t.read_holding_registers(100, 2).await;
+        assert!(r1.is_err(), "寄存器短响应应被拒绝,实际 {r1:?}");
+        let r2 = t.read_coils(10, 16).await;
+        assert!(r2.is_err(), "位短响应应被拒绝,实际 {r2:?}");
+    }
 }
 
 #[cfg(test)]
@@ -923,18 +999,103 @@ mod step3_tests {
     /// 数据类型 + 字节序解码断言。
     #[test]
     fn decode_data_types_and_byte_orders() {
-        assert_eq!(decode_num(&[1234], "u16", "big"), 1234.0);
-        assert_eq!(decode_num(&[0xFFFF], "i16", "big"), -1.0);
+        assert_eq!(decode_num(&[1234], "u16", "big").unwrap(), 1234.0);
+        assert_eq!(decode_num(&[0xFFFF], "i16", "big").unwrap(), -1.0);
         // u32 big: reg[0]=高字, reg[1]=低字。
-        assert_eq!(decode_num(&[0x1234, 0x5678], "u32", "big"), 0x1234_5678 as f64);
+        assert_eq!(decode_num(&[0x1234, 0x5678], "u32", "big").unwrap(), 0x1234_5678 as f64);
         // little / word_swap: reg[0]=低字。
-        assert_eq!(decode_num(&[0x1234, 0x5678], "u32", "little"), 0x5678_1234 as f64);
-        assert_eq!(decode_num(&[0x1234, 0x5678], "u32", "word_swap"), 0x5678_1234 as f64);
+        assert_eq!(decode_num(&[0x1234, 0x5678], "u32", "little").unwrap(), 0x5678_1234 as f64);
+        assert_eq!(decode_num(&[0x1234, 0x5678], "u32", "word_swap").unwrap(), 0x5678_1234 as f64);
         // i32 big 负数。
-        assert_eq!(decode_num(&[0xFFFF, 0xFFFF], "i32", "big"), -1.0);
+        assert_eq!(decode_num(&[0xFFFF, 0xFFFF], "i32", "big").unwrap(), -1.0);
         // f32 big: 1.0f32 = 0x3F800000。
-        assert_eq!(decode_num(&[0x3F80, 0x0000], "f32", "big"), 1.0);
+        assert_eq!(decode_num(&[0x3F80, 0x0000], "f32", "big").unwrap(), 1.0);
     }
+
+    /// P0-6 回归: 设备短响应一律返回 Err,不得切片/下标越界 panic。
+    #[test]
+    fn short_registers_return_err_not_panic() {
+        assert!(decode_num(&[], "u16", "big").is_err(), "空切片 u16 应 Err");
+        assert!(decode_num(&[0x1234], "u32", "big").is_err(), "u32 缺低字应 Err");
+        assert!(decode_num(&[1], "f32", "big").is_err(), "f32 缺低字应 Err");
+        assert!(regs_to_u32(&[1], "big").is_err(), "双寄存器缺第二个应 Err");
+        assert!(regs_to_u32(&[], "big").is_err(), "空切片应 Err");
+    }
+
+    /// 短响应的 mock transport: 寄存器请求 2 个只回 1 个,位请求 2 个只回 1 个。
+    struct ShortResponseTransport;
+
+    impl ModbusTransport for ShortResponseTransport {
+        fn read_coils(
+            &mut self,
+            _addr: u16,
+            _cnt: u16,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<bool>, String>> + Send + '_>> {
+            Box::pin(async { Ok(vec![true]) })
+        }
+        fn read_discrete_inputs(
+            &mut self,
+            _addr: u16,
+            _cnt: u16,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<bool>, String>> + Send + '_>> {
+            Box::pin(async { Ok(vec![true]) })
+        }
+        fn read_input_registers(
+            &mut self,
+            _addr: u16,
+            _cnt: u16,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u16>, String>> + Send + '_>> {
+            Box::pin(async { Ok(vec![1]) })
+        }
+        fn read_holding_registers(
+            &mut self,
+            _addr: u16,
+            _cnt: u16,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u16>, String>> + Send + '_>> {
+            Box::pin(async { Ok(vec![1]) })
+        }
+        fn write_single_coil(
+            &mut self,
+            _addr: u16,
+            _v: bool,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+            Box::pin(async { Err("not implemented".into()) })
+        }
+        fn write_single_register(
+            &mut self,
+            _addr: u16,
+            _v: u16,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+            Box::pin(async { Err("not implemented".into()) })
+        }
+        fn write_multiple_registers(
+            &mut self,
+            _addr: u16,
+            _values: &[u16],
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+            Box::pin(async { Err("not implemented".into()) })
+        }
+    }
+
+    /// P0-6 回归: read_regs_area / read_bits_area 短响应返回 Err 而非 panic。
+    #[tokio::test]
+    async fn area_decode_short_response_returns_err() {
+        // 请求 1 个 u32(需 2 个寄存器),响应仅 1 个 → Err。
+        let p100 = mk_point(100, "YC", "holding_reg", "u32");
+        let pts = vec![&p100];
+        let mut t = ShortResponseTransport;
+        let r = read_regs_area(&mut t, &pts, false).await;
+        assert!(r.is_err(), "寄存器短响应应返回 Err,实际 {r:?}");
+
+        // 请求 2 位,响应仅 1 位 → Err。
+        let p10 = mk_point(10, "YX", "coil", "u16");
+        let p11 = mk_point(11, "YX", "coil", "u16");
+        let pts = vec![&p10, &p11];
+        let mut t = ShortResponseTransport;
+        let r = read_bits_area(&mut t, &pts, false).await;
+        assert!(r.is_err(), "位短响应应返回 Err,实际 {r:?}");
+    }
+
 
     /// 四区 + category 映射断言。
     #[test]

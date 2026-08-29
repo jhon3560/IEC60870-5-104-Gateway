@@ -92,6 +92,10 @@ impl UdpTransport {
         let pdu = [func, (addr >> 8) as u8, addr as u8, (cnt >> 8) as u8, cnt as u8];
         let resp = self.request(&pdu, func).await?;
         let byte_cnt = *resp.get(1).ok_or("响应过短")? as usize;
+        // P0-6: 校验字节数与请求一致(短响应会被上层切片越界,这里提前拒绝)。
+        if byte_cnt != cnt as usize * 2 {
+            return Err(format!("寄存器响应字节数与请求不一致: 请求 {cnt} 个,响应 {byte_cnt} 字节"));
+        }
         let data = &resp[2..];
         if data.len() < byte_cnt {
             return Err("响应数据不足".to_string());
@@ -107,6 +111,13 @@ impl UdpTransport {
         let pdu = [func, (addr >> 8) as u8, addr as u8, (cnt >> 8) as u8, cnt as u8];
         let resp = self.request(&pdu, func).await?;
         let byte_cnt = *resp.get(1).ok_or("响应过短")? as usize;
+        // P0-6: 位响应字节数不足时 data[i/8] 越界 panic,这里提前校验。
+        let need_bytes = (cnt as usize + 7) / 8;
+        if byte_cnt < need_bytes {
+            return Err(format!(
+                "位响应字节数不足: 请求 {cnt} 位需 {need_bytes} 字节,响应 {byte_cnt} 字节"
+            ));
+        }
         let data = &resp[2..];
         if data.len() < byte_cnt {
             return Err("响应数据不足".to_string());
