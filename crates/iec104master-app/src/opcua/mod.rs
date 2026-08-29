@@ -214,12 +214,31 @@ impl ProtocolMaster for OpcUaMaster {
             if let Some(h) = inner.bridge_handle.lock().unwrap().take() {
                 h.abort();
             }
-            // 等待线程退出(轮询线程最多 ~10s 请求超时后退出)。
-            if let Some(h) = inner.poll_thread.lock().unwrap().take() {
-                let _ = h.join();
+            // P0-7: join() 可能阻塞最多 ~10s(轮询线程请求超时)甚至永久,直接 join
+            // 会占住 tokio worker(本函数是 async)。改为 spawn_blocking + timeout,
+            // 超时后放弃等待(JoinHandle 随任务 drop,线程 detach,不阻塞运行时)。
+            // 注意: 锁守卫必须随 let 语句立刻释放,否则跨越 await 导致 future 非 Send。
+            let poll_h = inner.poll_thread.lock().unwrap().take();
+            if let Some(h) = poll_h {
+                let joined = tokio::time::timeout(
+                    std::time::Duration::from_secs(12),
+                    tokio::task::spawn_blocking(move || h.join()),
+                )
+                .await;
+                if joined.is_err() {
+                    log::warn!("OPC UA 轮询线程 join 超时,放弃等待(线程 detach)");
+                }
             }
-            if let Some(h) = inner.session_thread.lock().unwrap().take() {
-                let _ = h.join();
+            let session_h = inner.session_thread.lock().unwrap().take();
+            if let Some(h) = session_h {
+                let joined = tokio::time::timeout(
+                    std::time::Duration::from_secs(12),
+                    tokio::task::spawn_blocking(move || h.join()),
+                )
+                .await;
+                if joined.is_err() {
+                    log::warn!("OPC UA 会话线程 join 超时,放弃等待(线程 detach)");
+                }
             }
             inner.state_tx.send_replace(MasterState::Disconnected);
             Ok(())
