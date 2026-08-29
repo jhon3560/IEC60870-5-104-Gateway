@@ -2137,7 +2137,12 @@ fn parse_and_store_asdu(
         ));
     }
 
-    let asdu_id = AsduTypeId::from_u8(asdu_type).unwrap_or(AsduTypeId::MSpNa1);
+    // 未知类型直接跳过并告警,不兜成 M_SP_NA_1:否则未知类型点会以单点遥信入库,
+    // 与真实点位互相覆盖(P1-3)。
+    let Some(asdu_id) = AsduTypeId::from_u8(asdu_type) else {
+        log::warn!("收到未知 ASDU 类型 {} 的 I 帧(CA={}, COT={}),跳过(不落点表)", asdu_type, ca, cause);
+        return;
+    };
     let test_mode = cause & 0x80 != 0;
     let mut points = Vec::with_capacity(num_objects * 2);
 
@@ -2671,6 +2676,35 @@ mod tests {
         let (_, p) = pts.iter().find(|(_, p)| p.ioa == 100).expect("point should be stored");
         assert!(p.quality.nt, "NT 应解码到点上");
         assert!(!p.quality.iv && !p.quality.ov && !p.quality.bl && !p.quality.sb, "未置位品质应为 false");
+    }
+
+    #[test]
+    fn unknown_asdu_type_frame_is_skipped_not_stored() {
+        // 回归 P1-3:未知 ASDU 类型帧必须被跳过(告警)而非兜成 M_SP_NA_1 入库,
+        // 否则未知类型点会与真实单点遥信互相覆盖。
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let received: SharedReceivedData = Arc::new(RwLock::new(MasterReceivedData::new()));
+        let (tx, _rx) = tokio::sync::broadcast::channel(8);
+        // type=250(未定义),1 对象,COT=3,CA=1,IOA=100。
+        let frame: Vec<u8> = vec![
+            0x68, 0x10, 0, 0, 0, 0, // start + len + APCI
+            250, 0x01, 3, 0x00,     // type(未知) / vsq(1 obj,SQ=0) / cot / oa
+            1, 0,                   // CA=1
+            100, 0, 0,              // IOA=100
+            0x00,                   // SIQ
+        ];
+        let handle = rt.handle().clone();
+        let configured_cas = Arc::new(std::sync::RwLock::new(Vec::<u16>::new()));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _g = handle.enter();
+                parse_and_store_asdu(&frame, &received, &None, &tx, &None, &configured_cas, 0xFFFF, crate::layout::AsduLayout::default());
+            });
+        });
+
+        let guard = received.try_read().unwrap();
+        assert_eq!(guard.total_len(), 0, "未知 ASDU 类型帧不应落任何点");
+        assert!(guard.ca_map(1).is_none(), "未知 ASDU 类型不应生成 CA=1 映射");
     }
 
     #[tokio::test]
