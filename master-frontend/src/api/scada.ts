@@ -38,6 +38,10 @@ export function setSessionToken(t: string) {
 export function setDaemon(url: string, token: string) {
   localStorage.setItem(DAEMON_URL_KEY, url)
   localStorage.setItem(DAEMON_TOKEN_KEY, token)
+  // P1-22: 地址/令牌变更后取消挂起的旧重连,重计数归零。
+  if (wsRetryTimer) { clearTimeout(wsRetryTimer); wsRetryTimer = undefined }
+  wsRetry = 0
+  wsEverOpened = false
   if (ws) { ws.close(); ws = null }
 }
 
@@ -102,6 +106,10 @@ function qs(params: Record<string, string | number | null | undefined>): string 
 // ---------- WebSocket 事件流 ----------
 let ws: WebSocket | null = null
 let wsRetry = 0
+/** P1-22: 保存重连定时器句柄,disconnectEvents/setDaemon 可取消(登出不再风暴)。 */
+let wsRetryTimer: ReturnType<typeof setTimeout> | undefined
+/** P1-22: 本次连接周期是否成功 open 过(未 open 即关闭 = 握手失败,如 401)。 */
+let wsEverOpened = false
 const wsListeners = new Set<(ev: ScadaEvent) => void>()
 
 function ensureWs() {
@@ -109,6 +117,7 @@ function ensureWs() {
   const tok = sessionToken() || daemonToken()
   const tokQs = tok ? `?token=${encodeURIComponent(tok)}` : ''
   const url = `${daemonBaseUrl().replace(/^http/, 'ws')}/api/ws${tokQs}`
+  wsEverOpened = false
   try {
     ws = new WebSocket(url)
   } catch {
@@ -116,31 +125,50 @@ function ensureWs() {
     scheduleWsRetry()
     return
   }
-  ws.onopen = () => { wsRetry = 0 }
+  ws.onopen = () => { wsRetry = 0; wsEverOpened = true }
   ws.onmessage = (e) => {
     try {
       const ev = JSON.parse(e.data) as ScadaEvent
       for (const l of wsListeners) l(ev)
     } catch { /* ignore */ }
   }
-  ws.onclose = () => { ws = null; scheduleWsRetry() }
+  ws.onclose = (e) => {
+    ws = null
+    // P1-22: 1008 = 服务端策略拒绝(会话失效等);从未 open 过即关闭 = 握手失败
+    // (如 401 鉴权拒绝),且当前无任何令牌 → 重连必然再次失败,停止退避,避免
+    // 无限重连风暴。登出路径由 disconnectEvents 直接清理定时器兜底。
+    const noToken = !sessionToken() && !daemonToken()
+    if (e.code === 1008 || (e.code === 1006 && !wsEverOpened && noToken)) {
+      wsRetry = 0
+      return
+    }
+    scheduleWsRetry()
+  }
   ws.onerror = () => { /* onclose 跟随 */ }
 }
 
 function scheduleWsRetry() {
   wsRetry += 1
-  const delay = Math.min(1000 * 2 ** (wsRetry - 1), 15000)
-  setTimeout(ensureWs, delay)
+  const base = Math.min(1000 * 2 ** (wsRetry - 1), 15000)
+  // ±30% 抖动: 多标签页/多客户端同时掉线时错峰重连,避免同时轰击网关。
+  const delay = Math.round(base * (0.7 + Math.random() * 0.6))
+  wsRetryTimer = setTimeout(ensureWs, delay)
 }
 
 /** 认证/地址变更后强制重连 WS。 */
 export function reconnectEvents() {
+  if (wsRetryTimer) { clearTimeout(wsRetryTimer); wsRetryTimer = undefined }
+  wsRetry = 0
+  wsEverOpened = false
   if (ws) { ws.close(); ws = null }
   ensureWs()
 }
 
-/** 登出: 断开 WS 并清空订阅。 */
+/** 登出: 断开 WS 并清空订阅,同时取消挂起的重连定时器(P1-22)。 */
 export function disconnectEvents() {
+  if (wsRetryTimer) { clearTimeout(wsRetryTimer); wsRetryTimer = undefined }
+  wsRetry = 0
+  wsEverOpened = false
   if (ws) { ws.close(); ws = null }
   wsListeners.clear()
 }
