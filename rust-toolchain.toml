@@ -1,0 +1,6 @@
+# P1-27: 锁定工具链 —— 全仓(本地与 CI)统一 stable + clippy/rustfmt 组件,
+# 避免 CI 与本地 rustc 版本漂移导致 clippy/fmt 结果不一致。
+[toolchain]
+channel = "stable"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

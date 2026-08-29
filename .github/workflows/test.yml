@@ -40,6 +40,40 @@ jobs:
       - name: Run Rust tests
         run: cargo test --workspace
 
+      # P1-27: clippy —— 存量告警基线 122 条(含 iec104sim-core 1 处 deny 级
+      # never_loop,属历史存量,不在本批次修复范围),用 --cap-lints warn 只报不阻,
+      # 新引入的告警同样在日志可见。
+      - name: Clippy (warnings visible, non-blocking)
+        run: cargo clippy --workspace --all-targets -- --cap-lints warn
+
+      # P1-27: fmt —— 存量代码未按当前 rustfmt 格式化(基线 1146 处 diff),
+      # 本步骤只报告不阻断;新改动请自觉 cargo fmt。
+      - name: Format check (report only)
+        shell: bash
+        run: |
+          if cargo fmt --check; then
+            echo "✅ rustfmt 干净"
+          else
+            echo "⚠️ 存量代码存在格式 diff(基线 1146 处,见 P1-27);仅报告不阻断 CI。"
+          fi
+
+  # P1-27: 依赖安全审计 —— 已知残余告警 RUSTSEC-2024-0421(idna 0.1.5,
+  # opcua 0.12 硬依赖无法升级,见 P1-29)在日志中保持可见,不阻断 CI。
+  audit:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Cargo audit
+        shell: bash
+        run: |
+          cargo audit || echo "⚠️ cargo audit 发现告警(已知残余: RUSTSEC-2024-0421 idna 0.1.5,opcua 0.12 硬依赖,见 PI_FIX_AGREEMENT P1-29);新告警同样在日志可见。"
+
   frontend:
     strategy:
       fail-fast: false
