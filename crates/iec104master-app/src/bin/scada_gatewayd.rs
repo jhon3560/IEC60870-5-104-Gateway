@@ -479,7 +479,15 @@ fn router(scada: AppState, token: String, auth: Arc<AuthManager>, require_pwd_ch
                         .read()
                         .unwrap()
                         .as_ref()
-                        .map(|c| iec104master_app_lib::scada_cluster::encrypt_sync_payload(&plain, &c.api_token()))
+                        .map(|c| {
+                            iec104master_app_lib::scada_cluster::encrypt_sync_payload(
+                                &plain, &c.api_token(),
+                            )
+                            .unwrap_or_else(|e| {
+                                log::error!("config-dump 加密失败: {e}");
+                                plain.clone()
+                            })
+                        })
                         .unwrap_or(plain);
                     Response::builder()
                         .header("Content-Type", "text/plain")
@@ -491,15 +499,19 @@ fn router(scada: AppState, token: String, auth: Arc<AuthManager>, require_pwd_ch
             }
         }))
         .route("/cluster/config-sync", post(|State(s): State<AppState>, body: String| async move {
-            // 节点间同步负载为 AES-GCM 密文(密钥由集群令牌派生);旧版明文兼容。
-            let plain = s
-                .runtime
-                .cluster
-                .read()
-                .unwrap()
-                .as_ref()
-                .map(|c| iec104master_app_lib::scada_cluster::decrypt_sync_payload(&body, &c.api_token()))
-                .unwrap_or(body);
+            // P1-13 fail-closed: 集群未启用时直接拒绝(不再把明文当合法负载导入);
+            // 集群启用时解密失败(令牌不符/篡改/base64 损坏)同样拒绝,不回退原文。
+            let cm = s.runtime.cluster.read().unwrap().clone();
+            let Some(cm) = cm else {
+                return fail("集群未启用,拒绝配置同步".into());
+            };
+            if !cm.config().enabled {
+                return fail("集群未启用,拒绝配置同步".into());
+            }
+            let plain = match iec104master_app_lib::scada_cluster::decrypt_sync_payload(&body, &cm.api_token()) {
+                Ok(p) => p,
+                Err(e) => return fail(e),
+            };
             match serde_json::from_str::<iec104master_app_lib::scada_db::ConfigDump>(&plain) {
                 Ok(d) => result(spawn_blocking_result(move || svc::apply_config_sync(&s, d)).await),
                 Err(e) => fail(format!("同步负载解析失败: {e}")),

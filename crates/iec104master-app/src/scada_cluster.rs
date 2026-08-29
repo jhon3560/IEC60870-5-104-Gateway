@@ -244,7 +244,13 @@ impl ClusterManager {
             .timeout(std::time::Duration::from_secs(5))
             .build();
         let plain = serde_json::to_string(&dump).unwrap_or_default();
-        let body = encrypt_sync_payload(&plain, &self.api_token);
+        let body = match encrypt_sync_payload(&plain, &self.api_token) {
+            Ok(b) => b,
+            Err(e) => {
+                log::error!("配置同步加密失败,放弃广播: {e}");
+                return;
+            }
+        };
         let token = self.api_token.clone();
         let peers = cfg.peers.clone();
         std::thread::spawn(move || {
@@ -274,7 +280,8 @@ impl ClusterManager {
         req.call()
             .ok()
             .and_then(|r| r.into_string().ok())
-            .map(|b| decrypt_sync_payload(&b, &self.api_token))
+            // P1-13 fail-closed: 解密失败(令牌不符/被篡改)丢弃,不导入。
+            .and_then(|b| decrypt_sync_payload(&b, &self.api_token).ok())
             .and_then(|b| serde_json::from_str(&b).ok())
     }
 
@@ -742,40 +749,43 @@ fn sync_key(token: &str) -> [u8; 32] {
 }
 
 /// 加密同步负载 → base64(nonce || ciphertext)。令牌为空返回原文(不加密)。
-pub fn encrypt_sync_payload(plaintext: &str, token: &str) -> String {
+/// P1-13: 加密失败不再回退明文,返回 Err(fail-closed)。
+pub fn encrypt_sync_payload(plaintext: &str, token: &str) -> Result<String, String> {
     if token.is_empty() {
-        return plaintext.to_string();
+        return Ok(plaintext.to_string());
     }
     let cipher = Aes256Gcm::new_from_slice(&sync_key(token)).expect("key size");
     let nonce_bytes: [u8; 12] = rand::random();
     let ct = cipher
         .encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_bytes())
-        .unwrap_or_else(|_| plaintext.as_bytes().to_vec());
+        .map_err(|e| format!("同步负载加密失败: {e}"))?;
     let mut out = Vec::with_capacity(12 + ct.len());
     out.extend_from_slice(&nonce_bytes);
     out.extend_from_slice(&ct);
     use base64::Engine;
-    base64::engine::general_purpose::STANDARD.encode(out)
+    Ok(base64::engine::general_purpose::STANDARD.encode(out))
 }
 
-/// 解密同步负载。输入明文(令牌为空时)或 base64 密文;失败回退原文解析。
-pub fn decrypt_sync_payload(payload: &str, token: &str) -> String {
+/// 解密同步负载。输入明文(令牌为空时)或 base64 密文。
+/// P1-13: 解密失败/base64 失败/过短一律返回 Err,不再回退原文解析(fail-closed),
+/// 防止被篡改或伪造的负载被当作合法配置导入。
+pub fn decrypt_sync_payload(payload: &str, token: &str) -> Result<String, String> {
     if token.is_empty() {
-        return payload.to_string();
+        return Ok(payload.to_string());
     }
     use base64::Engine;
-    let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(payload) else {
-        return payload.to_string(); // 兼容旧版本明文
-    };
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .map_err(|e| format!("同步负载 base64 解码失败: {e}"))?;
     if raw.len() < 12 {
-        return payload.to_string();
+        return Err(format!("同步负载过短({} 字节,需 ≥12)", raw.len()));
     }
     let cipher = Aes256Gcm::new_from_slice(&sync_key(token)).expect("key size");
     let (nonce_bytes, ct) = raw.split_at(12);
-    match cipher.decrypt(Nonce::from_slice(nonce_bytes), ct) {
-        Ok(pt) => String::from_utf8_lossy(&pt).to_string(),
-        Err(_) => payload.to_string(),
-    }
+    cipher
+        .decrypt(Nonce::from_slice(nonce_bytes), ct)
+        .map(|pt| String::from_utf8_lossy(&pt).to_string())
+        .map_err(|e| format!("同步负载解密失败(令牌不一致或被篡改): {e}"))
 }
 
 /// 稳定哈希(FNV-1a),所有节点对同一 station_id 得出相同结果。
@@ -879,12 +889,16 @@ impl ClusterManager {
     fn sync_payload_encrypt_roundtrip() {
         let plain = r#"{"revision":1,"influx_config":"{\"password\":\"secret\"}"}"#;
         // 有令牌: 密文往返
-        let enc = encrypt_sync_payload(plain, "shared-token");
+        let enc = encrypt_sync_payload(plain, "shared-token").unwrap();
         assert_ne!(enc, plain, "有令牌时应加密");
         assert!(!enc.contains("secret"), "密文不得含明文凭据");
-        assert_eq!(decrypt_sync_payload(&enc, "shared-token"), plain);
-        // 令牌不一致: 解密失败回退原文(旧版明文兼容路径)
-        assert_eq!(decrypt_sync_payload(&enc, "other-token"), enc);
-        // 无令牌: 明文直通
-        assert_eq!(encrypt_sync_payload(plain, ""), plain);
+        assert_eq!(decrypt_sync_payload(&enc, "shared-token").unwrap(), plain);
+        // 令牌不一致: 解密失败返回 Err,不再回退原文(P1-13 fail-closed)。
+        assert!(decrypt_sync_payload(&enc, "other-token").is_err(), "令牌不符必须拒绝");
+        // base64 损坏 / 过短同样 Err。
+        assert!(decrypt_sync_payload("!!!not-base64!!!", "shared-token").is_err());
+        assert!(decrypt_sync_payload("AA==", "shared-token").is_err(), "过短负载必须拒绝");
+        // 无令牌: 明文直通(空令牌本批保持兼容,路由层另行拒绝未启用集群)。
+        assert_eq!(encrypt_sync_payload(plain, "").unwrap(), plain);
+        assert_eq!(decrypt_sync_payload(plain, "").unwrap(), plain);
     }
