@@ -31,6 +31,9 @@ pub const PREEMPT_DELAY_SECS: u64 = 3;
 const DATA_POLL_MS: u64 = 500;
 /// 每站 SOE 内存环形缓冲容量。
 const SOE_RING_CAP: usize = 2000;
+/// SOE 归档写通道容量(P1-11): SQLite 持锁/磁盘慢时积压超过该值即丢弃新记录
+/// 并计数告警,避免无界内存堆积。
+const SOE_ARCHIVE_CHANNEL_CAP: usize = 20_000;
 
 /// 测点「信号族」:用于点表/快照键,支持 YX/YC 同号段。
 /// 离散量(单/双点/步位/位串/打包事件)归 YX,模拟量归 YC,累计量归 KWH;
@@ -208,8 +211,10 @@ pub struct RuntimeManager {
     events: tokio::sync::broadcast::Sender<ScadaEvent>,
     db: Arc<Database>,
     pub stations: RwLock<HashMap<String, Arc<StationRuntime>>>,
-    /// SOE 归档写通道(独立线程批量落库)。
-    soe_tx: mpsc::UnboundedSender<SoeRecord>,
+    /// SOE 归档写通道(独立线程批量落库)。有界:积压超限丢弃并计数(P1-11)。
+    soe_tx: mpsc::Sender<SoeRecord>,
+    /// SOE 归档通道因积压/发送失败丢弃的记录数(P1-11,诊断可见)。
+    soe_dropped: AtomicU64,
     /// InfluxDB 1.x 时序存储 sink(可热开关)。
     pub influx: Arc<crate::scada_influx::InfluxSink>,
     /// MQTT 北向输出 sink(可热开关)。
@@ -238,8 +243,8 @@ pub fn load_mqtt_config(db: &Database) -> crate::scada_mqtt::MqttConfig {
 
 impl RuntimeManager {
     pub fn new(db: Arc<Database>) -> Arc<Self> {
-        // 归档写线程: 每 200ms 或积压 100 条落一批。
-        let (soe_tx, mut soe_rx) = mpsc::unbounded_channel::<SoeRecord>();
+        // 归档写线程: 每 200ms 或积压 100 条落一批。有界通道(P1-11)。
+        let (soe_tx, mut soe_rx) = mpsc::channel::<SoeRecord>(SOE_ARCHIVE_CHANNEL_CAP);
         let db_thread = db.clone();
         std::thread::Builder::new()
             .name("scada-soe-archive".into())
@@ -278,6 +283,7 @@ impl RuntimeManager {
             db,
             stations: RwLock::new(HashMap::new()),
             soe_tx,
+            soe_dropped: AtomicU64::new(0),
             influx,
             mqtt,
             cluster: RwLock::new(None),
@@ -353,8 +359,13 @@ impl RuntimeManager {
         self.db.clone()
     }
 
-    fn soe_tx(&self) -> mpsc::UnboundedSender<SoeRecord> {
+    fn soe_tx(&self) -> mpsc::Sender<SoeRecord> {
         self.soe_tx.clone()
+    }
+
+    /// SOE 归档丢弃计数(通道积压/发送失败,P1-11)。
+    pub fn soe_dropped(&self) -> u64 {
+        self.soe_dropped.load(Ordering::SeqCst)
     }
 }
 
@@ -818,7 +829,20 @@ impl StationRuntime {
                 }
                 ring.push_back(rec.clone());
                 if let Some(mgr) = &mgr {
-                    let _ = mgr.soe_tx().send(rec.clone());
+                    // P1-11: 有界 try_send,满/失败时计数 + 告警,不再静默吞错。
+                    match mgr.soe_tx().try_send(rec.clone()) {
+                        Ok(()) => {}
+                        Err(e) => {
+                            mgr.soe_dropped.fetch_add(1, Ordering::SeqCst);
+                            if matches!(e, tokio::sync::mpsc::error::TrySendError::Full(_)) {
+                                log::warn!("SOE 归档通道积压超限({}),丢弃 1 条(累计 {})",
+                                    SOE_ARCHIVE_CHANNEL_CAP, mgr.soe_dropped());
+                            } else {
+                                log::error!("SOE 归档通道发送失败(归档线程可能已退出): {e}(累计 {})",
+                                    mgr.soe_dropped());
+                            }
+                        }
+                    }
                     mgr.influx.push_soe(
                         &self.station_id,
                         rec.clone(),
