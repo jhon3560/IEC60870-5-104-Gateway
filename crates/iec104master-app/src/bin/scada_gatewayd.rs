@@ -70,6 +70,7 @@ struct LocalQuery {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SoeQuery {
     station_id: Option<String>,
     before_id: Option<i64>,
@@ -846,6 +847,21 @@ mod tests {
             )
             .block_on_ok();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// P1-21: SoeQuery 按 camelCase 解析前端参数(stationId/beforeId/limit),
+    /// 子站过滤与 loadMore 游标不再被忽略。
+    #[test]
+    fn soe_query_accepts_camel_case_params() {
+        let uri: axum::http::Uri = "/api/soe?stationId=S1&beforeId=42&limit=7".parse().unwrap();
+        let q = Query::<SoeQuery>::try_from_uri(&uri).unwrap();
+        assert_eq!(q.station_id.as_deref(), Some("S1"));
+        assert_eq!(q.before_id, Some(42));
+        assert_eq!(q.limit, Some(7));
+        // snake_case 不再被识别(前端从未发送过),避免误以为双通道兼容。
+        let uri2: axum::http::Uri = "/api/soe?station_id=S1".parse().unwrap();
+        let q2 = Query::<SoeQuery>::try_from_uri(&uri2).unwrap();
+        assert_eq!(q2.station_id, None, "snake_case 参数应被忽略");
     }
 }
 
