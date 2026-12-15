@@ -8,15 +8,16 @@
 
 ## 1. 产品概述
 
-SCADA 数据采集网关是基于 IEC 60870-5-104 协议的数据采集平台:
+SCADA 数据采集网关是多协议数据采集平台（最后更新 2026-12-15）:
 
-- **采集**: 连接 RTU/子站设备,解析全部标准 ASDU 类型(含 CP24/CP56 时标、打包事件)
-- **高可用**: 节点级冗余——主备(Active-Standby)与负载均衡(Load-Balancing)两种模式
-- **存储**: SQLite 配置库 + SOE 归档;时序库支持 **InfluxDB 1.x / VictoriaMetrics**
-  (行协议直通,全局存储页切换;VictoriaMetrics 开源免费、可集群:
-  单机版或 vmstorage×N+vminsert+vmselect 集群版,双副本高可用)
-- **运维**: 浏览器控制台(实时数据/事件记录/趋势曲线/子站管理/调试/时序存储/高可用管理)
-- **安全**: 访问令牌 + 配置变更密码双重保护
+- **采集**: IEC 60870-5-104(全标准 ASDU、分组召唤、遥控)、**IEC 60870-5-102 标准 FT1.2**(串口或 TCP,接电表/ERTU)、
+  **Modbus TCP/UDP/RTU**、**OPC UA**(轮询)
+- **高可用**: 节点级冗余——主备(Active-Standby)与分片负载均衡(Load-Balancing)两种模式
+- **存储**: SQLite 配置库(v14) + SOE 归档;时序库支持 **InfluxDB 1.x / VictoriaMetrics**
+  (行协议直通,全局存储页切换;VictoriaMetrics 可集群),**失败落盘补发**;另支持 **MQTT** 北向输出(落盘补发)
+- **运维**: 浏览器控制台(实时数据/事件记录/趋势曲线/子站管理/调试/时序存储/MQTT/高可用管理)
+- **安全**: 访问令牌 + 登录会话(Argon2id)双重保护;两级登录限速;TLS(单向 / 双向 mTLS);OPC UA 安全策略可配
+- **能力与不足**: 详见 [FEATURES.md](FEATURES.md)、[KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md)
 
 ### 架构
 
@@ -29,7 +30,7 @@ flowchart TB
     end
     GW --- DB
     GW -->|"行协议 HTTP"| TS["时序库<br/>InfluxDB 1.x / VictoriaMetrics"]
-    GW -->|"IEC 60870-5-104<br/>TCP / TLS 出站"| RTU[("RTU / 子站<br/>可多个")]
+    GW -->|"104 / 102(FT1.2) / Modbus / OPC UA<br/>TCP·TLS·串口 出站"| RTU[("RTU / 电表 / PLC<br/>OPC UA 服务器")]
 ```
 
 ### 进程与端口
@@ -156,6 +157,9 @@ sudo journalctl -u scada-gateway -f     # 实时日志(标准输出)
 | SCADA_GATEWAY_DB | <data>/scada.db | SQLite 配置库路径 |
 | SCADA_GATEWAY_UI | <webui>/dist | 前端页面目录 |
 | SCADA_GATEWAY_LOG_DIR | <logs>/ | 日志目录 |
+| SCADA_GATEWAY_REQUIRE_PWD_CHANGE | 1 | 默认密码未改前拒绝写操作(1=严格,默认开) |
+| SCADA_INFLUX_SPOOL_DIR | <数据目录>/iec104sim/influx_spool | 时序失败落盘目录(明文,128MB 上限) |
+| SCADA_MQTT_SPOOL_DIR | <数据目录>/iec104sim/mqtt_spool | MQTT 落盘目录(明文,64MB 上限) |
 
 ---
 

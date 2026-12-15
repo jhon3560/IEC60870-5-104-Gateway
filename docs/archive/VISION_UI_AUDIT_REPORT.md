@@ -1,3 +1,5 @@
+> ⚠️ **历史归档（不再维护，不代表当前实现）** —— 活文档见 [../README.md](../README.md)
+
 # Web 控制台视觉级 UI/UX 审计报告(vision 模型预审)
 
 > 方法:headless Chromium 渲染控制台 8 页 → deepseek-v4-flash-vision-exp(关闭思考)按 `docs/UI_UX_AUDIT_CHECKLIST.md` 12 维度看图审计。

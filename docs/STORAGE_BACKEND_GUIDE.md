@@ -1,7 +1,8 @@
 # 时序存储后端指南(StorageBackend)
 
-> 存储层架构、行协议格式与后端扩展指南。代码实现见 `crates/iec104master-app/src/scada_influx.rs`。
-> 版本: 2026-08-28 · 对应存储重构步骤1/2 落地后状态。
+> 存储层架构、行协议格式、落盘缓冲与后端扩展指南。代码实现见
+> `crates/iec104master-app/src/scada_influx.rs`（sink）与 `influx_spool.rs`（落盘缓冲）。
+> 最后更新 2026-12-15（补：失败落盘缓冲、配置/后端原子切换、协议 tag 取值）。
 
 ---
 
@@ -63,6 +64,23 @@ pub fn make_backend(cfg: &InfluxConfig) -> Box<dyn StorageBackend> {
 
 ---
 
+## 1.1 失败落盘缓冲（`influx_spool.rs`）
+
+正常路径不落盘；**发送失败 / 退避期积压**时把整批行写到磁盘，后端恢复后按序补发：
+
+```
+<dir>/seg_XXXXXXXXXX.lp   一行一条 line protocol（段 8MB 滚动）
+<dir>/cursor              "<段号> <段内字节偏移>" = 已确认发到哪（tmp+rename 原子写）
+```
+
+- 总量上限 **128MB**：超限淘汰最旧段并把游标前移，淘汰行数计入 `spoolDroppedLines`；
+- 进程重启从 `cursor` 续传；段尾半写行（崩溃残留）不当有效行；
+- 补发优先于新数据（保旧序）；坏行跳过不算阻塞；
+- 目录：环境变量 `SCADA_INFLUX_SPOOL_DIR` 优先，否则 `<平台数据目录>/iec104sim/influx_spool`（**明文**）；
+- `InfluxStats` 新增字段：`spooledLines` / `replayedLines` / `spoolDroppedLines` / `spoolPendingLines`；
+- 语义：**at-least-once**（崩溃恢复可能重复行；Influx 按 measurement+tags+时间戳覆盖）；
+- 配置与后端在同一把锁（`SinkConf`）里整体替换 → 热切换不会出现"新 cfg + 旧 backend"。
+
 ## 2. 行协议格式完整 spec
 
 ### 2.1 转义规则
@@ -94,7 +112,7 @@ scada_kwh,station_id=RTU001,point_id=3,protocol=iec104,link_id=L1,name=电度,un
 | measurement | `scada_yx`/`scada_yc`/`scada_kwh` | 由 category 映射,隐含分类 |
 | tag | `station_id` | 子站标识 |
 | tag | `point_id` | 测点点号 |
-| tag | `protocol` | 链路协议(iec104/iec102/modbus_tcp/modbus_rtu/modbus_udp) |
+| tag | `protocol` | 链路协议(`iec104` / `iec102_ft12` / `iec102` / `modbus_tcp` / `modbus_udp` / `modbus_rtu` / `opcua`) |
 | tag | `link_id` | 链路 ID(多链路溯源) |
 | tag | `name` | 测点名(低基数,可 group by) |
 | tag | `unit` | 工程单位(低基数,可 group by) |

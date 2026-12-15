@@ -126,7 +126,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9090/api/cluster/conf
 - 负载均衡：停节点 → 存活节点 6s 内接管其子站；恢复自动再平衡；
 - **不要同时停两个节点**（3 节点只剩 1 个 → 自我隔离停采）；2 节点模式必须配置见证者。
 
-### 5.3 演练清单（参照 HA_PLAN.md 记录）
+### 5.3 演练清单（历史演练记录已归档到 `docs/archive/HA_PLAN.md`）
 
 | 演练 | 预期 |
 |------|------|
@@ -186,10 +186,17 @@ cat .env                       # 数据库凭据(0600,首次 up 自动生成)
 |------|----------|
 | 控制台打不开 | `curl -I http://<IP>:9090/` → `systemctl status scada-gateway` → 防火墙/端口 |
 | 全部 401 | 令牌是否写错/过期会话 → 重新登录；集群节点检查令牌一致性 |
+| 登录被锁 | 两级限速：同一 (IP,用户名) 5 次/60s、同一 IP 30 次/60s；反向代理部署时所有请求同源 IP，需在反代层限速（见 KNOWN_LIMITATIONS） |
 | 写操作 403 | 服务端开启严格模式(REQUIRE_PWD_CHANGE=1)且默认密码未改 → 点击控制台左下角「修改密码」 |
 | 桌面壳登录后仍 401 | 桌面壳版本过旧（不支持会话票据）→ 升级或改用浏览器 |
-| 链路 connecting/failed | 协议调试看链路日志；IP/端口/CA/布局；t0 超时；TLS 证书（默认严格校验主机名，设备序列号证书需勾选「接受主机名不匹配」） |
-| 链路在线但无数据 | 总召是否成功（链路日志看 GI 应答）；IOA 布局是否与设备一致 |
+| 链路 connecting/failed | 协议调试看链路日志；IP/端口/CA/布局（链路保存时已校验协议/地址/端口）；t0 超时；TLS 证书（默认严格校验主机名，设备序列号证书需勾选「接受主机名不匹配」）；双向 TLS 从站需 PEM 证书+私钥+CA（PKCS12 会明确报错） |
+| 链路在线但无数据 | 总召是否成功（链路日志看 GI 应答）；IOA 布局是否与设备一致；日志里有没有「CA 与链路配置不符已丢弃」告警（多点共线时链路 common_addr 配错会全丢） |
+| 数据进不了快照 / 子站显示无匹配 | 看「未匹配 IOA」计数：点表 `point_id` 与设备 IOA 不一致，或布局（CA/COT/IOA 宽度）不匹配 |
+| 时序写入失败/丢弃 | 「全局存储」统计：`errBatches` 上升但 `droppedLines=0` 说明在落盘（`spoolPendingLines>0`）→ 后端恢复后自动补发；落盘目录默认 `<数据目录>/iec104sim/influx_spool`（可 `SCADA_INFLUX_SPOOL_DIR` 改），总量超 128MB 会丢最旧段（`spoolDroppedLines`） |
+| MQTT 不出去 | 「MQTT 统计」看 `errConnections`/`spoolPending`：断连期间消息落盘（`<数据目录>/iec104sim/mqtt_spool`，可 `SCADA_MQTT_SPOOL_DIR` 改），重连自动补发；QoS 默认 1 |
+| 接电表（102）不通 | 用 `iec102_ft12` 而不是旧 `iec102`；确认链路地址宽度（`iec102_link_addr_size` 0=自动）、记录地址（`iec102_record` 默认 1）、读命令类型（`iec102_read_type` 默认 104 最老周期）、串口参数（波特率/数据位/停止位/校验）；电表 DFC=1 时会退避 500ms 再继续 |
+| OPC UA 连不上/写被拒 | `use_tls` 时要求 PKI 目录（`ca_file` 父目录下 `own/`、`trusted/`）且证书/私钥为 PEM；读写类型不匹配会被节点拒绝（写 setpoint 会按当前值类型转换）；nodeId 固定 `ns=2;i=<point_id>` |
+| Modbus RTU 错帧/超时 | 同串口参数（波特率/数据位/停止位/校验）必须一致才共享总线；一台机内多链路共享串口由进程统一独占事务（跨进程共享不支持） |
 | 全站停采 + 日志 fenced | 集群仲裁失败：查对端节点/网络/见证者/令牌 |
 | Influx/VM 写入失败 | 全局存储页看统计错误详情；`db-manage.sh status`；凭据；网络；保留策略磁盘满 |
 | WS 断线重连 | 网络抖动自动重连（指数退避，上限 15s）；登出会主动断开属正常 |

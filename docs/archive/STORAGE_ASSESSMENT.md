@@ -1,3 +1,5 @@
+> ⚠️ **历史归档（不再维护，不代表当前实现）** —— 活文档见 [../README.md](../README.md)
+
 # 存储逻辑与格式评估(对照开源项目 + InfluxDB/VM 最佳实践)
 
 > 日期: 2026-08-27 · 依据: 完整阅读 scada_influx.rs / scada_db.rs + json-scada / Rapid SCADA / InfluxDB 官方 schema 设计。

@@ -1,5 +1,44 @@
 # Changelog
 
+## [未发布 / Unreleased] - 2026-12-15
+
+### 概览
+一轮完整审计（IEC104 主/从、IEC102/FT1.2、Modbus、OPC UA、北向时序库/MQTT、鉴权限速、集群、运行时仲裁）
++ 能力补齐；逐条编号与证据见 [docs/AUDIT_2026-12.md](docs/AUDIT_2026-12.md)，全部不足与取舍见
+[docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md)。
+
+### 新增
+- IEC104 从站：**分组召唤**（`C_IC_NA_1` QOI 21..36 = 第 1..16 组，数据 COT=QOI）；主站 `send_group_interrogation`
+- 归一化值分母可配（`AsduLayout.normalized_divisor`，默认 **32768 标准**，可配 32767；站点参数 `normDivisor`，DB v13）
+- **IEC 60870-5-102 标准 FT1.2**（`iec102_ft12`）：FT1.2 帧/流式解码、标准 102 ASDU（累计量 2..13、单点、`P_MP_NA_2`/`M_TI_TA_2`、读命令 100..123）、
+  记录地址/链路地址宽度/读命令类型可配（`iec102_record`/`iec102_link_addr_size`/`iec102_read_type`，DB v14）、DFC 退避
+- **双向 TLS（IEC 62351-3）**：从站 `require_client_cert` 用 rustls 校验客户端证书（PEM + CA）
+- **时序库 / MQTT 失败落盘缓冲**（`influx_spool.rs`）：失败/满队列落盘，恢复后按序补发，重启续传；统计新增落盘/补发/待发
+- MQTT QoS 可配（默认 1）
+- OPC UA 安全策略可配（`security_policy/security_mode/pki_dir/trust_server_certs`）
+
+### 修复（要点）
+- IEC104 从站：序号分配与入队同临界区、重复 N(S)/V(R)、STOPDT 取消在途召唤、t2 兜底确认、**TLS 链路异步化**（统一流控/k 窗口）
+- IEC104 主站：V(R) 只前进、N(R) 越界校验、写失败回滚、入库锁序、遥控响应三元组匹配 + 同键串行
+- Modbus：批量读分块（125/2000）、地址算术 u32、UDP MBAP 校验、**RTU 进程级共享串口总线**、transport 锁粒度改为单次请求
+- OPC UA：`sync_clock` 不再假成功、条目数不符限流告警、setpoint 按节点类型转换、**空时标(1601)修正**、读请求分块 500
+- 网关：**dispatch 按公共地址过滤**、**数据拉取不再抢 conn 锁(A3)**、35 路由同步 SQLite 移入 `spawn_blocking`
+- 鉴权：未知用户名耗时对齐（防枚举）、单 IP 30 次/60s 二级限速
+- 遥控：**IOA 越界报错而非截断**（core/命令层/服务层三处）；停站清空 active_link
+- 解析：`parse_hex_string` 非 ASCII 输入不再 panic；SOE 归档写失败重试 3 次
+- 应用层：Tauri SbO 帧按链路布局组装、模拟器路径白名单对齐、NVA 显示跟随分母、链路参数校验
+- 测试：TLS 抓包用例网卡名修正（Linux `lo`）、mTLS 用例恢复为真用例
+
+### 文档
+- 重组：活文档 13 篇（索引见 [docs/README.md](docs/README.md)）；一次性规划/评审/审计移入 `docs/archive/`（不再维护）
+- 新增 [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md)（全部不足与设计取舍）、[docs/AUDIT_2026-12.md](docs/AUDIT_2026-12.md)
+- 重写 ARCHITECTURE / FEATURES / PROTOCOL_ROADMAP / security / MODBUS_SPEC / OPCUA_MQTT_SPEC / README；修正过时内容
+  （SCHEMA v6→v14、mTLS 不可用→已支持、时序库丢弃→落盘补发、协议支持矩阵等）
+
+### 仍未做
+- IEC 62351-5（SAv5）应用层安全认证；OPC UA Subscription/browse；MQTT TLS；IEC102 其他读命令形状；真实电表/PLC 联调；
+  会话绝对上限 / RBAC / 遥控审计；反向代理 XFF（详见 KNOWN_LIMITATIONS.md）
+
 ## [2.0.0] - 2026-08-15
 
 ### 亮点 / Highlights

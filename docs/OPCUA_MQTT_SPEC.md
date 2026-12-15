@@ -1,69 +1,60 @@
-# OPC UA / MQTT 复用开源库接入规约
+# OPC UA 采集 + MQTT 北向 实现规约
 
-> 目标: 复用 rust-opcua(opcua 0.12)接入 OPC UA 南向采集 + rumqttc 0.25 接入 MQTT 北向输出。
-> 复用阶段0 ProtocolMaster trait,点表映射进 YX/YC/SOE/KWH 四类。
-> 不触碰 TSDB 存储模式与 InfluxDB name 字段(存储评估另议)。
-> 版本: 2026-08-27
+> 最后更新 2026-12-15（反映 2026-12 审计修复后的实际状态）。
+> 能力矩阵见 [FEATURES.md](FEATURES.md) §4；不足汇总见 [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md)。
 
----
+## 一、选型
 
-## 一、库选型(已核实)
+| 协议 | 库 | 说明 |
+|---|---|---|
+| OPC UA | `opcua` 0.12（MPL-2.0） | **同步阻塞** API（`Session::read/write` 阻塞线程） |
+| MQTT | `rumqttc` 0.25（Apache-2.0） | tokio async（`AsyncClient` + `EventLoop`） |
 
-| 协议 | 库 | 版本 | 许可证 | API 风格 |
-|---|---|---|---|---|
-| OPC UA | opcua (rust-opcua, locka99) | 0.12.0 | MPL-2.0 | **同步阻塞**(Client/Session) |
-| MQTT | rumqttc | 0.25.1 | Apache-2.0 | tokio async(AsyncClient + EventLoop) |
+## 二、OPC UA 南向采集（`opcua/mod.rs`，实现 `ProtocolMaster`）
 
----
+### 线程模型
+`opcua 0.12` 是阻塞 API，不能直接放在 tokio 里：
+- `connect`：`spawn_blocking` 建 `Client → Session`；
+- **会话线程**：`Session::run` 阻塞常驻；
+- **轮询线程（同步）**：按周期 read 点表 → 通过 tokio mpsc 发给**桥接任务** → 写 `received_data`；
+- `refresh_all`/`refresh_counters`：经 std 通道通知轮询线程立即再读一轮；
+- `disconnect`：置停止标志 + 会话断开 + 桥接 abort + 线程 join（带 12s 超时，超时则放弃等待并记录）。
 
-## 二、OPC UA 南向采集(走 ProtocolMaster trait)
+### 已实现
+| 项 | 说明 |
+|---|---|
+| 读数 | **分块读取**（每请求 ≤ 500 节点，`MAX_NODES_PER_READ`），避免超服务端 `MaxNodesPerRead` 整批失败；块内条目数不符只丢该块并计数告警 |
+| 点表映射 | `nodeId = ns=2; i=<point_id>`；`YX/SOE`→MSpNa1；`YC`→MMeNc1；`KWH`→MItNa1（整型）；按 Variant 类型回退 |
+| 时标 | `source_timestamp` 为 null(OPC UA 空时间=1601-01-01)或年份 <2000 → 用当前时间 |
+| 写控制 | `send_control`：`single`→Boolean；`setpoint`→**先读节点当前值再按类型转换**（Boolean/SByte/Byte/Int16/UInt16/Int32/UInt32/Int64/UInt64/Float/Double） |
+| 安全 | `security_policy`（默认 `None`；可选 Basic256Sha256 等）/ `security_mode`（None/Sign/SignAndEncrypt）/ `pki_dir` / `trust_server_certs`；**非 None 策略强制 pki_dir、禁用示例密钥、关闭 trust_server_certs**；运行时映射：链路 `use_tls=true` → Basic256Sha256 + SignAndEncrypt，pki_dir 取 `ca_file` 父目录 |
+| 错误 | `sync_clock` 明确返回"无时钟同步命令"（不再假成功）；读失败置 `MasterState::Error` 由 supervisor 重连 |
 
-### 关键约束
-- opcua 0.12 是**同步阻塞** API(Session.read_value/subscribe 阻塞当前线程),不能直接放在 tokio async 里;
-- 方案: 独立线程跑 OPC UA 会话 + tokio mpsc channel 桥接数据到网关的 received_data;
-- 点表映射: OPC UA nodeId(字符串)→ point_id,value → 按点表 category 映射 YX/YC/KWH。
+### 已知边界（未做）
+- **无 Subscription**（纯轮询）；无 browse（nodeId 固定数值 + ns=2；字符串/其他命名空间 nodeId 不支持）；
+- 写控制**忽略 select**（无两阶段），无回读验证；
+- 质量只按 status → good/invalid，不细分 Uncertain 子码；
+- PKI 目录布局沿用 opcua crate 约定（`own/` `trusted/`），不是单文件 CA 配置。
 
-### 实现要点
-1. 新增 `crates/iec104master-app/src/opcua/` 模块:
-   - `OpcUaMaster` 实现 ProtocolMaster;
-   - connect: spawn_blocking 建立 Client → Session(匿名/用户名密码认证);
-   - 后台线程: 按点表批量 read_value 轮询(或 MonitoredItem 订阅),值 → mpsc channel → 网关线程写 received_data;
-   - refresh_all: 触发一次全量 read;
-   - 值映射: 布尔→SinglePoint(YX), 数值→ShortFloat(YC), 累计→IntegratedTotal(KWH);
-   - sync_clock/send_control: OPC UA 支持写(Write),send_control 实现为 Write 节点值(可选,步骤2)。
-2. link_supervisor 增加 `opcua` protocol 分支,前端协议下拉启用。
-3. 点表: OPC UA 点需记录 nodeId —— 复用 Point.point_id 存 nodeId 字符串标识符,或用新增字段;优先用 point_id 的数字标识符 + 配置里存 nodeId 映射(步骤1 先用数值 nodeId)。
+## 三、MQTT 北向（`scada_mqtt.rs`，独立 sink，非 ProtocolMaster）
 
----
+| 项 | 说明 |
+|---|---|
+| 主题 | `{topic_prefix}/{station_id}/{point_id}`（默认前缀 `scada`） |
+| 载荷 | `EngineeredPoint` 的 JSON |
+| QoS | 可配 **0/1/2，默认 1**（`MqttConfig.qos`） |
+| 队列 | 有界 20,000 条 |
+| 落盘补发 | 队列满 / 连接失败 / 发布失败 / 断连 → 消息**落盘**（`LineSpool`，一行 `{"t":topic,"p":payload}`；段 4MB / 总 64MB），连上 broker 后先按序补发（每批 64 条），落盘失败才计入 `dropped` |
+| 统计 | `ok_publishes / err_publishes / err_connections / dropped / spooled / replayed / spool_pending / last_error / last_ok_at` |
+| 落盘目录 | `SCADA_MQTT_SPOOL_DIR` 优先，否则 `<平台数据目录>/iec104sim/mqtt_spool`（明文） |
+| 配置 | 存 `app_settings: mqtt_config`；`validate()` 含 SSRF 拦截（`reject_ssrf_host`）、QoS 范围 |
 
-## 三、MQTT 北向输出(独立 sink,不走 ProtocolMaster)
+### 已知边界
+- **无 TLS 客户端配置项**（仅明文 TCP 1883）；
+- 只发布，不订阅；无 retained / 遗嘱；
+- 落盘 at-least-once：崩溃恢复可能重复发布，订阅端需自去重。
 
-### 定位
-MQTT 是**北向数据输出**(把采集到的 EngineeredPoint 发布到 broker),不是南向采集协议,因此**不实现 ProtocolMaster**,而是独立的 `MqttSink`(与 InfluxSink 平级)。
+## 四、测试
 
-### 实现要点
-1. 新增 `crates/iec104master-app/src/scada_mqtt.rs`:
-   - `MqttSink`: AsyncClient + EventLoop,订阅网关数据流,把 EngineeredPoint 序列化 JSON 发布;
-   - 主题格式: `scada/{station_id}/{point_id}`(或 `scada/{station_id}/{category}/{point_id}`);
-   - 配置存 SQLite app_settings(或复用 InfluxConfig 同款): broker 地址/端口/用户名/密码/topic 前缀/是否启用;
-   - 独立写线程 + 有界缓冲,与 InfluxSink 同款降级策略(broker 不可用丢弃计数);
-   - 数据源: 复用 dispatch 路径(数据分发时同时 push 给 MQTT sink)。
-2. 前端 GlobalStorage 或新页面增加 MQTT 配置(步骤2)。
-
----
-
-## 四、分步实施
-
-- **步骤1**: OPC UA 南向采集(OpcUaMaster + ProtocolMaster + 轮询读值→received_data + link_supervisor 分支 + 单元测试用 opcua 内嵌 server)。
-- **步骤2**: OPC UA send_control(Write 节点值)+ 前端协议下拉启用 opcua。
-- **步骤3**: MQTT 北向输出(MqttSink + 配置 + 数据流接入 + 单元测试用 rumqttc 内嵌 broker 或 mock)。
-- **步骤4**: 前端 MQTT 配置 UI + 视觉审查。
-
----
-
-## 五、验收
-
-1. cargo test -p iec104master-app 全绿(OPC UA 轮询读值 + MQTT 发布);
-2. cargo test --workspace 全绿(104/102/Modbus 不回归);
-3. 前端 vue-tsc 全绿;
-4. 每步中文提交 feat(opcua)/feat(mqtt)。
+- `opcua` 单测 5 例：内嵌 OPC UA server 端到端（读 YX/YC/KWH、写控制）、类型适配（`coerce_numeric_variant`）、空时标回退（`map_reading_treats_null_timestamp_as_now`）。
+- `scada_mqtt` 6 例：mock broker 发布端到端、broker 不可用→落盘不丢、落盘后 broker 上线自动补发、QoS 参数、配置校验。

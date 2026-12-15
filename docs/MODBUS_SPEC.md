@@ -1,98 +1,79 @@
-# Modbus 协议实现规约(主站)
+# Modbus 主站（TCP / UDP / RTU）实现规约
 
-> 目标: 在阶段0 ProtocolMaster trait 基础上,新增 Modbus 主站驱动,支持三种通信方式:
-> Modbus TCP、Modbus UDP、Modbus RTU(串口)。点表映射进 YX/YC/SOE/KWH 四类,
-> 复用现有数据工程化/主备仲裁/SOE/TSDB 链路。
-> 版本: 2026-08-27
+> 最后更新 2026-12-15（反映 2026-12 审计修复后的实际状态）。
+> 能力矩阵见 [FEATURES.md](FEATURES.md) §4；不足汇总见 [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md)。
 
----
+## 一、传输与选型
 
-## 一、技术选型
-
-| 通信方式 | 库 | 说明 |
+| 通信方式 | 实现 | 说明 |
 |---|---|---|
-| Modbus TCP | tokio-modbus 0.17 feature tcp | client::tcp::connect(addr) 返回 Context |
-| Modbus RTU 串口 | tokio-modbus 0.17 feature rtu + tokio-serial 5.5 | client::rtu::attach_slave(serial_stream, Slave(slave_id)) |
-| Modbus UDP | 手写(tokio::net::UdpSocket) | tokio-modbus 无 UDP;Modbus over UDP 端口 502 |
+| Modbus TCP | 自实现成帧（`modbus/tcp.rs`）走 tokio TcpStream；读/写功能码 01/02/03/04/05/06/10 | 端口 502 |
+| Modbus UDP | 自实现（`modbus/udp.rs`），**校验 MBAP 长度**后交付 | 端口 502 |
+| Modbus RTU | **自实现成帧 + CRC-16/MODBUS**（`modbus/rtu.rs`），经 `tokio-serial` 打开串口 | 见 §三 |
 
-- tokio-modbus 客户端方法(统一经 Context):
-  read_coils / read_discrete_inputs / read_input_registers / read_holding_registers /
-  write_single_coil / write_single_register / write_multiple_coils / write_multiple_registers。
-- 三种方式封装成统一 trait ModbusTransport(connect/read/write),业务层(轮询引擎 + 点表映射)不感知底层。
+统一 `ModbusTransport` trait（`read_bits / read_registers / write_coil / write_register / write_registers`），
+业务层（轮询/映射/写）不感知底层。**不再用 tokio-modbus 的 `attach_slave`**：它把 slave id 焊死在
+Context 里，无法让多条链路共享同一串口。
 
----
+## 二、点表映射
 
-## 二、点表映射(Modbus → 四类)
-
-| Modbus 区 | 功能码(读/写) | 映射 category | DataPoint 语义 |
+| Modbus 区（`modbus_area`） | 功能码 | 映射 category | 语义 |
 |---|---|---|---|
-| 线圈 Coil | 01 / 05,15 | YX(遥信) | SinglePoint(bool) |
-| 离散输入 Discrete Input | 02 | YX(遥信) | SinglePoint(bool) |
-| 输入寄存器 Input Register | 04 | YC(遥测) | ShortFloat 或 Scaled(按数据类型) |
-| 保持寄存器 Holding Register | 03 / 06,16 | YC(遥测) 或 KWH(累计量) | ShortFloat / Scaled / IntegratedTotal |
+| `coil` 线圈 | 01 / 05,15 | YX | SinglePoint(bool) |
+| `discrete` 离散输入 | 02 | YX | SinglePoint(bool) |
+| `input_reg` 输入寄存器 | 04 | YC | 按 `modbus_data_type`（u16/i16/u32/i32/f32） |
+| `holding_reg` 保持寄存器 | 03 / 06,16 | YC 或 KWH | 同上；KWH 走 IntegratedTotal |
 
-- 地址编码: 复用 Point.point_id(i32) 作为 Modbus 寄存器地址(0..65535),
-  但需区分区(coil/discrete/input_reg/holding_reg)——新增 modbus_area 字段(语义清晰)。
-- 数据类型: 新增 modbus_data_type 字段(u16/i16/u32/i32/f32 + 字节序),
-  因为 16 位一个字,32 位/浮点需 2 个字,字节序(大端/小端/字交换)现场差异大,必须可配。
+- 地址：`Point.point_id` 作寄存器/线圈地址（0..65535），区由 `modbus_area` 区分；
+- 数据类型：`modbus_data_type` + `modbus_byte_order`（`big` / `little` / `word_swap`）；
+- 空 `modbus_area` = 非 Modbus 点（兼容 104 点表）。
 
-### schema 扩展(v9→v10 幂等迁移)
-points 表新增列(带默认值,兼容存量 104 点表):
-- modbus_area TEXT NOT NULL DEFAULT ''(空=非 Modbus;取值 coil/discrete/input_reg/holding_reg)
-- modbus_data_type TEXT NOT NULL DEFAULT ''(空=非 Modbus;取值 u16/i16/u32/i32/f32 等)
-- modbus_byte_order TEXT NOT NULL DEFAULT 'big'(big/little/word_swap)
+## 三、RTU 串口：进程级共享总线（2026-12 B4）
 
----
+同一台机上的多条 RTU 链路可能共用一条 RS-485 总线（不同 slave id）。旧实现每条链路各自 open 串口 →
+并发写同一串口时帧被撕裂。现行设计：
 
-## 三、轮询引擎(关键设计)
+- **注册表**（`OnceLock<Mutex<HashMap<String, Weak<RtuBus>>>>`）按 **路径 + 波特率 + 数据位 + 停止位 + 校验**
+  复用同一个 `RtuBus`（`tokio::sync::Mutex<Box<dyn RtuPort>>`，`Key` 不含 slave id）；
+- 每条链路自己的 `RtuTransport { bus, slave_id }`：**一次事务（发请求+收响应）独占总线**；
+- 事务收尾：发前先排空 2ms 内的陈旧字节、写请求、读 slave+fc 头、按 `RespKind` 读体、
+  **异常响应（fc|0x80）单独报错**、**CRC-16 校验**、1s 超时；
+- FC 05/06/10 校验回显；读数量上限与 TCP 一致（≤2000 位 / ≤125 寄存器）。
 
-Modbus 是主从轮询协议,没有 104 的主动上送,驱动必须自带轮询:
-1. 连接成功后启动轮询循环,周期可配置(默认 1s);
-2. 每次轮询按点表把同区连续地址合并成批量读,减少往返;
-3. 读回值映射成 DataPoint(ioa=寄存器地址, asdu_type 按 category 选 MSpNa1/MMeNc1/MItNa1)
-   → received_data.insert(ca, dp),让下游增量拉取/工程化/SOE 自动工作;
-4. 变位检测: 比较新旧 SinglePoint 值,翻转时写入 SOE 归档(与 104 变位事件同路径);
-5. 读失败: 标记 quality=invalid,链路不立刻断,连续 3 次失败才判 Failed 触发重连。
+## 四、轮询与批量读（B1/B2/B5）
 
----
+- 轮询周期默认 1s；每周期把同区连续地址合并成批量读；
+- **分块上限**：读寄存器 ≤ **125** 个/次；读位 ≤ **2000** 个/次；写多寄存器 ≤ **123** 个/次；
+- 地址算术用 **u32** + 范围校验（不再 i32 溢出）；
+- **transport 锁只在单次请求期间持有**（不再整轮 poll 持锁）→ 遥控命令可插队，最多等一个请求；
+- 读回值 → `DataPoint`（ioa = 寄存器地址）→ `received_data.insert(ca, dp)` → 下游增量拉取/工程化/SOE 同路径；
+- 读失败记 quality=invalid，链路不立刻断；状态机复用 `Stopped/Connecting/Online/Degraded/Failed`。
 
-## 四、遥控/写命令
+## 五、写命令（遥控）
 
-复用 ProtocolMaster::send_control(kind, ioa, value, select, qu, ca):
-- single → write_single_coil(线圈区) 或 write_single_register(保持寄存器区,按 area 决定);
-- setpoint → write_single_register / write_multiple_registers;
-- Modbus 无 Select-Before-Operate,忽略 select 参数(或对保持寄存器写做读回校验)。
+`ProtocolMaster::send_control(kind, ioa, value, select, qu, ca)`：
+- `single` → 线圈 FC05 或保持寄存器 FC06（按点的 `modbus_area`）；
+- `setpoint` → 单寄存器 FC06 / 多寄存器 FC16（按数据类型宽度）；
+- **Modbus 无 SBO**：`select` 参数忽略；写后校验回显。
 
----
+## 六、明确不支持
 
-## 五、协议状态机 & 可靠性
+- Modbus **ASCII**；
+- 网关自身作为 Modbus **从站**（北向只有时序库 / MQTT / REST+WS）；
+- 跨进程共享同一串口（同一进程内可共享，多进程需外部串口服务器）；
+- 时钟同步 / 累计量召唤语义（`sync_clock`/`refresh_counters` 返回"不支持"或空操作）。
 
-- LinkState 复用 Stopped/Connecting/Online/Degraded/Failed;
-- Modbus 无 STARTDT/测试帧,连接即 Online;连续读失败判 Failed,退避重连(复用 T0);
-- 无时钟同步/累计量召唤语义 → sync_clock/refresh_counters 对 Modbus 返回 Ok(()) 或明确不支持;
-- refresh_all = 立即触发一次全量轮询。
+## 七、已修缺陷（2026-12）
 
----
+| 编号 | 问题 | 修法 |
+|---|---|---|
+| B1 | 单次读数量无上限 | 分块 125/2000 |
+| B2 | 地址算术 i32 溢出 | u32 + 范围校验 |
+| B3 | UDP 不校验 MBAP；写多寄存器数量不校验 | 校验 MBAP；1..=123 |
+| B4 | RTU 无进程级互斥 | 共享总线 + 每事务独占 |
+| B5 | 轮询与遥控共用整轮锁 | 单次请求锁 |
 
-## 六、交付与验收
+## 八、测试
 
-1. modbus-core 新 crate(或 iec104master-app 内模块):
-   - ModbusTransport trait + TCP/UDP/RTU 三实现;
-   - ModbusMaster 实现 ProtocolMaster(复用 received_data + LogCollector);
-   - 轮询引擎 + 点表映射 + 变位 SOE + 遥控;
-2. link_supervisor 增加 modbus_tcp/modbus_udp/modbus_rtu 三个 protocol 分支;
-3. 前端链路表单 protocol 下拉启用 modbus 三选项,按 protocol 动态显示字段;
-4. 点表编辑按 modbus 点显示 area/数据类型/字节序字段;
-5. 端到端测试: 模拟 Modbus 从站(TCP/RTU)验证读线圈/寄存器、写线圈/寄存器、变位 SOE;
-6. cargo test --workspace + 前端 vue-tsc + npm test 全绿。
-
----
-
-## 七、分步实施(每步一个 pi 提交 + dsh 审计)
-
-- 步骤 1: modbus-core 基础(TCP transport + ModbusMaster 骨架 + ProtocolMaster impl + 轮询读寄存器→YC)→ 单元测试。
-- 步骤 2: RTU 串口 transport(tokio-serial)+ UDP transport → 单元测试(loopback)。
-- 步骤 3: 点表映射完善(四区 + 数据类型 + 字节序 + schema v9→v10 + 变位 SOE)。
-- 步骤 4: 遥控写命令(write_single_coil/register, read-back 校验)。
-- 步骤 5: link_supervisor 接入三 protocol 分支 + 前端表单/点表 UI + 端到端。
-- 步骤 6: dsh 视觉审查(用 deepseek-v4-flash-vision-exp 看页面)+ 收尾。
+`modbus::rtu` 7 例（CRC 向量、读寄存器/线圈、写回显、从站号不符超时、共享总线事务串行、总线 key）、
+`modbus::master` 30 例（含分块写、地址边界、UDP MBAP）。

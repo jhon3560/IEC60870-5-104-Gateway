@@ -1,3 +1,5 @@
+> ⚠️ **历史归档（不再维护，不代表当前实现）** —— 活文档见 [../README.md](../README.md)
+
 # HANDOFF: DONE
 
 > 交接信号文件。第一行关键词: PI / DSH / DONE。

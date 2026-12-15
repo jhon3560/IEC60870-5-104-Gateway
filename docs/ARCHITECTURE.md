@@ -1,238 +1,151 @@
 # SCADA 数据采集网关 — 程序设计与架构
 
-> 版本 v2.0.0 · 基于 Rust + Tauri 2 + Vue 3 · 代码库: 见文末模块地图
+> 最后更新 2026-12-15（§2026-12 审计后）。能力清单见 [FEATURES.md](FEATURES.md)，
+> 没做的/打折扣的见 [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md)。
 
 ## 1. 定位
 
-本仓库交付一个**生产级 IEC 60870-5-104 数据采集网关**：
-
-- 协议引擎（iec104sim-core）双端（主站采集 / 从站模拟）复用；
-- 采集、工程、存储、高可用全部收敛到无头守护进程 `scada_gatewayd`；
-- 浏览器控制台（REST + WebSocket）与 Tauri 桌面壳共用同一套服务层。
-
-> 上游说明：协议模拟器与桌面壳部分基于开源项目 [Karl-Dai/IEC60870-5-104-Simulator](https://github.com/Karl-Dai/IEC60870-5-104-Simulator)（MIT）扩展。
+面向发电/能源企业的**数据采集网关**：南向对接 RTU/子站/电表/PLC/OPC UA 服务器，
+北向落 SQLite + 时序库（InfluxDB 1.x / VictoriaMetrics）并推送 MQTT，配套浏览器控制台与
+Tauri 桌面壳；同时提供 IEC104 / IEC102(FT1.2) 从站**模拟器**用于联调。
 
 ## 2. 系统组成
 
-```mermaid
-flowchart TB
-    subgraph UI["控制台"]
-        WEB["浏览器控制台<br/>master-frontend · Vue 3 + TS"]
-        SHELL["Tauri 桌面壳<br/>iec104master-app"]
-    end
-
-    subgraph GW["scada_gatewayd 守护进程 (iec104master-app/bin)"]
-        HTTP["axum REST(52 路由) + WS 广播<br/>鉴权中间件 · CORS 白名单 · 静态托管"]
-        subgraph SVC["scada_* 服务层(与桌面壳共用)"]
-            DB[("scada_db<br/>SQLite v6")]
-            AUTH["scada_auth<br/>Argon2id 会话"]
-            CLU["scada_cluster<br/>高可用"]
-            INF["scada_influx<br/>时序 sink"]
-            SRV["scada_service<br/>业务层"]
-            CMD["scada_cmd<br/>Tauri 命令"]
-        end
-        RT["scada_runtime 运行时引擎<br/>链路/仲裁/分发/集群门控"]
-    end
-
-    CORE["iec104sim-core 协议引擎<br/>帧重组/ASDU 编解码/布局参数化/TLS/流控"]
-    RTU[("RTU / 子站设备<br/>同一站可配主备双链路")]
-    TS[("时序库<br/>InfluxDB 1.x / VictoriaMetrics")]
-
-    WEB -->|"REST /api/* + WebSocket /api/ws<br/>Cookie 会话 / Bearer 票据"| HTTP
-    SHELL --> CMD
-    CMD --> SRV
-    HTTP --> SRV
-    HTTP --> RT
-    SRV --> DB
-    SRV --> AUTH
-    SRV --> CLU
-    SRV --> INF
-    INF --> TS
-    RT --> CORE
-    CORE <-->|"IEC 60870-5-104<br/>TCP / TLS(出站)"| RTU
-```
-
-三个 Cargo crate（workspace）：
-
-| crate | 内容 |
-|-------|------|
-| `iec104sim-core` | 纯协议引擎，无 UI 依赖。master（主站客户端）/ slave（从站服务端）/ 帧与 ASDU 编解码 / AsduLayout（地址长度参数化）/ TLS 双向认证 / k-w 流控 |
-| `iec104master-app` | 主站应用。lib = scada_* 模块 + Tauri 命令层；bin = `scada_gatewayd`（守护进程）、`scada_demo`（演示/模拟器）、桌面壳 |
-| `iec104sim-app` | 从站模拟器 Tauri 桌面应用（复用 core 的 slave 引擎） |
-
-前端：`master-frontend`（Vue 3 + TypeScript，REST/WS 传输）；`frontend`/`shared-frontend` 为上游模拟器 UI。
-
-### 2.1 高可用拓扑（三节点）
-
-```mermaid
-flowchart TB
-    subgraph NA["节点 A · scada_gatewayd"]
-        A1["站1 链路(主)"] --- A2["站2 链路(备)"]
-    end
-    subgraph NB["节点 B · scada_gatewayd"]
-        B1["站1 链路(备)"] --- B2["站2 链路(主)"]
-    end
-    subgraph NC["节点 C · scada_gatewayd"]
-        C1["参与仲裁 / 负载均衡"]
-    end
-    RTU1[("站 1 RTU")] --> A1
-    RTU1 --> B1
-    RTU2[("站 2 RTU")] --> A2
-    RTU2 --> B2
-    NA <-->|"心跳 2s · 配置同步 AES-256-GCM · 多数派仲裁"| NB
-    NB <--> NC
-    NA <--> NC
-```
-
-### 2.2 部署视图
-
-```mermaid
-flowchart TB
-    USER["运维浏览器 / 桌面壳"] -->|"http://&lt;网关IP&gt;:9090<br/>访问令牌"| GW
-    subgraph PROD["生产服务器"]
-        GW["scada-gatewayd<br/>systemd 托管 · 无头守护进程"]
-        DB[("SQLite<br/>配置 + SOE 归档")]
-    end
-    GW --- DB
-    GW -->|"行协议 HTTP"| INFLUX["InfluxDB 1.x :8086"]
-    GW -->|"行协议 HTTP"| VM["VictoriaMetrics<br/>单机 :8428<br/>集群 vminsert :8480 / vmselect :8481"]
-    GW -->|"IEC 60870-5-104<br/>TCP / TLS 出站"| RTU[("RTU / 子站")]
-```
-
-## 3. 模块地图（iec104master-app/src）
-
-| 模块 | 职责 | 关键点 |
-|------|------|--------|
-| `scada_db.rs` | SQLite 配置库与归档 | 建表/迁移（SCHEMA_VERSION=6，逐版本补列）、CRUD、参数 upsert、config dump/import |
-| `scada_runtime.rs` | 运行时引擎 | `RuntimeManager`→`StationRuntime`→`LinkRuntime` 三级生命周期；链路主备仲裁（优先级+稳定期抢占）；dispatcher 数据分发（变换→快照/SOE）；SOE 归档写通道（独立线程批量事务）；事件总线 broadcast |
-| `scada_service.rs` | 纯服务层 | 配置/运行/查询操作，守护进程与 Tauri 命令共用；趋势查询（注入防护见 §7.3）；密码脱敏读写 |
-| `scada_auth.rs` | 认证与会话 | Argon2id 哈希；服务端会话表（7 天滑动）；登录限速 5 次/60 秒；改密；GC（见 §6.2） |
-| `scada_cluster.rs` | 高可用 | 主备/负载均衡、多数派仲裁、所有权哈希、配置同步（AES-256-GCM）、心跳/评估循环、事件环 |
-| `scada_influx.rs` | 时序存储 sink | 三层架构：行协议编码（转义/整型后缀/NaN 拒写）→ `StorageBackend` trait → 具体后端（`Influx1xBackend`/`VictoriaBackend`，`make_backend` 按 storage_type 热切换）；批量写线程、有界缓冲。详见 `docs/STORAGE_BACKEND_GUIDE.md` |
-| `scada_cmd.rs` / `commands.rs` | Tauri 命令层 | 桌面壳 IPC；104 协议调试模式命令（`create_connection` 等）；路径白名单（H10） |
-| `bin/scada_gatewayd.rs` | 守护进程 | axum 路由表、鉴权中间件、WS 广播、静态前端、日志初始化、集群空令牌保护 |
-| `bin/scada_demo.rs` | 演示工具 | `slave` 无头从站模拟器（变位/爬坡演示数据）；`seed` 写入演示配置 |
-
-## 4. 数据流
+| 组件 | 产物 | 职责 |
+|---|---|---|
+| `iec104sim-core` | lib | 纯协议引擎：IEC104 主/从、IEC102（私有 APCI 方言 + **标准 FT1.2**）、FT1.2 帧编解码、标准 102 ASDU、ASDU 编解码、地址布局、时序约束、日志/去重等 |
+| `iec104master-app` | lib + `scada_gatewayd` + `scada_demo` | 网关主体：运行时（站/链路/仲裁/分发）、配置库、服务层、鉴权、集群、南向驱动（104/102/Modbus/OPC UA）、北向（时序库/MQTT）、REST/WS 守护进程、Tauri 命令层 |
+| `iec104sim-app` | Tauri app | 从站模拟器（104 从站：全 ASDU、k/w、SBO、分组召唤、TLS/mTLS、周期变位） |
+| `master-frontend` | Vue 3 | 浏览器控制台（也供桌面壳内嵌） |
 
 ```mermaid
 flowchart LR
-    RTU[("RTU")] -->|"TCP/TLS 帧"| LINK["LinkRuntime<br/>帧重组/解析/确认/流控"]
-    LINK --> DEDUP{"链路去重<br/>(CA, IOA, 类型)"}
-    DEDUP --> ARB["活跃链路仲裁<br/>health: 心跳/丢包/RTT"]
-    ARB --> DISP["dispatcher 分发"]
-    DISP --> TX["工程变换<br/>scale/offset/invert/限幅"] --> SNAP[("实时快照")]
-    DISP --> CHG["变位检测"] --> SOE["SOE 环形缓冲<br/>2000 条/站"]
-    SOE --> SQL[("SQLite soe_archive<br/>独立线程批量事务")]
-    SOE --> TS1[("时序库 scada_soe<br/>行协议")]
-    DISP --> PER["周期快照"] --> TS2[("时序库 scada_yx/yc/kwh<br/>间隔可配")]
-    DISP --> SB["StorageBackend trait<br/>kind/write/test"] --> INFLUX["Influx1xBackend<br/>/write"]
-    SB --> VICT["VictoriaBackend<br/>/write | /insert/0/influx/write"]
-    DISP --> BC["事件广播 broadcast"] --> WS["WS 推送<br/>data / soe / link_state / …"]
+  subgraph Southbound[南向采集]
+    RTU["RTU / 子站<br/>IEC104"] --> L104["104 主站驱动<br/>(core MasterConnection)"]
+    METER["电表 / ERTU<br/>IEC102 FT1.2"] --> L102["102 FT1.2 主站<br/>(串口或 TCP)"]
+    PLC["PLC / 仪表<br/>Modbus"] --> LMB["Modbus 主站<br/>TCP / UDP / RTU 共享总线"]
+    OUAS["OPC UA 服务器"] --> LU["OPC UA 主站<br/>(独立线程轮询)"]
+  end
+  L104 --> ARB
+  L102 --> ARB
+  LMB --> ARB
+  LU --> ARB
+  ARB["StationRuntime<br/>链路仲裁 / 活跃链路"] --> DISP["dispatch<br/>CA 过滤 → 点表匹配 → 工程变换"]
+  DISP --> SNAP["实时快照"]
+  DISP --> SOE["SOE 环形 2000/站"]
+  SOE --> SQL["SQLite soe_archive<br/>独立线程批量事务(重试3次)"]
+  SOE --> TS["时序库 sink<br/>InfluxDB 1.x / VictoriaMetrics"]
+  DISP --> TS
+  DISP --> MQ["MQTT sink"]
+  TS -.失败落盘.-> SP1[("influx_spool<br/>128MB")]
+  MQ -.满/失败落盘.-> SP2[("mqtt_spool<br/>64MB")]
+  SNAP --> WS["REST / WS (gatewayd)<br/>或 Tauri 事件"]
 ```
 
-链路接收侧有界队列（4MB），时序 sink 有界缓冲（2 万行），全链路内存有上界；Influx/VM 宕机时丢弃计数而非阻塞采集。
+### 2.1 高可用拓扑
 
-## 5. 协议引擎（iec104sim-core）
+- 节点级：`active_standby`（按 priority 选主，次节点热备）或 `sharded`（按子站哈希分布）；
+- 仲裁：3 节点严格多数派；2 节点需 `witness_url`；仲裁失败 → `fenced`（停采，防脑裂）；
+- 配置同步：在线广播 + 启动追赶；负载 **AES-256-GCM 加密**（密钥 = 令牌 SHA-256），`syncStorage`
+  决定凭据是否随同步走；拥有者切换后非拥有节点的趋势查询自动代理。
 
-- **帧层**：`extract_frames` 垃圾前缀一次性 drain（O(n) 定位帧头，防高速垃圾流 CPU DoS）；截断帧长度校验；`t0` 为唯一超时源。
-- **ASDU**：全标准类型解析/编码（遥信/遥测/累计量/SOE 含 CP24/CP56 时标、打包 SQ=1、遥控/设点/步位/归一化等）。
-- **布局参数化（AsduLayout）**：CA 1/2 字节、COT 1/2 字节、IOA 1/2/3 字节，主站收发与从站全链路参数化（`validate()` 运行时校验，非法布局回退默认 2/2/3）。
-- **流控**：k 发送窗口 + w 确认窗口，等待有 1 秒超时防死锁；spontaneous 突发独立任务，防读环死锁。
-- **TLS**：双向认证（主站 client / 从站 acceptor）；主站默认严格校验主机名（`accept_invalid_hostnames` 显式开关，默认 false）；从站 `require_client_cert` 因 native-tls 限制 fail-fast（启动即报错，绝不"以为有认证"）。
+## 3. 模块地图（`iec104master-app/src`）
 
-## 6. 鉴权与安全设计
+| 模块 | 职责 | 关键点 |
+|---|---|---|
+| `scada_db.rs` | SQLite 配置库 + 归档 | **SCHEMA_VERSION=14**（逐版本幂等迁移：先 `PRAGMA table_info` 再 ALTER）；CRUD、参数 upsert、config dump/import |
+| `scada_runtime.rs` | 运行时引擎 | `RuntimeManager → StationRuntime → LinkRuntime` 三级；**活跃链路仲裁**（评分>优先级>id，稳定期 `PREEMPT_DELAY_SECS=3s` 才抢占）；`dispatch`（按链路 CA 过滤→点表→工程变换→快照/SOE）；数据拉取走 `data_handle`（不抢 `conn` 锁，2026-12 A3）；SOE 归档线程（批量事务，失败重试 3 次）；事件 broadcast |
+| `scada_service.rs` | 纯服务层（Tauri 与守护进程共用） | 配置/运行/查询；链路参数校验（协议/地址/端口/Modbus 串口参数）；IOA 越界拒绝；趋势查询注入防护；密码脱敏 |
+| `scada_auth.rs` | 认证会话 | Argon2id；会话 7 天滑动；限速 **5 次/60s/(ip,user) + 30 次/60s/IP**；未知用户也跑 argon2（防枚举计时）；失败表封顶 4096 |
+| `scada_cluster.rs` | 节点高可用 | 主备/分片、多数派/见证者仲裁、所有权哈希、AES-256-GCM 配置同步、心跳 2s |
+| `scada_influx.rs` + `influx_spool.rs` | 时序 sink | 行协议编码 → `StorageBackend` trait（Influx1x / Victoria）→ 冲批线程；**失败即落盘**（`LineSpool`，段 8MB / 总 128MB），恢复后按序补发；cfg+backend 同一把锁（热切换原子） |
+| `scada_mqtt.rs` | MQTT 北向 | rumqttc；QoS 可配（默认 1）；队列满/断连/发布失败**落盘**（同 `LineSpool`，段 4MB / 总 64MB），重连先补发 |
+| `modbus/` | Modbus 主站 | `master.rs`（点表映射/批量分块/轮询/写）、`rtu.rs`（**进程级共享串口总线** + 自实现 RTU 成帧/CRC/回显校验）、`tcp.rs`/`udp.rs`（UDP 校验 MBAP） |
+| `opcua/mod.rs` | OPC UA 主站 | 同步 opcua 0.12 放独立线程 + tokio mpsc 桥接；轮询（分块 ≤500 节点/请求）；安全策略可配（默认 None；`use_tls` → Basic256Sha256 + SignAndEncrypt，PKI 目录）；写控制按节点当前类型适配 |
+| `iec102/mod.rs`、`iec102/master.rs`、`iec102/ft12_master.rs` | IEC102 主站 | 旧 APCI 方言 + **标准 FT1.2**（复位链路、1/2 级数据、FCB 交替、ACD→1 级、DFC 退避、终止/拒绝识别） |
+| `commands.rs` | Tauri 命令（桌面壳/调试工具） | 独立连接管理（非网关运行时）；SbO 帧按链路布局组装；IOA 越界拒绝；路径白名单（H10/P0-10） |
+| `bin/scada_gatewayd.rs` | 守护进程 | axum 路由、鉴权中间件、WS（≤128 连接、8MB 消息、64KB 帧、1MB 写缓冲）、静态页守卫、同步 DB 调用包 `spawn_blocking` |
+| `reconnect.rs` | 桌面壳连接状态督导 | 掉线按 t0 自动重连，状态转发前端 |
 
-### 6.1 双通道鉴权（中间件 `auth_check` 统一判定）
+`iec104sim-core`：`slave.rs`（从站，**TLS 走异步**；`require_client_cert` 用 **rustls** 校验客户端证书）、
+`master.rs`（主站，序号/流控/K 窗口/遥控串行化）、`layout.rs`（CA/COT/IOA 宽度 + 归一化分母）、
+`ft12.rs` + `iec102_std.rs` + `iec102_ft12_slave.rs`（标准 102）、`iec102.rs`/`iec102_slave.rs`（旧方言）、
+`decode.rs`/`asdu_encode.rs`、`timing.rs`（t2<t1<t3、w≤⌊2k/3⌋ 归一化）、`ca_debouncer.rs`、`log_collector.rs`。
 
-| 通道 | 凭据 | 用途 | 校验 |
-|------|------|------|------|
-| 机器通道 | `SCADA_GATEWAY_TOKEN` | 节点互信（心跳/配置同步）、运维脚本 | Bearer 头比对；WS 与 `/api/cluster/*` 允许 `?token=` 查询参数，其余路径只认 Header（防 URL 进日志） |
-| 用户通道 | 登录会话 | 控制台人工操作 | ① Cookie（浏览器同源）② Bearer 会话票据（桌面壳跨源，SameSite=Lax Cookie 不会被携带）——同一 session_id，同一滑动/登出语义 |
+## 4. 协议引擎要点（iec104sim-core）
 
-要点：
-- 密码 Argon2id 加盐哈希存 SQLite（`users` 表），**不存明文**；
-- 会话 7 天滑动续期，登出服务端即删（WS 每 30 秒校验会话，失效由服务端主动断开）；
-- 登录限速：同 (IP, 用户名) 连续 5 次失败锁 60 秒；
-- **默认密码保护**：会话带 `default_pwd` 标记，未改密前拒绝一切非 GET、非 `/auth/*` 写操作（403 提示改密）；改密成功后该用户全部既有会话即时解锁；
-- GC：过期会话 + 超 1 小时未活动的限速记录，每 10 分钟清理；
-- CORS：AllowOrigin 白名单谓词 + `allow_credentials`，非白名单跨源一律拒绝。
+- **帧层**：`extract_frames` 垃圾前缀 O(n) 清排、截断校验；FT1.2 流式解码器（坏可变帧整帧丢弃、出错后抑制单字符 `E5`）。
+- **ASDU**：全标准类型（含 CP24/CP56、打包 SQ=1、遥控/设点/步位/位串、累计量 BCR）；**分组召唤**（`C_IC_NA_1` QOI 21..36 = 组 1..16，数据 COT=QOI；站点 `DataPoint.group`）；未知 QOI → 否定确认。
+- **归一化值**：分母取自 `AsduLayout.normalized_divisor`（**默认 32768 标准**，可配 32767 兼容部分厂商）。
+- **地址布局**：CA 1/2、COT 1/2、IOA 1/2/3 全链路参数化；IOA 超界在三处（core 7 个 send_*、Tauri 命令、服务层）**报错而非截断**。
+- **流控**：k/w 窗口 + t1/t2/t3；I 帧序号分配与入队在同一临界区；重复 N(S) 不入库只补 S 帧；同 (CA,IOA,类型) 遥控串行化。
+- **TLS**：主站 client（native-tls，支持客户端证书/主机名校验可关）；从站单向 native-tls，**双向 `require_client_cert` 走 rustls**（PEM 证书/私钥 + CA 校验客户端证书，min TLS1.2）。
+- **从站**：k/w 流控、t2 兜底确认、STOPDT 取消在途总召、SBO 超时、周期/突发上送去重（`last_sent`）、组召唤。
 
-### 6.2 集群安全
+## 5. 鉴权与安全（详见 [security.md](security.md)）
 
-- 节点互信完全依赖机器令牌；**令牌为空时集群启用即自动禁用**（启动 ERROR 告警并持久化），避免节点互相 401 判死；
-- 配置同步（含存储凭据）经 **AES-256-GCM 加密**（密钥由令牌 SHA-256 派生），默认 `syncStorage=false`（凭据不进同步流）；
-- 同步开关、心跳、评估均记入集群事件环，UI 可查。
+- 双通道：**机器令牌**（Bearer；WS 与 `/api/cluster/*` 允许 `?token=`）+ **用户会话**（Cookie 或 Bearer 票据）；
+- 密码 Argon2id；会话 7 天滑动（无绝对上限，见 KNOWN_LIMITATIONS）；登录限速两级；默认密码未改前拒绝写操作（`SCADA_GATEWAY_REQUIRE_PWD_CHANGE` 默认开启）；
+- CORS 白名单、静态文件白名单（拒绝 dotfile/非前端后缀）、全局 8MB 请求体上限、安全响应头、WS 上限；
+- 集群：令牌为空时集群自动禁用；配置同步 AES-256-GCM（每次随机 12 字节 nonce）；解密失败 fail-closed。
 
-## 7. 存储设计
+## 6. 存储
 
-### 7.1 SQLite（配置 + 归档）
+- **SQLite v14**（`station_params` 含 `norm_divisor` / `iec102_record` / `iec102_link_addr_size` / `iec102_read_type`）；
+  表：groups / stations / links / points / station_params / soe_archive / app_settings / users。
+  迁移策略：`user_version` 逐版本推进，`PRAGMA table_info` 探测后 ALTER（幂等）。
+- **时序库**：三序列（变位、SOE、周期快照）；行协议；`StorageBackend` 双后端热切换；**失败落盘 + 补发**（`influx_spool`，见上）；趋势查询白名单+转义，单查询 ≤16 测点、每序列 ≤2000 点（>3000s 自动下采样）。
+- **MQTT**：主题 `{prefix}/{station_id}/{point_id}`；QoS 0/1/2（默认 1）；落盘补发。
 
-Schema v12（`soe_archive` 含 `category`/`protocol` 列）：
-
-```
-groups(id, name, parent_id, sort_order)
-stations(id, station_id TEXT UNIQUE, group_id, name, enabled, created_at)
-links(id, station_id, link_id, name, ip, port, common_addr, role, priority, enabled,
-      use_tls, ca_file, cert_file, key_file, accept_invalid_certs,
-      accept_invalid_hostnames, tls_version)
-points(id, station_id, point_id, target_name, category YX/YC/SOE/KWH, asdu_type_id,
-       unit, scale, offset, invert, range_lo, range_hi)
-station_params(station_id UNIQUE, asdu_addr_len, cot_len, ioa_len, t0..t3, k, w,
-       gi_ioa, gi_interval, counter_interval, clock_sync_interval)
-soe_archive(id, station_id, ts, point_id, target_name, category, old_value, new_value,
-       quality, source_link, protocol)
-app_settings(key, value)          -- influx_config / cluster_config 等
-users(id, username UNIQUE, password_hash, created_at)
-```
-
-迁移策略：`PRAGMA user_version` 逐版本推进，已有库补列用 `PRAGMA table_info` 检测后 ALTER（v6 增补 links.accept_invalid_hostnames 即为实例）。
-
-### 7.2 时序库（InfluxDB 1.x / VictoriaMetrics 双后端，三层架构）
-
-- 三层：行协议编码层（`point_line`/`soe_line`）→ `StorageBackend` trait（`kind`/`write`/`test`）→ 具体后端（`Influx1xBackend`/`VictoriaBackend`）；`make_backend` 按 `storageType` 选择，运行时热切换。详见 `docs/STORAGE_BACKEND_GUIDE.md`；
-- `storageType: "influx" | "victoria"`，VM 支持集群模式（`vmCluster`：写入 vminsert:8480 的 `/insert/0/influx/write` / 查询 vmselect:8481）；
-- 行协议三序列：测点变位（`scada_yx`/`scada_yc`/`scada_kwh`）、SOE `scada_soe`、周期快照（间隔可配）；
-- tag 已含 `station_id`/`point_id`/`protocol`/`link_id`/`name`/`unit`（SOE 另含 `source_link`），`category` 由 measurement 隐含；
-- 部署模板：InfluxDB 强制 HTTP 认证 + TSI 索引（tsi1）+ 默认保留 1 年；VM 全部组件 `-httpAuth`；凭据由 `db-manage.sh` 首次启动随机生成写入 `.env`（0600）；
-- 网关侧密码脱敏：配置读取返回空密码，保存时空值保留旧值。
-
-## 8. 并发模型
+## 7. 并发模型
 
 | 任务 | 载体 | 说明 |
-|------|------|------|
-| 每链路接收循环 | tokio task | 读→帧重组→解析→分发；有界队列缓冲 |
-| 主备仲裁/督导 | StationRuntime 内周期任务 | 健康评估、切换、GI 周期召唤 |
-| SOE 归档 | 独立线程 + mpsc | 批量事务，不阻塞采集 |
-| 时序写入 | 独立线程 | 1s/2000 行一冲，5s 超时，有界缓冲 |
-| 事件广播 | tokio broadcast | WS 循环转发（lagged 时上报丢弃计数） |
-| 集群 | ClusterManager 任务 | 2s 心跳 / 评估 / 配置同步 / 事件环 |
-| 会话 GC | tokio interval | 每 10 分钟 |
+|---|---|---|
+| 每链路督导 `link_supervisor` | tokio task | 建连 → 500ms 数据 tick（读 `data_handle`，不抢 `conn` 锁）→ 陈旧判定(≥max(3·t3,15s) 记 Degraded) → 拆链重连(t0) |
+| 站仲裁任务 | tokio task | 1s tick：`reevaluate_active` + 首次/周期 GI（等 M_EI 或 3s）/电度/对时 + 周期快照 |
+| 协议驱动 | 各协议内部 | 104 收包循环(spawn_blocking 读 + tokio 写)；Modbus/OPC UA 自有线程；102 FT1.2 轮询任务 |
+| SOE 归档 | 独立 std 线程 + mpsc(2 万) | 批量事务，失败重试 3 次 |
+| 时序/ MQTT sink | 独立线程 | 有界通道 2 万 + 落盘 |
+| 事件广播 | tokio broadcast(2048) | WS 转发，lagged 上报 |
+| 集群 | 独立任务 | 2s 心跳 / 评估 / 同步 |
+| 会话 GC | tokio interval | 10 分钟 |
 
-## 9. 关键上限与常量
+## 8. 关键上限与常量
 
 | 项 | 值 |
-|----|-----|
-| IOA 上限（3 字节） | 0xFFFFFF |
-| 批量加点 | ≤ 100,000/次（限量反序列化，超限即报错） |
-| k / w 窗口 | ≤ 16,383 |
-| SOE 环形缓冲 | 2,000 条/站 |
+|---|---|
+| IOA 上限 | 由布局 `ioa_len` 决定（1/2/3 字节 → 255 / 65535 / 16777215） |
+| 批量加点 | ≤ 100,000/次 |
+| k / w | ≤ 16,383（`w ≤ ⌊2k/3⌋`） |
+| SOE 环形缓冲 | 2,000/站；归档通道 20,000 |
 | 链路接收队列 | 4 MB 有界 |
-| 时序缓冲 | 20,000 行有界 |
-| 登录限速 | 5 次/60 秒/来源 |
-| 会话有效期 | 7 天滑动 |
-| 默认账号 | admin / hxzn@8888（首登强制改密后才能写操作） |
+| 时序通道 | 20,000 行；失败落盘 128MB（段 8MB） |
+| MQTT 通道 | 20,000 条；落盘 64MB（段 4MB） |
+| 日志采集 | 10,000 条（单链路） |
+| 未匹配 IOA 记录 | 10,000 |
+| 登录限速 | 5/60s/(ip,user) + 30/60s/IP；失败表 4096 |
+| 会话 | 7 天滑动 |
+| WS | 128 连接 / 8MB 消息 / 64KB 帧 / 1MB 写缓冲 |
+| HTTP 请求体 | 8 MB |
+| OPC UA 读 | 每请求 ≤500 节点 |
+| 趋势 | ≤16 测点，每序列 ≤2000 点 |
+| 门槛 | 仲裁切换稳定期 3s；数据陈旧 15s；首发总召等 M_EI 或 3s |
 
-## 10. 测试体系
+## 9. 测试体系
 
-- **Rust**：workspace 36 套件——单元（DB CRUD/迁移/行协议/鉴权/会话/改密解锁/限速）+ 集成（headless 主从互操作、TLS 互认与重连、布局互操作 layout_interop、大 GI 吞吐、有界队列防死锁）。
-- **前端**：36 用例（vitest，6 文件）——API 封装、格式化、状态管理。
-- **手工演练**：HA 主备切换/负载均衡/三节点多数派（记录见 HA_PLAN.md）；端到端鉴权（票据/403/401/登出失效）用 curl 全流程验证。
+- Rust：`cargo test --workspace --lib`（core 238 / master-app 123 / sim-app 18）+ 集成
+  （core 23 套件：主从互操作、状态机、STARTDT 门控、布局互操作、TLS/mTLS/重连/版本协商、
+  分组召唤 `gi_group_interrogation`、遥控同键串行 `control_e2e`、command_deactivation 等；
+  master-app 6 套件：`iec102_ft12` 6 例、运行时 e2e 等）。
+- 前端：vitest。
+- 抓包类 TLS 用例需 root（`tls_e2e` 2 例默认 ignore，root 下 `--ignored` 通过）。
 
-## 11. 二次开发指引
+## 10. 二次开发指引
 
-- **加一个 REST 接口**：`scada_service.rs` 加函数 → `scada_gatewayd.rs` `router()` 挂路由（自动过鉴权中间件）；
-- **加一个协议类型**：core 的 `asdu_decode/asdu_encode` 按 type_id 分发处扩展，注意布局参数化路径；
-- **改 DB schema**：升 `SCHEMA_VERSION` + 新迁移块（先 PRAGMA 检测再 ALTER），保持旧库可升级；
-- **改鉴权语义**：只动 `scada_auth.rs` 与中间件，`session_from_request` 是双通道汇聚点；
-- 提交前必跑：`cargo test --workspace`、`cd master-frontend && npx vue-tsc -b && npm test && npm run build`。
+- 加 REST 接口：`scada_service.rs` 加函数（**同步 DB 调用**）→ `scada_gatewayd.rs` `router()` 挂路由
+  并用 `spawn_blocking_result` 包裹；
+- 加协议：实现 `ProtocolMaster`（`scada_runtime.rs`）→ 在 `link_supervisor` 的 `match cfg.protocol` 加分支
+  → `scada_service::validate_link_args` 白名单同步加；
+- 改 DB schema：升 `SCHEMA_VERSION` + 幂等迁移块（先 `PRAGMA table_info` 再 ALTER）；
+- 改鉴权：只动 `scada_auth.rs` 与中间件（`session_from_request` 是汇聚点）；
+- 提交前：`cargo test --workspace`、`cd master-frontend && npx vue-tsc -b && npm test && npm run build`。

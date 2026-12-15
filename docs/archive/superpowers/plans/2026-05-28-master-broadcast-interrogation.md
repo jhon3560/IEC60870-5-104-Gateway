@@ -1,3 +1,5 @@
+> ⚠️ **历史归档（不再维护，不代表当前实现）** —— 活文档见 [../../../README.md](../../../README.md)
+
 # 104Master 广播公共地址(0xFFFF)总召唤 — 实现计划
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.

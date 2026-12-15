@@ -1,3 +1,5 @@
+> ⚠️ **历史归档（不再维护，不代表当前实现）** —— 活文档见 [../README.md](../README.md)
+
 # 时序存储重构规约(可扩展后端 + tag/field 修正)
 
 > 目标: 重构 scada_influx.rs 为可扩展存储层,修复 STORAGE_ASSESSMENT.md 的 tag/field 问题,
