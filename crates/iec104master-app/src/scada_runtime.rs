@@ -1037,6 +1037,10 @@ pub struct LinkRuntime {
     /// 最近一次连接成功的时刻。数据陈旧判定基准: 有数据→最近数据时刻;
     /// 从未收到数据→连接时刻(避免「连接正常但子站无上送」永不被发现)。
     connected_at: RwLock<Option<std::time::Instant>>,
+    /// 当前连接的 received_data 句柄(Arc 克隆)。数据拉取走它而**不拿 conn 锁** ——
+    /// 旧实现数据 tick 用 conn.try_lock(), 一旦此刻有命令/对时持有 conn, 整个 500ms
+    /// tick 就被跳过(A3)。句柄随连接建立/拆除同步置位/清空。
+    data_handle: RwLock<Option<iec104sim_core::master::SharedReceivedData>>,
 }
 
 /// 任务投递抽象: 生产环境(同步命令线程)走 Tauri 全局运行时;
@@ -1108,6 +1112,7 @@ impl LinkRuntime {
             last_seq: AtomicU64::new(0),
             last_data_at: RwLock::new(None),
             connected_at: RwLock::new(None),
+            data_handle: RwLock::new(None),
         }
     }
 
@@ -1194,18 +1199,17 @@ impl LinkRuntime {
             Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'a>,
         >,
     {
-        let guard = self.conn.try_lock().map_err(|_| "链路连接正在切换中".to_string())?;
+        // 用 lock().await 而非 try_lock: conn 只在建连/拆连时被长时间持有(命令本身都是
+        // &self, 毫秒级), 短暂争用时等待比直接报"链路连接正在切换中"更好。
+        let guard = self.conn.lock().await;
         let conn = guard.as_deref().ok_or("链路未连接")?;
         f(conn).await
     }
 
     /// 对端是否已发送 M_EI_NA_1(初始化结束)。未连接时返回 false。
     pub async fn is_initialized(&self) -> bool {
-        if let Ok(guard) = self.conn.try_lock() {
-            guard.as_deref().map(|c| c.is_initialized()).unwrap_or(false)
-        } else {
-            false
-        }
+        let guard = self.conn.lock().await;
+        guard.as_deref().map(|c| c.is_initialized()).unwrap_or(false)
     }
 
     /// 发送总召(活跃链路)。
@@ -1503,7 +1507,10 @@ async fn link_supervisor(link: Arc<LinkRuntime>, station: Weak<StationRuntime>) 
         }
 
         {
+            // 先克隆 received_data 句柄(Arc), 数据拉取直接读它, 不再和命令抢 conn 锁。
+            let handle = conn.received_data().clone();
             *link.conn.lock().await = Some(conn);
+            *link.data_handle.write().unwrap() = Some(handle);
         }
         // 新连接 = 全新的 received_data 序列,数据增量水位必须归零,否则新数据
         // 在序列号追上前会被误判为「无数据」→ 长期不消费 → 误报 Degraded。
@@ -1543,19 +1550,19 @@ async fn link_supervisor(link: Arc<LinkRuntime>, station: Weak<StationRuntime>) 
                     }
                 }
                 _ = data_tick.tick() => {
-                    // 增量拉取数据。
+                    // 增量拉取数据。直接用 connected 时缓存的 received_data 句柄,
+                    // 不拿 conn 锁 —— 命令/对时持有 conn 时也不会再跳过整个 tick(A3)。
                     let mut got = Vec::new();
-                    if let Ok(guard) = link.conn.try_lock() {
-                        if let Some(c) = guard.as_deref() {
-                            let rd = c.received_data().read().await;
-                            let last = link.last_seq.load(Ordering::SeqCst);
-                            if rd.current_seq() > last {
-                                got = rd.changed_since(last)
-                                    .into_iter()
-                                    .map(|(ca, p)| (ca, p.clone()))
-                                    .collect();
-                                link.last_seq.store(rd.current_seq(), Ordering::SeqCst);
-                            }
+                    let handle = link.data_handle.read().unwrap().clone();
+                    if let Some(h) = handle {
+                        let rd = h.read().await;
+                        let last = link.last_seq.load(Ordering::SeqCst);
+                        if rd.current_seq() > last {
+                            got = rd.changed_since(last)
+                                .into_iter()
+                                .map(|(ca, p)| (ca, p.clone()))
+                                .collect();
+                            link.last_seq.store(rd.current_seq(), Ordering::SeqCst);
                         }
                     }
                     if !got.is_empty() {
@@ -1595,6 +1602,7 @@ async fn link_supervisor(link: Arc<LinkRuntime>, station: Weak<StationRuntime>) 
         if let Some(mut c) = link.conn.lock().await.take() {
             let _ = c.disconnect().await;
         }
+        *link.data_handle.write().unwrap() = None;
         *link.connected_at.write().unwrap() = None;
         *link.last_data_at.write().unwrap() = None;
         if link.stop_flag.load(Ordering::SeqCst) {
@@ -2149,6 +2157,102 @@ mod tests {
         let active = wait_active_online(&st, "L1", 5).await;
         assert_eq!(active.as_deref(), Some("L1"), "高优先级链路稳定后应抢占");
 
+        st.stop_all_links();
+    }
+
+    /// A3 回归: 数据拉取不得被 conn 锁阻塞。
+    /// 模拟「命令/对时正持有 conn 锁」的场景(按 1.5s), 期间子站变位产生的数据
+    /// 仍必须在 ~1s 内进入快照 —— 旧实现数据 tick 用 conn.try_lock(), 拿不到锁就
+    /// 跳过整个 500ms tick, 若有人长时间持有 conn, 数据/在线判定会整体停摆。
+    #[tokio::test]
+    async fn data_flow_not_blocked_while_conn_lock_held() {
+        let port = free_port();
+        let mut slave = SlaveServer::new(SlaveTransportConfig {
+            bind_address: "127.0.0.1".into(),
+            port,
+            ..Default::default()
+        });
+        slave.add_station(Station::with_default_points(1, "rtu", 3)).await.unwrap();
+        slave.start().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let (db, station_id) = test_db();
+        let mut p_sp = Point {
+            id: 0,
+            station_id: station_id.clone(),
+            point_id: 1,
+            target_name: "开关".into(),
+            category: "YX".into(),
+            asdu_type_id: 1,
+            unit: String::new(),
+            scale: None,
+            offset: None,
+            invert: false,
+            range_lo: None,
+            range_hi: None,
+            modbus_area: String::new(),
+            modbus_data_type: String::new(),
+            modbus_byte_order: "big".into(),
+        };
+        db.create_point(&p_sp).unwrap();
+        p_sp.point_id = 2;
+        db.create_point(&p_sp).unwrap();
+
+        let st = Arc::new(StationRuntime::new(station_id.clone(), db.clone(), Weak::new()));
+        {
+            let mut table = st.point_table.write().unwrap();
+            for p in db.list_points(&station_id).unwrap() {
+                table.insert((p.point_id, family_of_category(&p.category)), p);
+            }
+        }
+        {
+            let mut pr = st.params.write().unwrap();
+            pr.t0 = 1;
+            pr.t3 = 20;
+        }
+        let l1 = test_link(&station_id, "L1", port, 100);
+        st.start_link(l1);
+
+        let active = wait_active_online(&st, "L1", 10).await;
+        assert_eq!(active.as_deref(), Some("L1"));
+
+        let l1_rt = { st.links.read().unwrap().get("L1").unwrap().clone() };
+        // 先总召一次, 建立基线快照。
+        l1_rt.send_gi().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert!(!st.snapshot.read().unwrap().is_empty(), "GI 后应有快照");
+
+        // 持有 conn 锁 1.5s(模拟长命令/对时), 期间制造一次变位。
+        let lock_holder = l1_rt.clone();
+        let holder = tokio::spawn(async move {
+            let _g = lock_holder.conn.lock().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        // 子站点位变位 + 突发上送(COT=3)。
+        {
+            let mut stations = slave.stations.write().await;
+            let stt = stations.get_mut(&1).unwrap();
+            let pt = stt.data_points.get_mut(1, AsduTypeId::MSpNa1).unwrap();
+            pt.value = DataPointValue::SinglePoint { value: true };
+        }
+        slave.queue_spontaneous(1, &[(1, AsduTypeId::MSpNa1)]).await;
+
+        // 锁还没释放(锁持有 1.5s, 现在只过了 ~0.3s), 数据就必须已进快照。
+        let mut seen = false;
+        for _ in 0..8 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let snap = st.snapshot.read().unwrap();
+            if let Some(p) = snap.values().find(|p| p.point_id == 1) {
+                if p.value == "1" {
+                    seen = true;
+                    break;
+                }
+            }
+        }
+        assert!(seen, "持有 conn 锁期间变位数据应仍能进入快照(旧实现会跳过 tick)");
+        holder.await.unwrap();
         st.stop_all_links();
     }
 
