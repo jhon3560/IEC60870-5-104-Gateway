@@ -1,15 +1,23 @@
 /// Parse a hex string (e.g. "68 04 07 00") into bytes.
+///
+/// 非 ASCII 输入必须按字符拒绝: 旧实现直接 `&cleaned[i..i+2]` 做**字节切片**,
+/// 遇到多字节 UTF-8(如 "中文" 6 字节)会落在非字符边界上 **panic** ——
+/// 网关 `/api/tools/parse-frame` 对任意输入开放, 等于一个崩请求线程的口子。
 pub fn parse_hex_string(s: &str) -> Result<Vec<u8>, ToolError> {
-    let cleaned: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    let cleaned: Vec<char> = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if cleaned.iter().any(|c| !c.is_ascii_hexdigit()) {
+        return Err(ToolError::InvalidHexChar);
+    }
     #[allow(clippy::manual_is_multiple_of)]
     if cleaned.len() % 2 != 0 {
         return Err(ToolError::InvalidHexLength);
     }
-    (0..cleaned.len())
-        .step_by(2)
-        .map(|i| {
-            u8::from_str_radix(&cleaned[i..i + 2], 16)
-                .map_err(|_| ToolError::InvalidHexChar)
+    cleaned
+        .chunks(2)
+        .map(|pair| {
+            let hi = pair[0].to_digit(16).ok_or(ToolError::InvalidHexChar)?;
+            let lo = pair[1].to_digit(16).ok_or(ToolError::InvalidHexChar)?;
+            Ok((hi * 16 + lo) as u8)
         })
         .collect()
 }
@@ -60,6 +68,18 @@ mod tests {
     fn test_parse_hex_invalid() {
         assert!(parse_hex_string("6").is_err());
         assert!(parse_hex_string("GG").is_err());
+    }
+
+    /// 非 ASCII 输入不得 panic(旧实现字节切片会落在非字符边界上)。
+    #[test]
+    fn test_parse_hex_non_ascii_does_not_panic() {
+        // (NBSP 等 Unicode 空白按空白跳过, 不算非法)
+        for bad in ["中文", "68中4", "６８", "🙂", "ＡＢ"] {
+            let r = parse_hex_string(bad);
+            assert!(r.is_err(), "{bad:?} 应被拒绝, 实际 {r:?}");
+        }
+        // 全角/多字节混在合法串里同样拒绝
+        assert!(parse_hex_string("68 04 中").is_err());
     }
 
     #[test]

@@ -263,8 +263,20 @@ impl RuntimeManager {
                             }
                             if !buf.is_empty() {
                                 let batch = std::mem::take(&mut buf);
-                                if let Err(e) = db.bulk_insert_soe(&batch) {
-                                    log::error!("SOE 归档失败: {e}");
+                                // 写库失败(如 SQLite busy)时重试几次再放弃 —— 旧实现一次失败就把
+                                // 整批 SOE 丢掉且只打一行日志, 现场会看到"SOE 缺一段"。
+                                let mut last_err = None;
+                                for attempt in 0..3 {
+                                    match db.bulk_insert_soe(&batch) {
+                                        Ok(_) => { last_err = None; break; }
+                                        Err(e) => {
+                                            last_err = Some(e);
+                                            std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1) as u64));
+                                        }
+                                    }
+                                }
+                                if let Some(e) = last_err {
+                                    log::error!("SOE 归档失败(重试 3 次后放弃, 本批 {} 条丢失): {e}", batch.len());
                                 }
                             }
                         }
