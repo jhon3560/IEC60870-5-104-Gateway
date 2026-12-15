@@ -1115,12 +1115,12 @@ impl SlaveServer {
     /// 测试/诊断用:返回任一已建立连接的 ack_ssn(对方最近一次 N(R),移位形式)。
     /// 无连接时返回 None。用于验证主站 S 帧确认是否推进了从站发送窗口。
     pub async fn peer_ack_ssn(&self) -> Option<u16> {
-        let conns = self.connections.read().await;
-        for conn in conns.values() {
-            let s = conn.seq.lock().await.ack_ssn;
-            return Some(s);
-        }
-        None
+        let seq = {
+            let conns = self.connections.read().await;
+            conns.values().next().map(|c| c.seq.clone())?
+        };
+        let ack = seq.lock().await.ack_ssn;
+        Some(ack)
     }
 
     pub fn with_log_collector(mut self, collector: Arc<LogCollector>) -> Self {
@@ -1502,6 +1502,7 @@ impl SlaveServer {
                             let seq: SharedSeq = Arc::new(tokio::sync::Mutex::new(SeqState::default()));
                             let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
                             let queue_for_writer = Arc::clone(&queue);
+                            let seq_for_writer = Arc::clone(&seq);
                             let queue_for_reader = Arc::clone(&queue);
                             let seq_for_reader = Arc::clone(&seq);
                             let started_for_reader = Arc::clone(&started);
@@ -1522,6 +1523,8 @@ impl SlaveServer {
                             // Spawn async write drain task (owns WriteHalf).
                             let flag_for_writer = flag.clone();
                             let conn_for_writer = Arc::clone(&connections);
+                            let seq_for_t2 = Arc::clone(&seq_for_writer);
+                            let timing_for_t2 = protocol_timing.clone();
                             tokio::spawn(async move {
                                 let mut wh = wh;
                                 loop {
@@ -1547,6 +1550,9 @@ impl SlaveServer {
                                         // 立即回到队列检查,避免大量帧时被 50ms 节流。
                                         tokio::task::yield_now().await;
                                     } else {
+                                        // 空闲时兜底 t2 延迟确认(应答被抑制场景)。
+                                        let t2 = timing_for_t2.read().await.t2;
+                                        maybe_send_t2_ack(&seq_for_t2, &queue_for_writer, t2).await;
                                         // 空队列时短 sleep 避免忙轮询。
                                         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                                     }
@@ -1684,7 +1690,27 @@ async fn enqueue_i_frames(
         return Enqueued { produced: true, queued: false, bytes };
     }
     q.extend_from_slice(&bytes);
+    // I 帧本身带着 N(R),即已完成对端确认 → 清待确认计数与 t2 计时。
+    s.unacked_recv = 0;
+    s.last_s_ack_at = tokio::time::Instant::now();
     Enqueued { produced: true, queued: true, bytes }
+}
+
+/// t2 延迟确认兜底:收到对端 I 帧但 t2 内一直没有 I 帧可捎带 N(R)(应答被抑制、
+/// 无数据上送)时,必须主动发一帧 S 确认 —— 否则主站未确认计数只增不减,
+/// k 窗口耗尽后整条链路停摆(2026-12 审计 N7)。
+async fn maybe_send_t2_ack(seq: &SharedSeq, queue: &SharedQueue, t2_secs: u32) {
+    if t2_secs == 0 { return; }
+    let rsn = {
+        let mut s = seq.lock().await;
+        if s.unacked_recv == 0 { return; }
+        if s.last_s_ack_at.elapsed() < std::time::Duration::from_secs(t2_secs as u64) { return; }
+        s.unacked_recv = 0;
+        s.last_s_ack_at = tokio::time::Instant::now();
+        s.rsn
+    };
+    let sf = [0x68u8, 0x04, 0x01, 0x00, (rsn & 0xFF) as u8, ((rsn >> 8) & 0xFF) as u8];
+    bounded_extend(queue, &sf).await;
 }
 
 /// 从重组缓冲提取完整 APDU 帧(0x68 起始,长度按字节1);丢弃垃圾字节。
@@ -2315,7 +2341,9 @@ fn handle_client_blocking(
             Ok(0) => break,
             Ok(n) => n,
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
-                // Timeout hit — drain queue and continue waiting for data.
+                // Timeout hit — 兜底 t2 延迟确认,再抽干队列继续等待数据。
+                let t2 = rt.block_on(async { protocol_timing.read().await.t2 });
+                rt.block_on(maybe_send_t2_ack(&seq, &write_queue, t2));
                 drain_queue(stream, &write_queue, &rt);
                 continue;
             }
@@ -3682,7 +3710,6 @@ mod tests {
         }
 
         let stations = Arc::new(RwLock::new(HashMap::from([(1, source), (2, target)])));
-        let seq = Arc::new(tokio::sync::Mutex::new(SeqState::default()));
         let mut selections = SelectStateMap::new();
         let ops = RemoteOperationConfig::default();
 
@@ -3743,7 +3770,6 @@ mod tests {
             })
             .unwrap();
         let stations = Arc::new(RwLock::new(HashMap::from([(1, station)])));
-        let seq = Arc::new(tokio::sync::Mutex::new(SeqState::default()));
         let mut selections = SelectStateMap::new();
         let ops = RemoteOperationConfig::default();
 
@@ -3798,7 +3824,6 @@ mod tests {
                 .unwrap();
         }
         let stations = Arc::new(RwLock::new(HashMap::from([(1, station)])));
-        let seq = Arc::new(tokio::sync::Mutex::new(SeqState::default()));
         let mut selections = SelectStateMap::new();
         let ops = RemoteOperationConfig { sbo_enforce: true, ..Default::default() };
 
@@ -3876,7 +3901,6 @@ mod tests {
             })
             .unwrap();
         let stations = Arc::new(RwLock::new(HashMap::from([(1, station)])));
-        let seq = Arc::new(tokio::sync::Mutex::new(SeqState::default()));
         let mut selections = SelectStateMap::new();
         let ops = RemoteOperationConfig::default();
 

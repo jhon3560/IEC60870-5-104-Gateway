@@ -2875,7 +2875,7 @@ mod tests {
         let iframe_with_ssn = |ssn: u16| -> Vec<u8> {
             // N(S) 是 15 位,移位后占 ctrl 的 bit1..15 → 掩码 0xFFFE
             // (旧掩码 0x7FFE 把 bit15 砍掉,>16383 的序号会被静默截断)。
-            let ctrl = ((ssn << 1) & 0xFFFE) as u16;
+            let ctrl = (ssn << 1) & 0xFFFE;
             let c = ctrl.to_le_bytes();
             let mut f = vec![
                 0x68, 0x00, c[0], c[1], 0x00, 0x00, // APCI: N(S) | RSN=0
@@ -3173,7 +3173,6 @@ mod tests {
 
     #[test]
     fn master_dispatches_bitstring_and_timestamped_control_responses() {
-        let received: SharedReceivedData = Arc::new(RwLock::new(MasterReceivedData::new()));
         let (tx, mut rx) = tokio::sync::broadcast::channel(16);
         let configured_cas = Arc::new(std::sync::RwLock::new(Vec::<u16>::new()));
 
