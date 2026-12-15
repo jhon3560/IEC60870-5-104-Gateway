@@ -504,11 +504,15 @@ pub struct MasterConnection {
     ca_inbox: Option<crate::ca_debouncer::CaInbox>,
     /// commands 层注入并随广播 flush 更新。Arc 包裹便于克隆进 spawned 接收任务。
     configured_cas: Arc<std::sync::RwLock<Vec<u16>>>,
+    /// 同一 (CA, IOA, 命令类型) 的遥控串行化锁。104 协议没有事务号,同一测点
+    /// 同类型的并发命令彼此无法区分,确认会互相顶包(2026-12 审计 M4 残余)。
+    control_locks: Arc<std::sync::Mutex<std::collections::HashMap<(u16, u32, u8), Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl MasterConnection {
     pub fn new(config: MasterConfig) -> Self {
         let (control_tx, _) = tokio::sync::broadcast::channel(64);
+        let control_locks = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let (state_tx, _) = tokio::sync::watch::channel(MasterState::Disconnected);
         let protocol = ProtocolState::new(
             std::time::Duration::from_secs(config.t1 as u64),
@@ -532,6 +536,7 @@ impl MasterConnection {
             send_lock: Arc::new(tokio::sync::Mutex::new(())),
             plain_write_lock: Arc::new(std::sync::Mutex::new(())),
             control_tx,
+            control_locks,
             ca_inbox: None,
             configured_cas: Arc::new(std::sync::RwLock::new(Vec::new())),
         }
@@ -1259,9 +1264,15 @@ impl MasterConnection {
         event: Option<crate::log_entry::DetailEvent>,
     ) -> Result<ControlResult, MasterError> {
         use std::time::Instant;
+        // 同一 (CA, IOA, 命令类型) 串行执行: 否则并发命令的 select/execute 确认
+        // 会互相顶包(协议无事务号,只能按同键串行化;2026-12 审计 M4 残余)。
+        let cmd_type_key = select_frame.get(6).copied().unwrap_or(0);
+        let key_lock = self.control_key_lock(ca, ioa, cmd_type_key);
+        let _serial = key_lock.lock().await;
+        // 广播订阅必须在拿到锁之后: 否则等待期间别人命令的确认会积压在本 rx 里。
+        let mut rx = self.control_tx.subscribe();
         let start = Instant::now();
         let mut steps = Vec::new();
-        let mut rx = self.control_tx.subscribe();
 
         let phase_event = |phase: &str| -> Option<crate::log_entry::DetailEvent> {
             event.as_ref().map(|e| {
@@ -1331,6 +1342,18 @@ impl MasterConnection {
 
         let duration_ms = start.elapsed().as_millis() as u64;
         Ok(ControlResult { steps, duration_ms })
+    }
+
+    /// 取(或建)同一 (CA, IOA, 命令类型) 的串行化锁。
+    fn control_key_lock(&self, ca: u16, ioa: u32, cmd_type: u8) -> Arc<tokio::sync::Mutex<()>> {
+        let mut m = self.control_locks.lock().unwrap();
+        if m.len() > 256 {
+            // 清理已无人持有的旧键, 防止长时间运行无限增长。
+            m.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        m.entry((ca, ioa, cmd_type))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     /// Wait for a ControlResponse matching the given IOA and COT.

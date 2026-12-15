@@ -475,3 +475,55 @@ async fn test_batch_add_coexist_then_gi() {
     master.disconnect().await.unwrap();
     slave.stop().await.unwrap();
 }
+
+// =========================================================================
+// M4 残余回归: 同一 (CA, IOA, 类型) 的并发遥控必须串行, 确认不得互相顶包。
+// 协议无事务号, 若不串行化, 两条并发命令的 COT=7 确认会互相"认领"。
+// =========================================================================
+#[tokio::test]
+async fn concurrent_same_key_controls_are_serialized() {
+    let port = free_port();
+    let transport = SlaveTransportConfig {
+        bind_address: "127.0.0.1".to_string(),
+        port,
+        ..Default::default()
+    };
+    let mut slave = SlaveServer::new(transport);
+    slave
+        .set_remote_ops(RemoteOperationConfig {
+            auto_map_commands: true,
+            ..Default::default()
+        })
+        .await;
+    slave.add_station(Station::with_default_points(1, "Test", 2)).await.unwrap();
+    slave.start().await.unwrap();
+    sleep(Duration::from_millis(300)).await;
+
+    let config = MasterConfig {
+        target_address: "127.0.0.1".to_string(),
+        port,
+        common_address: 1,
+        ..Default::default()
+    };
+    let mut master = MasterConnection::new(config);
+    master.connect().await.unwrap();
+    sleep(Duration::from_millis(500)).await;
+    master.send_interrogation(1).await.unwrap();
+    sleep(Duration::from_millis(800)).await;
+
+    // 两条同键(CA=1, IOA=1, 类型=45=M_PA_NA_1)命令并发下发。
+    let m1 = &master;
+    let (r1, r2) = tokio::join!(
+        m1.send_single_command(1, true, false, 1, 0, 6),
+        async {
+            sleep(Duration::from_millis(20)).await;
+            m1.send_single_command(1, true, false, 1, 0, 6).await
+        }
+    );
+    assert!(r1.is_ok(), "第一条命令应成功: {r1:?}");
+    assert!(r2.is_ok(), "第二条同键命令应成功(被串行化, 不抢确认): {r2:?}");
+
+    master.disconnect().await.unwrap();
+    // 让从站收尾
+    drop(slave);
+}

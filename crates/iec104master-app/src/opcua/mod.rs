@@ -27,7 +27,7 @@ use opcua::client::prelude::*;
 use opcua::sync::RwLock;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -78,6 +78,8 @@ struct OpcUaInner {
     session_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     poll_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     bridge_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// 因"读回条目数 ≠ 点数"而整轮丢弃的次数(O2 可观测点)。
+    rounds_dropped: AtomicU64,
 }
 
 /// OPC UA 主站驱动(步骤1)。
@@ -103,6 +105,7 @@ impl OpcUaMaster {
                 session_thread: Mutex::new(None),
                 poll_thread: Mutex::new(None),
                 bridge_handle: Mutex::new(None),
+                rounds_dropped: AtomicU64::new(0),
             }),
         }
     }
@@ -273,8 +276,14 @@ impl ProtocolMaster for OpcUaMaster {
         &self,
         _ca: u16,
     ) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>> {
-        // OPC UA 无时钟同步命令。
-        Box::pin(async move { Ok(()) })
+        // OPC UA 没有 104 那样的时钟同步命令。旧实现直接返回 Ok(()) 是**假成功**,
+        // 上层(手动对时/周期对时)会记成"已对时"(2026-12 审计 O1)。
+        // 真对时需写服务端的 Server.CurrentTime 或现场约定的对时节点,按需再接。
+        Box::pin(async move {
+            Err(MasterError::SendError(
+                "OPC UA 无时钟同步命令(如需对时请配置写服务端时间节点)".into(),
+            ))
+        })
     }
 
     fn send_control(
@@ -291,22 +300,42 @@ impl ProtocolMaster for OpcUaMaster {
             if *inner.state_tx.borrow() != MasterState::Connected {
                 return Err(MasterError::NotConnected);
             }
-            // 按命令类型映射 Variant(single → 布尔 YX 点,setpoint → 数值 YC 点)。
-            let variant = match kind.as_str() {
-                "single" => Variant::Boolean(value != 0.0),
-                "setpoint" => Variant::Double(value),
-                other => {
-                    return Err(MasterError::SendError(format!(
-                        "OPC UA 不支持命令类型: {other}"
-                    )))
-                }
-            };
             let session = inner
                 .session
                 .lock()
                 .unwrap()
                 .clone()
                 .ok_or(MasterError::NotConnected)?;
+            // 按命令类型映射 Variant(single → 布尔 YX 点,setpoint → 数值 YC 点)。
+            let variant = match kind.as_str() {
+                "single" => Variant::Boolean(value != 0.0),
+                "setpoint" => {
+                    // 先读一眼当前值, 按节点实际类型写 —— 一律写 Double 会被
+                    // Int32/Float 节点以 BadTypeMismatch 拒绝(2026-12 审计 O3)。
+                    let s2 = session.clone();
+                    let cur: Option<Variant> = tokio::task::spawn_blocking(move || {
+                        let s = s2.read();
+                        let id = ReadValueId {
+                            node_id: NodeId::new(OPC_UA_NS, ioa),
+                            attribute_id: AttributeId::Value as u32,
+                            index_range: UAString::null(),
+                            data_encoding: QualifiedName::null(),
+                        };
+                        s.read(&[id], TimestampsToReturn::Neither, 0.0)
+                            .ok()
+                            .and_then(|v| v.into_iter().next())
+                            .and_then(|dv| dv.value)
+                    })
+                    .await
+                    .unwrap_or(None);
+                    coerce_numeric_variant(cur.as_ref(), value)
+                }
+                other => {
+                    return Err(MasterError::SendError(format!(
+                        "OPC UA 不支持命令类型: {other}"
+                    )))
+                }
+            };
             // Session::write 是同步阻塞 API,经 spawn_blocking 不阻塞 tokio。
             let result = tokio::task::spawn_blocking(move || {
                 let s = session.read();
@@ -329,6 +358,24 @@ impl ProtocolMaster for OpcUaMaster {
                 Err(e) => Err(MasterError::SendError(format!("OPC UA 写请求失败: {e}"))),
             }
         })
+    }
+}
+
+/// 按目标节点当前值的类型, 把设定值转成对应的 Variant(写不匹配的类型会 BadTypeMismatch)。
+fn coerce_numeric_variant(current: Option<&Variant>, value: f64) -> Variant {
+    match current {
+        Some(Variant::Boolean(_)) => Variant::Boolean(value != 0.0),
+        Some(Variant::SByte(_)) => Variant::SByte(value as i8),
+        Some(Variant::Byte(_)) => Variant::Byte(value as u8),
+        Some(Variant::Int16(_)) => Variant::Int16(value as i16),
+        Some(Variant::UInt16(_)) => Variant::UInt16(value as u16),
+        Some(Variant::Int32(_)) => Variant::Int32(value as i32),
+        Some(Variant::UInt32(_)) => Variant::UInt32(value as u32),
+        Some(Variant::Int64(_)) => Variant::Int64(value as i64),
+        Some(Variant::UInt64(_)) => Variant::UInt64(value as u64),
+        Some(Variant::Float(_)) => Variant::Float(value as f32),
+        Some(Variant::Double(_)) => Variant::Double(value),
+        _ => Variant::Double(value),
     }
 }
 
@@ -431,6 +478,16 @@ fn poll_loop(
                 }
             }
         };
+        if values.len() != points.len() && !points.is_empty() {
+            // 服务端少返回/多返回时会整轮丢弃:不能静默(2026-12 审计 O2)。
+            let n = inner.rounds_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n % 100 == 0 {
+                log::warn!(
+                    "OPC UA 读回条目数 {} 与点数 {} 不一致,本轮丢弃(累计 {} 轮)",
+                    values.len(), points.len(), n
+                );
+            }
+        }
         if values.len() == points.len() {
             for ((point_id, category, _), dv) in points.iter().zip(values.into_iter()) {
                 // 通道满时阻塞等桥接线程消费(有界缓冲)。
@@ -713,6 +770,19 @@ mod tests {
 
     /// 端到端: 内嵌 OPC UA server → OpcUaMaster connect → 轮询 →
     /// received_data 出现布尔/数值/累计量三映射点。
+    /// O3 回归: setpoint 写入按节点实际类型转换, 不再一律写 Double。
+    #[test]
+    fn coerce_numeric_variant_matches_node_type() {
+        assert!(matches!(coerce_numeric_variant(Some(&Variant::Int32(0)), 5.0), Variant::Int32(5)));
+        assert!(matches!(coerce_numeric_variant(Some(&Variant::Float(0.0)), 2.5), Variant::Float(v) if (v - 2.5).abs() < 1e-6));
+        assert!(matches!(coerce_numeric_variant(Some(&Variant::UInt16(0)), 7.0), Variant::UInt16(7)));
+        assert!(matches!(coerce_numeric_variant(Some(&Variant::Boolean(false)), 1.0), Variant::Boolean(true)));
+        assert!(matches!(coerce_numeric_variant(Some(&Variant::Double(0.0)), 1.5), Variant::Double(_)));
+        // 未知类型 / 无当前值 → 退回 Double
+        assert!(matches!(coerce_numeric_variant(None, 1.5), Variant::Double(_)));
+        assert!(matches!(coerce_numeric_variant(Some(&Variant::String(UAString::null())), 1.5), Variant::Double(_)));
+    }
+
     #[tokio::test]
     async fn opcua_poll_reads_points_from_embedded_server() {
         let _guard = OPCUA_TEST_LOCK.lock().await;

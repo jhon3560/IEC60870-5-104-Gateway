@@ -375,6 +375,9 @@ fn encode_words(data_type: &str, value: f64, byte_order: &str) -> Result<Vec<u16
     })
 }
 
+/// 链路共用的传输层槽(轮询与遥控共用,但**按单次请求**加锁,不按整轮轮询)。
+type SharedTransport = tokio::sync::Mutex<Option<Box<dyn ModbusTransport + Send>>>;
+
 /// Modbus 单请求数量上限(协议规定,超限从站回异常码 3 非法数据值):
 /// 0x03/0x04 读寄存器最多 125 个,0x01/0x02 读位最多 2000 个。
 const MODBUS_MAX_REGS_READ: u16 = 125;
@@ -382,7 +385,7 @@ const MODBUS_MAX_BITS_READ: u16 = 2000;
 
 /// 读线圈/离散输入区(位打包,连续地址合并批量读),映射 SinglePoint。
 async fn read_bits_area(
-    transport: &mut (dyn ModbusTransport + Send),
+    transport: &SharedTransport,
     pts: &[&Point],
     discrete: bool,
 ) -> Result<Vec<(Point, DataPointValue)>, String> {
@@ -406,10 +409,16 @@ async fn read_bits_area(
             cnt += 1;
             j += 1;
         }
-        let bits = if discrete {
-            transport.read_discrete_inputs(start, cnt).await?
-        } else {
-            transport.read_coils(start, cnt).await?
+        // 只在单次请求期间持锁:一次全量轮询(多批)之间遥控可以插进来,
+        // 不再让遥控等完一整轮轮询(2026-12 审计 B5)。
+        let bits = {
+            let mut g = transport.lock().await;
+            let t = g.as_mut().ok_or("transport 未建立")?;
+            if discrete {
+                t.read_discrete_inputs(start, cnt).await?
+            } else {
+                t.read_coils(start, cnt).await?
+            }
         };
         for k in 0..cnt as usize {
             let p = pts[i + k].clone();
@@ -426,7 +435,7 @@ async fn read_bits_area(
 
 /// 读寄存器区(输入/保持,连续地址合并批量读,按数据类型+字节序解码)。
 async fn read_regs_area(
-    transport: &mut (dyn ModbusTransport + Send),
+    transport: &SharedTransport,
     pts: &[&Point],
     input: bool,
 ) -> Result<Vec<(Point, DataPointValue)>, String> {
@@ -460,10 +469,14 @@ async fn read_regs_area(
         }
         let cnt = (end - start + 1) as u16;
         let start_addr = start as u16;
-        let regs = if input {
-            transport.read_input_registers(start_addr, cnt).await?
-        } else {
-            transport.read_holding_registers(start_addr, cnt).await?
+        let regs = {
+            let mut g = transport.lock().await;
+            let t = g.as_mut().ok_or("transport 未建立")?;
+            if input {
+                t.read_input_registers(start_addr, cnt).await?
+            } else {
+                t.read_holding_registers(start_addr, cnt).await?
+            }
         };
         for k in i..j {
             let p = pts[k].clone();
@@ -488,9 +501,8 @@ async fn read_regs_area(
 
 /// 单次全量轮询: 按点表四区分组批量读,解码映射写入 received_data。
 async fn poll_once(inner: &Arc<ModbusInner>) -> Result<(), String> {
-    let mut guard = inner.transport.lock().await;
-    let transport = guard.as_mut().ok_or("transport 未建立")?;
     let cfg = &inner.config;
+    let transport = &inner.transport;
 
     // 按 Modbus 区分组(空 area 默认 holding_reg,兼容旧点表)。
     let mut by_area: HashMap<&str, Vec<&Point>> = HashMap::new();
@@ -502,12 +514,11 @@ async fn poll_once(inner: &Arc<ModbusInner>) -> Result<(), String> {
     let mut mapped: Vec<(Point, DataPointValue)> = Vec::new();
     for (area, pts) in by_area.iter_mut() {
         pts.sort_by_key(|p| p.point_id);
-        let t: &mut (dyn ModbusTransport + Send) = &mut **transport;
         match *area {
-            "coil" => mapped.extend(read_bits_area(t, pts, false).await?),
-            "discrete" => mapped.extend(read_bits_area(t, pts, true).await?),
-            "input_reg" => mapped.extend(read_regs_area(t, pts, true).await?),
-            "holding_reg" => mapped.extend(read_regs_area(t, pts, false).await?),
+            "coil" => mapped.extend(read_bits_area(transport, pts, false).await?),
+            "discrete" => mapped.extend(read_bits_area(transport, pts, true).await?),
+            "input_reg" => mapped.extend(read_regs_area(transport, pts, true).await?),
+            "holding_reg" => mapped.extend(read_regs_area(transport, pts, false).await?),
             _ => {}
         }
     }
@@ -1112,16 +1123,16 @@ mod step3_tests {
         // 请求 1 个 u32(需 2 个寄存器),响应仅 1 个 → Err。
         let p100 = mk_point(100, "YC", "holding_reg", "u32");
         let pts = vec![&p100];
-        let mut t = ShortResponseTransport;
-        let r = read_regs_area(&mut t, &pts, false).await;
+        let t: SharedTransport = tokio::sync::Mutex::new(Some(Box::new(ShortResponseTransport)));
+        let r = read_regs_area(&t, &pts, false).await;
         assert!(r.is_err(), "寄存器短响应应返回 Err,实际 {r:?}");
 
         // 请求 2 位,响应仅 1 位 → Err。
         let p10 = mk_point(10, "YX", "coil", "u16");
         let p11 = mk_point(11, "YX", "coil", "u16");
         let pts = vec![&p10, &p11];
-        let mut t = ShortResponseTransport;
-        let r = read_bits_area(&mut t, &pts, false).await;
+        let t: SharedTransport = tokio::sync::Mutex::new(Some(Box::new(ShortResponseTransport)));
+        let r = read_bits_area(&t, &pts, false).await;
         assert!(r.is_err(), "位短响应应返回 Err,实际 {r:?}");
     }
 
@@ -1164,8 +1175,8 @@ mod step3_tests {
         let pts: Vec<Point> = (0..300).map(|i| mk_point(i, "YC", "holding_reg", "u16")).collect();
         let refs: Vec<&Point> = pts.iter().collect();
         let calls = Arc::new(StdMutex::new(Vec::new()));
-        let mut t = RecordingTransport { calls: calls.clone() };
-        let got = read_regs_area(&mut t, &refs, false).await.unwrap();
+        let t: SharedTransport = tokio::sync::Mutex::new(Some(Box::new(RecordingTransport { calls: calls.clone() })));
+        let got = read_regs_area(&t, &refs, false).await.unwrap();
         assert_eq!(got.len(), 300, "300 个点都要读到");
         let calls = calls.lock().unwrap().clone();
         assert!(calls.len() >= 3, "300 个寄存器至少 3 个请求, 实际 {:?}", calls);
@@ -1183,8 +1194,8 @@ mod step3_tests {
         let p = mk_point(65535, "YC", "holding_reg", "u32"); // 2 个寄存器 → 超出 65535
         let refs = vec![&p];
         let calls = Arc::new(StdMutex::new(Vec::new()));
-        let mut t = RecordingTransport { calls };
-        let r = read_regs_area(&mut t, &refs, false).await;
+        let t: SharedTransport = tokio::sync::Mutex::new(Some(Box::new(RecordingTransport { calls })));
+        let r = read_regs_area(&t, &refs, false).await;
         assert!(r.is_err(), "65535+2 个寄存器越界应返回 Err, 实际 {r:?}");
     }
 
@@ -1194,8 +1205,8 @@ mod step3_tests {
         let pts: Vec<Point> = (0..2500).map(|i| mk_point(i, "YX", "coil", "u16")).collect();
         let refs: Vec<&Point> = pts.iter().collect();
         let calls = Arc::new(StdMutex::new(Vec::new()));
-        let mut t = RecordingTransport { calls: calls.clone() };
-        let got = read_bits_area(&mut t, &refs, false).await.unwrap();
+        let t: SharedTransport = tokio::sync::Mutex::new(Some(Box::new(RecordingTransport { calls: calls.clone() })));
+        let got = read_bits_area(&t, &refs, false).await.unwrap();
         assert_eq!(got.len(), 2500);
         let calls = calls.lock().unwrap().clone();
         for (addr, cnt) in &calls {

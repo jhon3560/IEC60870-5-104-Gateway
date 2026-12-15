@@ -387,6 +387,8 @@ pub struct StationRuntime {
     pub snapshot: RwLock<HashMap<(i32, &'static str), EngineeredPoint>>,
     /// 收到但未匹配点表的 IOA(ioa, asdu_type_id)集合,辅助定位点表错位。
     pub unmatched: RwLock<std::collections::HashSet<(u32, u8)>>,
+    /// 因公共地址(CA)与链路配置不符而被丢弃的数据帧计数(A1 回归可观测点)。
+    pub ca_mismatch_dropped: std::sync::atomic::AtomicU64,
     pub soe_ring: RwLock<VecDeque<SoeRecord>>,
     /// 串行化 reconcile,避免并发配置变更竞态。
     reconcile_lock: tokio::sync::Mutex<()>,
@@ -409,6 +411,7 @@ impl StationRuntime {
             active_link: RwLock::new(None),
             snapshot: RwLock::new(HashMap::new()),
             unmatched: RwLock::new(std::collections::HashSet::new()),
+            ca_mismatch_dropped: std::sync::atomic::AtomicU64::new(0),
             soe_ring: RwLock::new(VecDeque::with_capacity(SOE_RING_CAP)),
             reconcile_lock: tokio::sync::Mutex::new(()),
             db,
@@ -755,12 +758,36 @@ impl StationRuntime {
         ordered.sort_by_key(|(_, dp)| dp.timestamp.is_some());
 
         let table = self.point_table.read().unwrap().clone();
+        // 本链路配置的公共地址。数据帧的 CA 必须与之一致(CA=0 视为不限),
+        // 否则不上快照 —— 旧实现直接忽略 CA(`point_id = dp.ioa`),多点共线
+        // (广播/多 CA 从站)时不同公共地址的同号点会互相覆盖(2026-12 审计 A1)。
+        let expected_ca = self.links.read().unwrap().get(link_id).map(|l| l.cfg().common_addr);
         let mut snap = self.snapshot.write().unwrap();
         let mut changed: Vec<EngineeredPoint> = Vec::new();
         let mut soe_new: Vec<SoeRecord> = Vec::new();
         let now_ts = chrono::Utc::now().to_rfc3339();
 
-        for (_ca, dp) in &ordered {
+        for (ca, dp) in &ordered {
+            if let Some(exp) = expected_ca {
+                if exp != 0 && *ca != exp {
+                    // CA 不符:记录(可定位点表/配置错位)+ 限流告警,不入快照。
+                    let n = self
+                        .ca_mismatch_dropped
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        + 1;
+                    if n == 1 || n % 100 == 0 {
+                        log::warn!(
+                            "子站 {} 链路 {}: 收到 CA={} 的数据,与链路配置 CA={} 不符,已丢弃(累计 {}) —— 请核对链路公共地址或点表",
+                            self.station_id, link_id, ca, exp, n
+                        );
+                    }
+                    let mut um = self.unmatched.write().unwrap();
+                    if um.len() < 10_000 {
+                        um.insert((dp.ioa, dp.asdu_type.as_u8()));
+                    }
+                    continue;
+                }
+            }
             let point_id = dp.ioa as i32;
             let family = family_of_asdu(dp.asdu_type);
             let key = (point_id, family);
@@ -2143,6 +2170,58 @@ mod tests {
         // L1 的数据(活跃)→ 进入快照。
         st.dispatch("L1", &[(1, dp)], "iec104");
         assert_eq!(st.snapshot.read().unwrap().len(), 1);
+    }
+
+    /// A1 回归: 数据帧的公共地址与链路配置不符时必须丢弃(并计数),不得覆盖同号点。
+    #[test]
+    fn dispatch_drops_data_with_mismatched_common_address() {
+        let (db, station_id) = test_db();
+        let st = Arc::new(StationRuntime::new(station_id.clone(), db.clone(), Weak::new()));
+        let pt = Point {
+            id: 0,
+            station_id: station_id.clone(),
+            point_id: 9,
+            target_name: "P9".into(),
+            category: "YX".into(),
+            asdu_type_id: 1,
+            unit: String::new(),
+            scale: None,
+            offset: None,
+            invert: false,
+            range_lo: None,
+            range_hi: None,
+            modbus_area: String::new(),
+            modbus_data_type: String::new(),
+            modbus_byte_order: "big".into(),
+        };
+        *st.point_table.write().unwrap() = std::collections::HashMap::from([((9, "YX"), pt)]);
+        // 链路 L1 配置 CA=1,并把 L1 设为活跃链路。
+        let mut l = test_link(&station_id, "L1", 0, 100);
+        l.common_addr = 1;
+        db.create_link(&l).unwrap();
+        let lr = Arc::new(LinkRuntime::new(l));
+        st.links.write().unwrap().insert("L1".into(), lr);
+        *st.active_link.write().unwrap() = Some("L1".into());
+
+        let dp = |v: bool| DataPoint {
+            ioa: 9,
+            asdu_type: iec104sim_core::types::AsduTypeId::MSpNa1,
+            value: DataPointValue::SinglePoint { value: v },
+            quality: Default::default(),
+            timestamp: None,
+            update_seq: 0,
+            test: false,
+        };
+        // CA=1(与链路一致)→ 进快照。
+        st.dispatch("L1", &[(1, dp(true))], "iec104");
+        assert_eq!(st.snapshot.read().unwrap().len(), 1);
+        // CA=7(别的公共地址)→ 丢弃,不覆盖快照,并计数。
+        st.dispatch("L1", &[(7, dp(false))], "iec104");
+        assert_eq!(st.ca_mismatch_dropped.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let snap = st.snapshot.read().unwrap();
+        let ep = snap.get(&(9, "YX")).unwrap();
+        assert_eq!(ep.value, "1", "CA 不符的数据不得覆盖快照");
+        assert_eq!(st.unmatched.read().unwrap().len(), 1, "应记入 unmatched 便于定位");
     }
 
     /// P1-1: YX/YC 同号段 —— 同一 IOA 不同分类的点共存,不互相覆盖。
