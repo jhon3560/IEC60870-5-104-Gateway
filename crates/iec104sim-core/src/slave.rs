@@ -5,10 +5,10 @@ use crate::layout::AsduLayout;
 use crate::types::{AsduTypeId, DataCategory, QualityFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener as AsyncTcpListener, TcpStream as AsyncTcpStream};
+use tokio::net::TcpListener as AsyncTcpListener;
 use tokio::sync::RwLock;
 
 // ---------------------------------------------------------------------------
@@ -243,35 +243,56 @@ impl Default for RemoteOperationConfig {
 }
 
 // ---------------------------------------------------------------------------
-// Stream Abstraction (for blocking TLS path)
+// Stream Abstraction(明文 / TLS 统一走 async)
 // ---------------------------------------------------------------------------
 
-#[allow(dead_code)]
-enum SlaveStream {
-    Plain(TcpStream),
-    Tls(native_tls::TlsStream<TcpStream>),
+/// 明文或 TLS 的异步流。两者经 `tokio::io::split` 后走**同一套**读循环与写任务,
+/// 序号/k 窗口/t2 语义完全一致(2026-12 审计 N6:此前 TLS 是阻塞式独立实现)。
+enum AsyncStream {
+    Plain(tokio::net::TcpStream),
+    Tls(tokio_native_tls::TlsStream<tokio::net::TcpStream>),
 }
 
-impl std::io::Read for SlaveStream {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            SlaveStream::Plain(s) => s.read(buf),
-            SlaveStream::Tls(s) => s.read(buf),
+impl tokio::io::AsyncRead for AsyncStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            AsyncStream::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            AsyncStream::Tls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
         }
     }
 }
 
-impl std::io::Write for SlaveStream {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            SlaveStream::Plain(s) => s.write(buf),
-            SlaveStream::Tls(s) => s.write(buf),
+impl tokio::io::AsyncWrite for AsyncStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            AsyncStream::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            AsyncStream::Tls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
         }
     }
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            SlaveStream::Plain(s) => s.flush(),
-            SlaveStream::Tls(s) => s.flush(),
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            AsyncStream::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
+            AsyncStream::Tls(s) => std::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            AsyncStream::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            AsyncStream::Tls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -1248,7 +1269,7 @@ impl SlaveServer {
             .await
             .map_err(|e| classify_bind_error(&addr_str, &e))?;
 
-        let tls_acceptor: Option<Arc<native_tls::TlsAcceptor>> = if self.transport.tls.enabled {
+        let tls_acceptor: Option<Arc<tokio_native_tls::TlsAcceptor>> = if self.transport.tls.enabled {
             let cfg = &self.transport.tls;
             let identity = if !cfg.pkcs12_file.is_empty() {
                 // 剥掉 Windows「复制为路径」带来的包裹引号/空白(否则 os error 123)。
@@ -1278,7 +1299,9 @@ impl SlaveServer {
             }
             let mut builder = native_tls::TlsAcceptor::builder(identity);
             builder.min_protocol_version(Some(native_tls::Protocol::Tlsv12));
-            Some(Arc::new(builder.build().map_err(|e| SlaveError::TlsError(format!("创建接受器: {}", e)))?))
+            let native = builder.build().map_err(|e| SlaveError::TlsError(format!("创建接受器: {}", e)))?;
+            // 包成 async 接受器: TLS 握手/读写都在 tokio 任务里完成(N6)。
+            Some(Arc::new(tokio_native_tls::TlsAcceptor::from(native)))
         } else { None };
 
         // 每次启动重建停止标志与通知句柄:上一轮的任务(写任务 5ms 轮询、TLS 阻塞
@@ -1437,58 +1460,54 @@ impl SlaveServer {
                         let conn_protocol_timing = protocol_timing.clone();
                         let conn_layout = layout;
 
-                        if tls_acceptor.is_some() {
-                            // TLS: blocking I/O via spawn_blocking.
-                            // Create a shared queue so queue_spontaneous() can enqueue frames
-                            // that the blocking loop drains to the TLS stream.
-                            let tls_queue: SharedQueue = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-                            let tls_seq: SharedSeq = Arc::new(tokio::sync::Mutex::new(SeqState::default()));
-                            let tls_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                            connections.write().await.insert(peer_addr, ConnectionWrite {
-                                queue: Arc::clone(&tls_queue),
-                                seq: Arc::clone(&tls_seq),
-                                started: Arc::clone(&tls_started),
-                                last_sent: HashMap::new(),
-                                log_collector: lc.clone(),
-                                reader_handle: None,
-                            });
-                            let tls_connections = connections.clone();
-                            tokio::task::spawn_blocking(move || {
-                                let tcp_stream = stream.into_std().expect("into_std");
-                                // into_std() preserves tokio's non-blocking mode; switch to
-                                // blocking so native-tls can perform synchronous handshake I/O.
-                                tcp_stream.set_nonblocking(false).expect("set_nonblocking(false)");
-                                let acceptor = tls_acceptor.as_ref().unwrap();
-                                let mut tls_stream = match acceptor.accept(tcp_stream) {
-                                    Ok(s) => s,
-                                    Err(e) => {
-                                        if let Some(ref lc) = lc {
+                        // TLS 握手改到 async 路径(N6):旧实现是 spawn_blocking + 阻塞式
+                        // native-tls(accept/read/write 全阻塞),阻塞线程必须自己读 ACK,
+                        // 没法做 k 窗口等待;改用 tokio-native-tls 后 TLS 与明文走同一套
+                        // 读循环 + 写任务,序号/k 窗口/t2 语义完全一致。
+                        let stream: AsyncStream = match tls_acceptor {
+                            Some(ref acc) => {
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_secs(10),
+                                    acc.accept(stream),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(tls)) => {
+                                        if let Some(ref lc) = log_collector {
                                             lc.try_add(LogEntry::new(
-                                                Direction::Rx, FrameLabel::ConnectionEvent,
+                                                Direction::Rx,
+                                                FrameLabel::ConnectionEvent,
+                                                format!("TLS 握手成功: {}", peer_str),
+                                            ));
+                                        }
+                                        AsyncStream::Tls(tls)
+                                    }
+                                    Ok(Err(e)) => {
+                                        if let Some(ref lc) = log_collector {
+                                            lc.try_add(LogEntry::new(
+                                                Direction::Rx,
+                                                FrameLabel::ConnectionEvent,
                                                 format!("TLS 握手失败: {} - {}", peer_str, e),
                                             ));
                                         }
-                                        // Clean up connection entry on failure
-                                        let rt = tokio::runtime::Handle::try_current();
-                                        if let Ok(h) = rt { h.block_on(async { tls_connections.write().await.remove(&peer_addr); }); }
-                                        return;
+                                        continue;
                                     }
-                                };
-                                // Set read timeout so the loop can periodically drain the write queue.
-                                let _ = tls_stream.get_ref().set_read_timeout(Some(std::time::Duration::from_millis(100)));
-                                if let Some(ref lc) = lc {
-                                    lc.try_add(LogEntry::new(
-                                        Direction::Rx, FrameLabel::ConnectionEvent,
-                                        format!("TLS 握手成功: {}", peer_str),
-                                    ));
+                                    Err(_) => {
+                                        if let Some(ref lc) = log_collector {
+                                            lc.try_add(LogEntry::new(
+                                                Direction::Rx,
+                                                FrameLabel::ConnectionEvent,
+                                                format!("TLS 握手超时(10s): {}", peer_str),
+                                            ));
+                                        }
+                                        continue;
+                                    }
                                 }
-                                handle_client_blocking(&mut tls_stream, stations, lc, flag, tls_queue, tls_seq, tls_started, tls_connections, peer_addr, conn_remote_ops, conn_protocol_timing, conn_layout);
-                            });
-                        } else {
-                            // Plain TCP: async with queue-based cyclic writes.
-                            // Split into read/write halves so we can use the write half in a
-                            // dedicated write task and pass read half to the read loop.
-                            let (rh, wh) = tokio::io::split(stream);
+                            }
+                            None => AsyncStream::Plain(stream),
+                        };
+                        // 明文 / TLS 统一:拆成读半 + 写半,走同一套读循环与写任务。
+                        let (rh, wh) = tokio::io::split(stream);
 
                             // 对端关闭信号:读任务检测到 EOF/读错误退出后置位,用于让
                             // 写任务一并退出并 drop WriteHalf。否则空队列时写任务会无限
@@ -1574,7 +1593,6 @@ impl SlaveServer {
                                 // The peer disconnected between spawn and registration.
                                 reader_handle.abort();
                             }
-                        }
                     }
                     Err(_) => { tokio::time::sleep(std::time::Duration::from_millis(50)).await; }
                 }
@@ -1737,7 +1755,7 @@ fn extract_frames(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
 }
 
 async fn handle_client_read_loop(
-    mut stream: tokio::io::ReadHalf<AsyncTcpStream>,
+    mut stream: tokio::io::ReadHalf<AsyncStream>,
     stations: SharedStations,
     log_collector: Option<Arc<LogCollector>>,
     shutdown_flag: Arc<std::sync::atomic::AtomicBool>,
@@ -2267,513 +2285,6 @@ async fn handle_client_read_loop(
 
 // ---------------------------------------------------------------------------
 // Blocking Client Handler (for TLS)
-// ---------------------------------------------------------------------------
-
-/// 阻塞(TLS)路径的 I 帧发送:序号分配 + 入队仍走 `enqueue_i_frames`(与周期/突发
-/// 任务共用同一队列和同一临界区,避免 N(S) 乱序),随后立即抽干队列写到 TLS 流。
-/// 返回构建出的帧字节(供调用方记日志)。
-///
-/// 注意:此处**不做** k 窗口等待 —— 这条线程同时负责读主站的 ACK,自己等 ACK 会自锁;
-/// 需要流控的长过程(总召/电度召唤)改由 `run_interrogation` 在 runtime 任务里发送。
-fn blocking_send_i<F>(
-    rt: &tokio::runtime::Handle,
-    stream: &mut native_tls::TlsStream<TcpStream>,
-    seq: &SharedSeq,
-    queue: &SharedQueue,
-    k: u16,
-    build: F,
-) -> Vec<u8>
-where
-    F: FnOnce(&mut SeqState) -> Vec<u8>,
-{
-    use std::io::Write;
-    let (bytes, pending) = rt.block_on(async {
-        wait_window(seq, k).await;
-        let e = enqueue_i_frames(seq, queue, build).await;
-        let mut q = queue.lock().await;
-        let pending: Vec<u8> = if q.is_empty() { Vec::new() } else { q.drain(..).collect() };
-        (e.bytes, pending)
-    });
-    if !pending.is_empty() {
-        let _ = stream.write_all(&pending);
-    }
-    bytes
-}
-
-fn handle_client_blocking(
-    stream: &mut native_tls::TlsStream<TcpStream>,
-    stations: SharedStations,
-    log_collector: Option<Arc<LogCollector>>,
-    shutdown_flag: Arc<std::sync::atomic::AtomicBool>,
-    write_queue: SharedQueue,
-    seq: SharedSeq,
-    started: Arc<std::sync::atomic::AtomicBool>,
-    connections: SharedConnections,
-    peer_addr: SocketAddr,
-    remote_ops: SharedRemoteOps,
-    protocol_timing: SharedProtocolTiming,
-    layout: AsduLayout,
-) {
-    use std::io::{Read, Write};
-    let mut buf = [0u8; 512];
-    let mut reassembly_buf: Vec<u8> = Vec::with_capacity(65536);
-
-    // Cache the runtime handle once — this function always runs inside spawn_blocking.
-    let rt = tokio::runtime::Handle::current();
-
-    // SBO select 状态(每连接独立)。
-    let mut select_state: SelectStateMap = SelectStateMap::new();
-
-    // Drain the shared write queue to the TLS stream.
-    let drain_queue = |stream: &mut native_tls::TlsStream<TcpStream>, queue: &SharedQueue, rt: &tokio::runtime::Handle| {
-        let pending = rt.block_on(async {
-            let mut q = queue.lock().await;
-            if q.is_empty() { Vec::new() } else { q.drain(..).collect::<Vec<u8>>() }
-        });
-        if !pending.is_empty() {
-            let _ = stream.write_all(&pending);
-        }
-    };
-
-    loop {
-        if shutdown_flag.load(std::sync::atomic::Ordering::SeqCst) { break; }
-        let n = match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
-                // Timeout hit — 兜底 t2 延迟确认,再抽干队列继续等待数据。
-                let t2 = rt.block_on(async { protocol_timing.read().await.t2 });
-                rt.block_on(maybe_send_t2_ack(&seq, &write_queue, t2));
-                drain_queue(stream, &write_queue, &rt);
-                continue;
-            }
-            Err(_) => break,
-        };
-
-        // TLS record 边界 ≠ APDU 边界:先入重组缓冲再逐帧处理(修复丢帧/失步)。
-        reassembly_buf.extend_from_slice(&buf[..n]);
-        for data in extract_frames(&mut reassembly_buf) {
-        let n = data.len();
-        let k = rt.block_on(async { protocol_timing.read().await.k });
-
-        if let Some(ref lc) = log_collector {
-            if let Ok(frame) = crate::frame::parse_apci(&data) {
-                let summary = crate::frame::format_frame_summary(&frame);
-                lc.try_add(LogEntry::with_raw_bytes(
-                    Direction::Rx, FrameLabel::IFrame(summary.clone()),
-                    summary, data.clone(),
-                ));
-            }
-        }
-
-        if data.len() >= 6 && data[0] == 0x68 {
-            let ctrl1 = data[2];
-
-            if ctrl1 & 0x03 == 0x03 {
-                match ctrl1 {
-                    0x07 => {
-                        // STARTDT_ACT → enable data transfer, then confirm.
-                        started.store(true, std::sync::atomic::Ordering::SeqCst);
-                        let resp = [0x68, 0x04, 0x0B, 0x00, 0x00, 0x00];
-                        let _ = stream.write_all(&resp);
-                        if let Some(ref lc) = log_collector {
-                            lc.try_add(LogEntry::with_raw_bytes(Direction::Tx, FrameLabel::UStartCon, "STARTDT CON", resp.to_vec()));
-                        }
-                        // STARTDT 后发送 M_EI_NA_1(初始化结束),与明文路径一致。
-                        if rt.block_on(async { remote_ops.read().await.send_end_of_initialization }) {
-                            let cas: Vec<u16> = rt.block_on(async { stations.read().await.keys().copied().collect() });
-                            for station_ca in cas {
-                                let ei = blocking_send_i(&rt, stream, &seq, &write_queue, k, |s| {
-                                    build_i_frame(70, 4, &layout, station_ca, 0, &[0], s)
-                                });
-                                if let Some(ref lc) = log_collector {
-                                    lc.try_add(LogEntry::with_raw_bytes(
-                                        Direction::Tx, FrameLabel::EndOfInitialization,
-                                        format!("M_EI_NA_1 初始化结束 CA={}", station_ca), ei,
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    0x13 => {
-                        // STOPDT_ACT → disable data transfer, then confirm.
-                        started.store(false, std::sync::atomic::Ordering::SeqCst);
-                        let resp = [0x68, 0x04, 0x23, 0x00, 0x00, 0x00];
-                        let _ = stream.write_all(&resp);
-                        if let Some(ref lc) = log_collector {
-                            lc.try_add(LogEntry::with_raw_bytes(Direction::Tx, FrameLabel::UStopCon, "STOPDT CON", resp.to_vec()));
-                        }
-                    }
-                    0x43 => {
-                        let resp = [0x68, 0x04, 0x83, 0x00, 0x00, 0x00];
-                        let _ = stream.write_all(&resp);
-                        if let Some(ref lc) = log_collector {
-                            lc.try_add(LogEntry::with_raw_bytes(Direction::Tx, FrameLabel::UTestCon, "TESTFR CON", resp.to_vec()));
-                        }
-                    }
-                    _ => {}
-                }
-            } else if ctrl1 & 0x03 == 0x01 && data.len() >= 6 {
-                // S 帧:仅承载 N(R),推进我方 ack_ssn(k 窗口 sender 端)。与明文路径一致(P1-1)。
-                rt.block_on(async { let mut s = seq.lock().await; observe_recv_sframe(&mut s, &data); });
-                if let Some(ref lc) = log_collector {
-                    let nr = u16::from_le_bytes([data[4], data[5]]) >> 1;
-                    lc.try_add(LogEntry::with_raw_bytes(
-                        Direction::Rx, FrameLabel::SFrame,
-                        format!("S frame N(R)={}", nr), data.to_vec(),
-                    ));
-                }
-            } else if ctrl1 & 0x01 == 0 && data.len() >= layout.min_frame_len() {
-                let accepted = rt.block_on(async {
-                    let mut s = seq.lock().await;
-                    observe_recv_iframe(&mut s, &data)
-                });
-                if !accepted {
-                    // 重复/回退 I 帧:只重发确认,不重复执行业务(与明文路径一致)。
-                    let sframe = rt.block_on(async {
-                        let mut s = seq.lock().await;
-                        let rsn_now = s.rsn;
-                        s.unacked_recv = 0;
-                        s.last_s_ack_at = tokio::time::Instant::now();
-                        [0x68u8, 0x04, 0x01, 0x00,
-                         (rsn_now & 0xFF) as u8, ((rsn_now >> 8) & 0xFF) as u8]
-                    });
-                    let _ = stream.write_all(&sframe);
-                    if let Some(ref lc) = log_collector {
-                        lc.try_add(LogEntry::with_raw_bytes(
-                            Direction::Tx, FrameLabel::SFrame,
-                            "重复 I 帧 → 重发确认(未重复执行)".to_string(), sframe.to_vec(),
-                        ));
-                    }
-                    continue;
-                }
-                let asdu_type = data[6];
-                // COT 字节布局:bit0..5=cause,bit6=negative-confirm,bit7=test(IEC 60870-5-101 §7.2.2.3)。
-                // 取低 6 位作 cause 比较,使主站叠加 T/PN 位的去激活(COT=8|0x80)仍能命中停止激活分支,
-                // 而非误入激活路径(与 decode.rs cot=byte&0x3F 一致)。
-                let cause = data[8] & 0x3F;
-                let ca = layout.read_ca(&data[..n], 8 + layout.cot_len as usize).unwrap_or(0);
-
-                let ops_snapshot = rt.block_on(async { remote_ops.read().await.clone() });
-                match asdu_type {
-                    100 => {
-                        // 去激活确认先于 answer_general_interrogation 抑制:停止激活须确认,与数据上送开关无关。
-                        if cause == 8 {
-                            // 停止激活(COT=8):仅回停止确认(COT=9),不上送数据、不发激活终止。
-                            blocking_send_i(&rt, stream, &seq, &write_queue, k, |s| {
-                                build_response_frame(&data[..n], ops_snapshot.cancel_ack_cot.as_u8(), s)
-                            });
-                            if let Some(ref lc) = log_collector {
-                                lc.try_add(LogEntry::new(
-                                    Direction::Tx,
-                                    FrameLabel::GeneralInterrogation,
-                                    format!("GI 停止确认 CA={}", ca),
-                                ));
-                            }
-                        } else if !ops_snapshot.answer_general_interrogation {
-                            if let Some(ref lc) = log_collector {
-                                lc.try_add(LogEntry::new(
-                                    Direction::Tx, FrameLabel::GeneralInterrogation,
-                                    format!("GI 已抑制响应(answer_general_interrogation=false) CA={}", ca),
-                                ));
-                            }
-                        } else {
-                        // QOI:20=站召唤,21-36=组召唤;无分组模型 → 否定确认。
-                        let qoi_off = 8 + layout.cot_len as usize + layout.ca_len as usize + layout.ioa_len as usize;
-                        let qoi = data.get(qoi_off).copied().unwrap_or(20);
-                        if qoi != 20 {
-                            blocking_send_i(&rt, stream, &seq, &write_queue, k, |s| {
-                                build_response_frame(&data[..n], 7 | 0x40, s)
-                            });
-                            if let Some(ref lc) = log_collector {
-                                lc.try_add(LogEntry::new(
-                                    Direction::Tx, FrameLabel::GeneralInterrogation,
-                                    format!("GI 组召唤不支持(QOI={})→ 否定确认 CA={}", qoi, ca),
-                                ));
-                            }
-                        } else {
-                        blocking_send_i(&rt, stream, &seq, &write_queue, k, |s| {
-                            build_response_frame(&data[..n], 7, s)
-                        });
-                        if let Some(ref lc) = log_collector {
-                            lc.try_add(LogEntry::new(
-                                Direction::Tx, FrameLabel::GeneralInterrogation,
-                                format!("GI 激活确认 CA={}", ca),
-                            ));
-                        }
-                        // 点位快照(取完立即释放 stations 读锁),扫描交给 runtime 任务:
-                        // 本线程必须空出来读主站 ACK,否则 k 窗口会自锁。
-                        let points_snapshot: Option<Vec<DataPoint>> = rt.block_on(async {
-                            let stations_read = stations.read().await;
-                            stations_read.get(&ca).map(|station| {
-                                station.data_points.all_sorted()
-                                    .into_iter()
-                                    .filter(|p| !matches!(p.value, DataPointValue::IntegratedTotal { .. })
-                                        && !p.asdu_type.category().is_control())
-                                    .cloned()
-                                    .collect()
-                            })
-                        });
-                        if let Some(points_snapshot) = points_snapshot {
-                            let queue_clone = write_queue.clone();
-                            let seq_clone = seq.clone();
-                            let lc_clone = log_collector.clone();
-                            let recv_template = data[..n].to_vec();
-                            let include_ts = ops_snapshot.gi_include_timestamped;
-                            let started_task = started.clone();
-                            rt.spawn(async move {
-                                run_interrogation(
-                                    points_snapshot, layout, ca, 20,
-                                    recv_template, include_ts,
-                                    queue_clone, seq_clone, k, lc_clone,
-                                    FrameLabel::GeneralInterrogation, ca,
-                                    started_task,
-                                ).await;
-                            });
-                        }
-                        }
-                        }
-                    }
-                    101 => {
-                        // Counter Interrogation (C_CI_NA_1, Type 101)
-                        // 去激活确认先于 answer_counter_interrogation 抑制:停止激活须确认。
-                        if cause == 8 {
-                            // 停止激活(COT=8):仅回停止确认(COT=9),不上送累计量、不发激活终止。
-                            blocking_send_i(&rt, stream, &seq, &write_queue, k, |s| {
-                                build_response_frame(&data[..n], ops_snapshot.cancel_ack_cot.as_u8(), s)
-                            });
-                            if let Some(ref lc) = log_collector {
-                                lc.try_add(LogEntry::new(
-                                    Direction::Tx,
-                                    FrameLabel::CounterInterrogation,
-                                    format!("累计量召唤 停止确认 CA={}", ca),
-                                ));
-                            }
-                        } else if !ops_snapshot.answer_counter_interrogation {
-                            if let Some(ref lc) = log_collector {
-                                lc.try_add(LogEntry::new(
-                                    Direction::Tx, FrameLabel::CounterInterrogation,
-                                    format!("累计量召唤已抑制响应(answer_counter_interrogation=false) CA={}", ca),
-                                ));
-                            }
-                        } else {
-                        // QCC 解析与冻结语义(与明文路径一致)。
-                        let qcc_off = 8 + layout.cot_len as usize + layout.ca_len as usize + layout.ioa_len as usize;
-                        let qcc = data.get(qcc_off).copied().unwrap_or(0);
-                        let rqt = qcc & 0x3F;
-                        let frz = (qcc >> 6) & 0x03;
-                        if rqt != 5 {
-                            // 组召唤(1-4):无分组模型 → 否定确认(COT=7 | P/N)。
-                            blocking_send_i(&rt, stream, &seq, &write_queue, k, |s| {
-                                build_response_frame(&data[..n], 7 | 0x40, s)
-                            });
-                            if let Some(ref lc) = log_collector {
-                                lc.try_add(LogEntry::new(
-                                    Direction::Tx, FrameLabel::CounterInterrogation,
-                                    format!("累计量组召唤不支持(RQT={})→ 否定确认 CA={}", rqt, ca),
-                                ));
-                            }
-                        } else {
-                            let transmit = frz == 0;
-                            let mut action = "读";
-                            rt.block_on(async {
-                                let mut stations_w = stations.write().await;
-                                if let Some(station) = stations_w.get_mut(&ca) {
-                                    match frz {
-                                        0 => {}
-                                        1 => {
-                                            let mut frozen = station.data_points.frozen_counters.lock().unwrap();
-                                            frozen.clear();
-                                            for (key, p) in &station.data_points.points {
-                                                if let DataPointValue::IntegratedTotal { value, .. } = p.value {
-                                                    frozen.insert(*key, value);
-                                                }
-                                            }
-                                            action = "冻结(不复位)";
-                                        }
-                                        2 => {
-                                            let mut frozen = station.data_points.frozen_counters.lock().unwrap();
-                                            frozen.clear();
-                                            for (key, p) in &mut station.data_points.points {
-                                                if let DataPointValue::IntegratedTotal { value, .. } = p.value {
-                                                    frozen.insert(*key, value);
-                                                }
-                                                if let DataPointValue::IntegratedTotal { value, .. } = &mut p.value {
-                                                    *value = 0;
-                                                }
-                                            }
-                                            action = "冻结并复位";
-                                        }
-                                        3 => {
-                                            for p in station.data_points.points.values_mut() {
-                                                if let DataPointValue::IntegratedTotal { value, .. } = &mut p.value {
-                                                    *value = 0;
-                                                }
-                                            }
-                                            action = "复位";
-                                        }
-                                        _ => unreachable!(),
-                                    }
-                                }
-                            });
-                            blocking_send_i(&rt, stream, &seq, &write_queue, k, |s| {
-                                build_response_frame(&data[..n], 7, s)
-                            });
-                            if let Some(ref lc) = log_collector {
-                                lc.try_add(LogEntry::new(
-                                    Direction::Tx, FrameLabel::CounterInterrogation,
-                                    format!("累计量召唤 激活确认({}) CA={}", action, ca),
-                                ));
-                            }
-                            if transmit {
-                                let points_snapshot: Option<Vec<DataPoint>> = rt.block_on(async {
-                                    let stations_read = stations.read().await;
-                                    stations_read.get(&ca).map(|station| {
-                                        let frozen = station.data_points.frozen_counters.lock().unwrap();
-                                        station.data_points.all_sorted()
-                                            .into_iter()
-                                            .filter(|p| matches!(p.value, DataPointValue::IntegratedTotal { .. }))
-                                            .map(|p| {
-                                                let mut p = p.clone();
-                                                if let Some(&fv) = frozen.get(&(p.ioa, p.asdu_type)) {
-                                                    if let DataPointValue::IntegratedTotal { value, .. } = &mut p.value {
-                                                        *value = fv;
-                                                    }
-                                                }
-                                                p
-                                            })
-                                            .collect()
-                                    })
-                                });
-                                if let Some(points_snapshot) = points_snapshot {
-                                    let queue_clone = write_queue.clone();
-                                    let seq_clone = seq.clone();
-                                    let lc_clone = log_collector.clone();
-                                    let recv_template = data[..n].to_vec();
-                                    let include_ts = ops_snapshot.gi_include_timestamped;
-                                    let started_task = started.clone();
-                                    rt.spawn(async move {
-                                        run_interrogation(
-                                            points_snapshot, layout, ca, 37,
-                                            recv_template, include_ts,
-                                            queue_clone, seq_clone, k, lc_clone,
-                                            FrameLabel::CounterInterrogation, ca,
-                                            started_task,
-                                        ).await;
-                                    });
-                                }
-                            }
-                        }
-                        }
-                    }
-                    103 => {
-                        // 时钟同步(C_CS_NA_1)规约为单次激活型命令(IEC 60870-5-101 §7.2.6.4),
-                        // 无 COT=8 去激活语义,禁止回 COT=9。仅 COT=6(激活)合法,回 COT=7(激活确认);
-                        // 非激活 COT(含 COT=8)属协议错误,按 lib60870 拒收路径回
-                        // COT=45(UNKNOWN_COT)+negative-confirm(bit6),不执行对时。
-                        // 长度守卫:103 帧 = 6 控制 + 4 ASDU + 2 CA + 3 IOA + 7 CP56 = 22 字节,
-                        // 短于 22 视为畸形,按未知类型拒收回 COT=44(UNKNOWN_TYPE)+negative,不当合法对时处理。
-                        let cs_min_len = layout.min_frame_len() + layout.ioa_len as usize + 7;
-                        if data.len() >= cs_min_len {
-                            let cot_in = cause & 0x3F;
-                            let is_activation = cot_in == 6;
-                            let ack_cot = if is_activation { 7u8 } else { 45 | 0x40 };
-                            blocking_send_i(&rt, stream, &seq, &write_queue, k, |s| {
-                                build_response_frame(&data[..n], ack_cot, s)
-                            });
-                            if let Some(ref lc) = log_collector {
-                                lc.try_add(LogEntry::new(
-                                    Direction::Tx,
-                                    FrameLabel::ClockSync,
-                                    if is_activation {
-                                        format!("时钟同步确认 CA={}", ca)
-                                    } else {
-                                        format!("时钟同步 拒收(非激活 COT={}) CA={}", cot_in, ca)
-                                    },
-                                ));
-                            }
-                        } else {
-                            // 畸形短帧:回 unknown-type 拒收(COT=44 + negative),不执行对时。
-                            blocking_send_i(&rt, stream, &seq, &write_queue, k, |s| {
-                                build_response_frame(&data[..n], 44 | 0x40, s)
-                            });
-                        if let Some(ref lc) = log_collector {
-                            lc.try_add(LogEntry::new(
-                                Direction::Tx, FrameLabel::ClockSync,
-                                format!("时钟同步 拒收(帧长 {}<{}) CA={}", data.len(), cs_min_len, ca),
-                            ));
-                            }
-                        }
-                    }
-                    45..=51 | 58..=64 => {
-                        match parse_control_command(asdu_type, &data[..n], layout) {
-                            Some(cmd) => {
-                                let outcome = rt.block_on(process_control_command(
-                                    &data[..n], cause, ca, cmd,
-                                    &stations, &ops_snapshot, &mut select_state,
-                                ));
-                                for cot in outcome.reply_cots.clone() {
-                                    blocking_send_i(&rt, stream, &seq, &write_queue, k,
-                                        |s| build_response_frame(&data[..n], cot, s));
-                                }
-                                if let Some(ref lc) = log_collector {
-                                    for e in outcome.log_entries { lc.try_add(e); }
-                                }
-                                if let Some((tca, pair)) = outcome.spontaneous {
-                                    // 独立任务广播(rt.spawn),不阻塞本线程的 ACK 处理。
-                                    let st = stations.clone();
-                                    let cn = connections.clone();
-                                    let ro = remote_ops.clone();
-                                    let lc2 = log_collector.clone();
-                                    let pt = protocol_timing.clone();
-                                    rt.spawn(async move {
-                                        do_queue_spontaneous(&st, &cn, &ro, &lc2, tca, &[pair], layout, &pt).await;
-                                    });
-                                }
-                            }
-                            None => {
-                                // 已知控制类型但帧长不足:无法安全回显,丢弃并记日志。
-                                if let Some(ref lc) = log_collector {
-                                    lc.try_add(LogEntry::new(
-                                        Direction::Rx, FrameLabel::IFrame(format!("Type{}", asdu_type)),
-                                        format!("Malformed control frame type={} len={} CA={}", asdu_type, data.len(), ca),
-                                    ).with_detail_event("cmdMalformed", serde_json::json!({
-                                        "type": asdu_type, "len": data.len(), "ca": ca,
-                                    })));
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        // 未知 ASDU 类型:回 COT=44(unknown type)+ P/N 否定确认(与异步路径一致)。
-                        if ops_snapshot.answer_commands {
-                            blocking_send_i(&rt, stream, &seq, &write_queue, k, |s| {
-                                build_response_frame(&data[..n], 44 | 0x40, s)
-                            });
-                        }
-                        if let Some(ref lc) = log_collector {
-                            lc.try_add(LogEntry::new(
-                                Direction::Tx, FrameLabel::IFrame(format!("Type{}", asdu_type)),
-                                format!("Unknown ASDU type={} rejected (COT=44 negative) CA={} COT={}", asdu_type, ca, cause),
-                            ).with_detail_event("unknownType", serde_json::json!({
-                                "type": asdu_type, "ca": ca, "cot": cause,
-                            })));
-                        }
-                    }
-                }
-            }
-        }
-        } // end for extract_frames
-        // 让 runtime 任务（总召扫描 / 周期上送 / 突发）排入队列的帧尽快发出，
-        // 不必等到下一次 100ms 读超时。
-        drain_queue(stream, &write_queue, &rt);
-    }
-    // Clean up the connection entry when the client disconnects.
-    rt.block_on(async { connections.write().await.remove(&peer_addr); });
-}
-
-// ---------------------------------------------------------------------------
-// I-Frame Builder
 // ---------------------------------------------------------------------------
 
 fn build_i_frame(
