@@ -506,6 +506,20 @@ pub fn save_params(scada: &Arc<ScadaState>, p: StationParams) -> Result<(), Stri
     if p.norm_divisor != 32768 && p.norm_divisor != 32767 {
         return Err("归一化值换算分母只能是 32768(标准)或 32767".into());
     }
+    if !(0..=255).contains(&p.iec102_record) {
+        return Err("IEC102 记录地址须在 0..=255".into());
+    }
+    if !(0..=2).contains(&p.iec102_link_addr_size) {
+        return Err("IEC102 链路地址宽度只能是 0(自动)/1/2".into());
+    }
+    // 只允许"最老周期"类读命令(104/108/112/116, 无对象区); 地址范围/指定过去周期/
+    // 时间范围类还需要 First/Last 或 From/To 时标, 目前未在站点参数里暴露。
+    if !matches!(p.iec102_read_type, 104 | 108 | 112 | 116) {
+        return Err(format!(
+            "IEC102 召唤读命令类型仅支持 104/108/112/116(最老周期类), 实际 {}",
+            p.iec102_read_type
+        ));
+    }
     err(scada.db.upsert_params(&p))?;
     scada.runtime.reconcile(&p.station_id);
     config_changed(scada);

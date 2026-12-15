@@ -1409,20 +1409,29 @@ async fn link_supervisor(link: Arc<LinkRuntime>, station: Weak<StationRuntime>) 
                     crate::iec102::Ft12Target::Tcp { host: cfg.ip.clone(), port: cfg.port }
                 };
                 // 链路地址:现场电表的 FT1.2 链路地址通常等于表地址(取 common_addr);
-                // 宽度按能否放进 1 字节自动选 1 或 2 字节。
+                // 宽度默认自动(能放进 1 字节就用 1, 否则 2), 可用 iec102_link_addr_size 覆盖。
                 let link_address = cfg.common_addr;
-                let link_addr_size = if link_address <= 0xFF { 1 } else { 2 };
+                let link_addr_size = match params.iec102_link_addr_size {
+                    1 => 1u8,
+                    2 => 2u8,
+                    _ => if link_address <= 0xFF { 1 } else { 2 },
+                };
                 let m = crate::iec102::Iec102Ft12Master::new(crate::iec102::Iec102Ft12Config {
                     target,
                     link_address,
                     link_addr_size,
                     common_address: cfg.common_addr,
                     common_addr_size: 2,
-                    record: iec104sim_core::iec102_std::record::ACCOUNTING_PERIOD,
+                    // 记录地址/读命令类型来自站点参数(默认 1=结算周期起 / 104=最老周期)。
+                    record: params.iec102_record.clamp(0, 255) as u8,
+                    read_type: match params.iec102_read_type { 108 | 112 | 116 => params.iec102_read_type as u8, _ => 104u8 },
+                    range_first: 0,
+                    range_last: 0,
                     poll_interval: std::time::Duration::from_secs(1),
                     timeout: std::time::Duration::from_secs(params.t1.max(1) as u64),
                     max_retries: 3,
                     max_frames: 32,
+                    dfc_backoff: std::time::Duration::from_millis(500),
                 });
                 Box::new(m)
             }
@@ -1769,6 +1778,9 @@ impl StationParams {
             counter_interval: 0,
             clock_sync_interval: 0,
             norm_divisor: 32768,
+            iec102_record: 1,
+            iec102_link_addr_size: 0,
+            iec102_read_type: 104,
         }
     }
 }

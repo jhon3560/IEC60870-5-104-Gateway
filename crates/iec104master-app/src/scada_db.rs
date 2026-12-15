@@ -141,9 +141,22 @@ pub struct StationParams {
     /// 归一化值(NVA)换算分母: 32768(标准, 默认) 或 32767(部分厂商把 0x7FFF 当 +1.0)。
     #[serde(default = "default_norm_divisor")]
     pub norm_divisor: i32,
+    /// IEC102(FT1.2) 召唤用的记录地址: 1=结算周期起(默认)/11..13 积分周期/21..23 日/
+    /// 31..33 月/41..43 年/50..55 单点。
+    #[serde(default = "default_iec102_record")]
+    pub iec102_record: i32,
+    /// IEC102(FT1.2) 链路地址宽度: 0=自动(地址≤255 用 1 字节, 否则 2)/1/2。
+    #[serde(default)]
+    pub iec102_link_addr_size: i32,
+    /// IEC102(FT1.2) 召唤读命令类型: 104=最老周期(默认), 105=最老周期+地址范围,
+    /// 106=指定过去周期, 120..123=时间范围。
+    #[serde(default = "default_iec102_read_type")]
+    pub iec102_read_type: i32,
 }
 
 fn default_norm_divisor() -> i32 { 32768 }
+fn default_iec102_record() -> i32 { 1 }
+fn default_iec102_read_type() -> i32 { 104 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -169,7 +182,7 @@ pub struct SoeRecord {
 // 数据库
 // ---------------------------------------------------------------------------
 
-const SCHEMA_VERSION: i32 = 13;
+const SCHEMA_VERSION: i32 = 14;
 
 /// 探测表是否存在(P1-30: 迁移幂等 —— 表可能因历史崩溃残留缺失,
 /// 相关索引/重建逻辑按存在性跳过,避免 no such table 中断迁移)。
@@ -576,6 +589,34 @@ impl Database {
                 )?;
             }
             tx.execute_batch("PRAGMA user_version = 13;")?;
+            tx.commit()?;
+        }
+        // v13 → v14: station_params 增加 IEC102(FT1.2) 三项配置(记录地址/链路地址宽度/读命令类型)。
+        {
+            let tx = conn.transaction()?;
+            let mut have: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut stmt = tx.prepare("PRAGMA table_info(station_params)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for name in rows.flatten() {
+                have.insert(name);
+            }
+            drop(stmt);
+            if !have.contains("iec102_record") {
+                tx.execute_batch(
+                    "ALTER TABLE station_params ADD COLUMN iec102_record INTEGER NOT NULL DEFAULT 1;",
+                )?;
+            }
+            if !have.contains("iec102_link_addr_size") {
+                tx.execute_batch(
+                    "ALTER TABLE station_params ADD COLUMN iec102_link_addr_size INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+            if !have.contains("iec102_read_type") {
+                tx.execute_batch(
+                    "ALTER TABLE station_params ADD COLUMN iec102_read_type INTEGER NOT NULL DEFAULT 104;",
+                )?;
+            }
+            tx.execute_batch("PRAGMA user_version = 14;")?;
             tx.commit()?;
         }
         Ok(())
@@ -1020,7 +1061,8 @@ impl Database {
         let conn = self.conn.lock()?;
         conn.query_row(
             "SELECT station_id, asdu_addr_len, cot_len, ioa_len, t0, t1, t2, t3, k, w, \
-             gi_ioa, gi_interval, counter_interval, clock_sync_interval, norm_divisor \
+             gi_ioa, gi_interval, counter_interval, clock_sync_interval, norm_divisor, \
+             iec102_record, iec102_link_addr_size, iec102_read_type \
              FROM station_params WHERE station_id=?1",
             params![station_id],
             |row| {
@@ -1040,6 +1082,9 @@ impl Database {
                     counter_interval: row.get(12)?,
                     clock_sync_interval: row.get(13)?,
                     norm_divisor: row.get(14)?,
+                    iec102_record: row.get(15)?,
+                    iec102_link_addr_size: row.get(16)?,
+                    iec102_read_type: row.get(17)?,
                 })
             },
         )
@@ -1053,18 +1098,21 @@ impl Database {
     pub fn upsert_params(&self, p: &StationParams) -> Result<()> {
         self.conn.lock()?.execute(
             "INSERT INTO station_params (station_id, asdu_addr_len, cot_len, ioa_len, t0, t1, t2, \
-             t3, k, w, gi_ioa, gi_interval, counter_interval, clock_sync_interval, norm_divisor) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15) \
+             t3, k, w, gi_ioa, gi_interval, counter_interval, clock_sync_interval, norm_divisor, \
+             iec102_record, iec102_link_addr_size, iec102_read_type) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18) \
              ON CONFLICT(station_id) DO UPDATE SET \
              asdu_addr_len=excluded.asdu_addr_len, cot_len=excluded.cot_len, ioa_len=excluded.ioa_len, \
              t0=excluded.t0, t1=excluded.t1, t2=excluded.t2, t3=excluded.t3, \
              k=excluded.k, w=excluded.w, gi_ioa=excluded.gi_ioa, \
              gi_interval=excluded.gi_interval, counter_interval=excluded.counter_interval, \
-             clock_sync_interval=excluded.clock_sync_interval, norm_divisor=excluded.norm_divisor",
+             clock_sync_interval=excluded.clock_sync_interval, norm_divisor=excluded.norm_divisor, \
+             iec102_record=excluded.iec102_record, iec102_link_addr_size=excluded.iec102_link_addr_size, \
+             iec102_read_type=excluded.iec102_read_type",
             params![
                 p.station_id, p.asdu_addr_len, p.cot_len, p.ioa_len, p.t0, p.t1, p.t2, p.t3,
                 p.k, p.w, p.gi_ioa, p.gi_interval, p.counter_interval, p.clock_sync_interval,
-                p.norm_divisor,
+                p.norm_divisor, p.iec102_record, p.iec102_link_addr_size, p.iec102_read_type,
             ],
         )?;
         Ok(())
@@ -1394,7 +1442,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 13, "重跑迁移后 user_version 应为 13(当前 SCHEMA_VERSION)");
+        assert_eq!(ver, 14, "重跑迁移后 user_version 应为 14(当前 SCHEMA_VERSION)");
         // category 列仍可正常写入/查询。
         let g = db.create_group("g", None).unwrap();
         let s = db.create_station(g.id, "RTU001", "a").unwrap();
@@ -1444,7 +1492,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 13, "重跑迁移后 user_version 应为 13(当前 SCHEMA_VERSION)");
+        assert_eq!(ver, 14, "重跑迁移后 user_version 应为 14(当前 SCHEMA_VERSION)");
         // points 恢复且原 3 个测点数据仍在。
         let pts = db.list_points(&s.station_id).unwrap();
         assert_eq!(pts.len(), 3, "points_new 数据应恢复到 points");
@@ -1471,7 +1519,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 13, "重跑迁移后 user_version 应为 13");
+        assert_eq!(ver, 14, "重跑迁移后 user_version 应为 14");
         // protocol 列可读写,默认 'iec104'。
         let g = db.create_group("g", None).unwrap();
         let s = db.create_station(g.id, "RTU001", "a").unwrap();
@@ -1503,7 +1551,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 13, "重跑迁移后 user_version 应为 13");
+        assert_eq!(ver, 14, "重跑迁移后 user_version 应为 14");
         let g = db.create_group("g", None).unwrap();
         let s = db.create_station(g.id, "RTU001", "a").unwrap();
         let mut p = sample_point(&s.station_id, 1);
@@ -1538,7 +1586,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 13, "重跑迁移后 user_version 应为 13");
+        assert_eq!(ver, 14, "重跑迁移后 user_version 应为 14");
         let g = db.create_group("g", None).unwrap();
         let s = db.create_station(g.id, "RTU001", "a").unwrap();
         let mut l = sample_link(&s.station_id, "L1");

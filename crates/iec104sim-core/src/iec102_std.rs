@@ -392,10 +392,27 @@ pub enum Body {
     },
     /// M_SP_TA_2:单点带 `time b`。
     SinglePoints(Vec<SinglePoint>),
+    /// P_MP_NA_2 (71): 积分计量装置的制造厂/产品规格(6 字节:
+    /// 标准版本 1 字节 + 厂商代码 1 字节 + 产品代码 4 字节小端)。
+    /// 布局来源: 参考实现 gisce/iec870ree(置信度低, 手册未定义)。
+    ProductSpec(ProductSpec),
+    /// M_TI_TA_2 (72): 积分计量装置当前系统时间(1 × `time b`)。
+    SystemTime(TimeB),
     /// 读命令 100..123。
     Read(ReadRequest),
     /// 其他类型/无法解释:原字节保留。
     Raw(Vec<u8>),
+}
+
+/// P_MP_NA_2 的产品规格体(6 字节)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProductSpec {
+    /// 标准版本(部分实现按 month(低4位)+year(高4位)解释, 见参考实现注释)。
+    pub standard: u8,
+    /// 厂商代码。
+    pub manufacturer: u8,
+    /// 产品代码(4 字节小端)。
+    pub product: u32,
 }
 
 /// 一条 102 ASDU。
@@ -513,6 +530,22 @@ pub fn encode(a: &Asdu, p: Params) -> Result<Vec<u8>, String> {
                 return Err(format!("读命令 {} 对象区长度 {}, 期望 {n}", r.type_id, v.len()));
             }
             (if n == 0 { 0u8 } else { 1u8 }, v)
+        }
+        Body::ProductSpec(p) => {
+            if a.type_id != type_id::P_MP_NA_2 {
+                return Err(format!("产品规格必须是类型 71, 实际 {}", a.type_id));
+            }
+            let mut v = Vec::with_capacity(6);
+            v.push(p.standard);
+            v.push(p.manufacturer);
+            v.extend_from_slice(&p.product.to_le_bytes());
+            (1u8, v)
+        }
+        Body::SystemTime(t) => {
+            if a.type_id != type_id::M_TI_TA_2 {
+                return Err(format!("系统时间必须是类型 72, 实际 {}", a.type_id));
+            }
+            (1u8, t.encode().to_vec())
         }
         Body::Raw(data) => (if a.vsq_sq { 0x80 } else { 0 } | (raw_vsq_objects(a) & 0x7F), data.clone()),
     };
@@ -644,6 +677,14 @@ pub fn decode(bytes: &[u8], p: Params) -> Result<Asdu, String> {
             off += 2 + SIZE_TIME_B;
         }
         Body::SinglePoints(pts)
+    } else if type_id == type_id::P_MP_NA_2 && !vsq_sq && data.len() >= 6 {
+        let product = u32::from_le_bytes([data[2], data[3], data[4], data[5]]);
+        Body::ProductSpec(ProductSpec { standard: data[0], manufacturer: data[1], product })
+    } else if type_id == type_id::M_TI_TA_2 && !vsq_sq && data.len() >= SIZE_TIME_B {
+        match TimeB::decode(&data[..SIZE_TIME_B]) {
+            Some(t) => Body::SystemTime(t),
+            None => Body::Raw(data.to_vec()),
+        }
     } else if let Some(expect) = type_id::read_body_len(type_id) {
         if data.len() < expect {
             return Err(format!(
@@ -875,6 +916,75 @@ mod tests {
         assert_eq!((ta.year, ta.month, ta.day, ta.hour, ta.minute), (26, 6, 15, 14, 30));
         let back = ta.to_utc().unwrap();
         assert_eq!(back, utc);
+    }
+
+    #[test]
+    fn product_spec_type71_roundtrip() {
+        let a = Asdu {
+            type_id: type_id::P_MP_NA_2,
+            vsq_sq: false,
+            cause: cause::REQUEST,
+            common_address: 7,
+            record: 0,
+            body: Body::ProductSpec(ProductSpec { standard: 0x12, manufacturer: 0x34, product: 0xDEAD_BEEF }),
+        };
+        let b = encode(&a, p()).unwrap();
+        // 头 6 字节 + 体 6 字节
+        assert_eq!(b.len(), header_size(p()) + 6);
+        let back = decode(&b, p()).unwrap();
+        assert_eq!(back, a);
+    }
+
+    #[test]
+    fn system_time_type72_roundtrip() {
+        let t = TimeB {
+            millisecond: 321,
+            second: 45,
+            time_a: TimeA { minute: 30, hour: 12, day: 15, weekday: 2, month: 12, year: 26, ..Default::default() },
+        };
+        let a = Asdu {
+            type_id: type_id::M_TI_TA_2,
+            vsq_sq: false,
+            cause: cause::REQUEST,
+            common_address: 7,
+            record: 0,
+            body: Body::SystemTime(t),
+        };
+        let b = encode(&a, p()).unwrap();
+        assert_eq!(b.len(), header_size(p()) + SIZE_TIME_B);
+        let back = decode(&b, p()).unwrap();
+        assert_eq!(back, a);
+        match back.body {
+            Body::SystemTime(tb) => {
+                assert_eq!(tb.millisecond, 321);
+                assert_eq!(tb.second, 45);
+                assert_eq!(tb.time_a.hour, 12);
+            }
+            other => panic!("应为 SystemTime, 实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_command_with_range_carries_first_last() {
+        // 地址范围读(105 C_CI_NB_2): 对象区 First, Last(2 字节)
+        let a = Asdu {
+            type_id: type_id::C_CI_NB_2,
+            vsq_sq: false,
+            cause: cause::ACTIVATION,
+            common_address: 1,
+            record: 11,
+            body: Body::Read(ReadRequest { type_id: type_id::C_CI_NB_2, first: 3, last: 9, ..Default::default() }),
+        };
+        let b = encode(&a, p()).unwrap();
+        assert_eq!(b.len(), header_size(p()) + 2);
+        let back = decode(&b, p()).unwrap();
+        match back.body {
+            Body::Read(r) => {
+                assert_eq!((r.first, r.last), (3, 9));
+                assert_eq!(back.record, 11);
+            }
+            other => panic!("应为 Read, 实际 {other:?}"),
+        }
     }
 
     #[test]

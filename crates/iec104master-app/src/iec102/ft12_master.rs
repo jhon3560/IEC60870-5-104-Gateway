@@ -49,6 +49,16 @@ pub struct Iec102Ft12Config {
     pub common_addr_size: u8,
     /// 召唤使用的记录地址(默认 1 = 结算周期起;11..13 积分周期;21..23 日;31..33 月;41..43 年)。
     pub record: u8,
+    /// 召唤用的读命令类型(默认 104 C_CI_NA_2 最老周期)。
+    /// 可选: 105/109/113/117(最老周期+地址范围, 用 range_first/range_last)、
+    /// 106/110/114/118(指定过去周期, 用 range_first/range_last 作 From 地址)、
+    /// 120..123(C_CI_NR_2..NU_2 时间范围, 需另给 from/to)。
+    pub read_type: u8,
+    /// 地址范围读的 First/Last(仅 read_type 为范围类时使用)。
+    pub range_first: u8,
+    pub range_last: u8,
+    /// 表计 DFC=1(忙)时的退避等待, 退避后再发下一请求(默认 500ms)。
+    pub dfc_backoff: Duration,
     /// 2 级数据轮询周期。
     pub poll_interval: Duration,
     /// 单次等待确认/应答的超时。
@@ -68,6 +78,10 @@ impl Default for Iec102Ft12Config {
             common_address: 1,
             common_addr_size: 2,
             record: record::ACCOUNTING_PERIOD,
+            read_type: s102::type_id::C_CI_NA_2,
+            range_first: 0,
+            range_last: 0,
+            dfc_backoff: Duration::from_millis(500),
             poll_interval: Duration::from_secs(1),
             timeout: Duration::from_secs(1),
             max_retries: 3,
@@ -213,6 +227,15 @@ async fn store_asdu(inner: &Arc<Ft12Inner>, asdu: &s102::Asdu) {
             });
             }
         }
+        Body::ProductSpec(p) => {
+            log::debug!(
+                "IEC102-FT12 表计产品规格: 标准版本 {:#04x} 厂商 {} 产品 {}",
+                p.standard, p.manufacturer, p.product
+            );
+        }
+        Body::SystemTime(t) => {
+            log::debug!("IEC102-FT12 表计系统时间: {:?}", t.to_utc());
+        }
         _ => {}
     }
     if items.is_empty() {
@@ -318,7 +341,10 @@ impl ProtocolMaster for Iec102Ft12Master {
 
     fn refresh_all(&self, ca: u16) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>> {
         let inner = self.inner.clone();
-        Box::pin(async move { enqueue_read(&inner, s102::type_id::C_CI_NA_2, ca) })
+        Box::pin(async move {
+            let t = inner.config.read_type;
+            enqueue_read(&inner, t, ca)
+        })
     }
 
     fn refresh_counters(&self, ca: u16) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>> {
@@ -350,7 +376,12 @@ fn enqueue_read(inner: &Arc<Ft12Inner>, read_type: u8, ca: u16) -> Result<(), Ma
         cause: cause::ACTIVATION,
         common_address: ca,
         record: inner.config.record,
-        body: Body::Read(s102::ReadRequest { type_id: read_type, ..Default::default() }),
+        body: Body::Read(s102::ReadRequest {
+            type_id: read_type,
+            first: inner.config.range_first,
+            last: inner.config.range_last,
+            ..Default::default()
+        }),
     };
     let tx = inner.cmd_tx.lock().unwrap().clone();
     match tx {
@@ -580,6 +611,20 @@ enum HandleOutcome {
     None,
 }
 
+/// 从站控制域的 DFC(表计忙): 置位时主站应暂停发请求, 等设备腾出缓冲再继续。
+fn frame_dfc(ctrl: u8) -> bool {
+    ctrl & ft12::CTRL_PRM == 0 && ctrl & ft12::CTRL_DFC != 0
+}
+
+/// 收到 DFC=1 后退避等待(不打断链路, 只是让表计喘口气)。
+async fn backoff_if_dfc(inner: &Arc<Ft12Inner>, ctrl: u8) {
+    if frame_dfc(ctrl) {
+        let d = inner.config.dfc_backoff;
+        log::debug!("IEC102-FT12 对端 DFC=1(表计忙), 退避 {:?}", d);
+        tokio::time::sleep(d).await;
+    }
+}
+
 /// 请求一次 2 级数据并处理应答。返回 false = 链路应重连。
 async fn poll_class2_once(inner: &Arc<Ft12Inner>, s: &mut Session) -> bool {
     let cfg = inner.config.clone();
@@ -597,7 +642,9 @@ async fn poll_class2_once(inner: &Arc<Ft12Inner>, s: &mut Session) -> bool {
             let acd = ctrl & ft12::CTRL_PRM == 0 && ctrl & ft12::CTRL_ACD != 0;
             let mut pending = None;
             let _ = handle_asdu(inner, s.ap, &user, &mut pending).await;
-            if acd {
+            if frame_dfc(ctrl) {
+                backoff_if_dfc(inner, ctrl).await;
+            } else if acd {
                 let _ = poll_class1_once(inner, s).await;
             }
             true
@@ -653,7 +700,10 @@ async fn run_request(inner: &Arc<Ft12Inner>, s: &mut Session, req: &s102::Asdu) 
             Some(Ft12Frame::Variable { ctrl, user, .. }) => {
                 let acd = ctrl & ft12::CTRL_PRM == 0 && ctrl & ft12::CTRL_ACD != 0;
                 let outcome = handle_asdu(inner, s.ap, &user, &mut pending).await;
-                if acd {
+                if frame_dfc(ctrl) {
+                    // 表计忙: 退避后继续(不立刻再发请求), 本轮数据已收下。
+                    backoff_if_dfc(inner, ctrl).await;
+                } else if acd {
                     let _ = poll_class1_once(inner, s).await;
                 }
                 if matches!(outcome, HandleOutcome::Ended) {
@@ -669,6 +719,16 @@ async fn run_request(inner: &Arc<Ft12Inner>, s: &mut Session, req: &s102::Asdu) 
 mod tests {
     use super::*;
     use iec104sim_core::iec102_std::{IntegratedTotal, TimeA};
+
+    #[test]
+    fn dfc_bit_is_recognized_only_on_secondary_frames() {
+        // PRM=0(从站) + bit4=1 → DFC
+        assert!(frame_dfc(ft12::CTRL_DFC | ft12::fc::USER_DATA));
+        // PRM=1(主站) 的 bit4 是 FCV, 不是 DFC
+        assert!(!frame_dfc(ft12::CTRL_PRM | ft12::CTRL_DFC | ft12::fc::USER_DATA));
+        // 无 DFC
+        assert!(!frame_dfc(ft12::fc::NO_USER_DATA));
+    }
 
     #[test]
     fn default_config_is_sane() {
