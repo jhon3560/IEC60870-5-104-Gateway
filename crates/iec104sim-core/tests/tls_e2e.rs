@@ -252,9 +252,8 @@ async fn test_tls_handshake_one_way() {
 // =========================================================================
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_tls_handshake_mtls() {
-    // 2026-12 修订: native-tls 的 TlsAcceptor 无法校验客户端证书,从站对
-    // require_client_cert=true 采取 **fail-fast**(明确报错而不是静默不校验)。
-    // 原用例断言 mTLS 握手成功,与代码决策矛盾且长期失败 → 改为断言 fail-fast。
+    // 双向 TLS(IEC 62351-3): 从站 require_client_cert=true 走 rustls 校验客户端证书。
+    // 1) 带客户端证书的主站 → 握手成功; 2) 不带客户端证书的主站 → 被拒绝。
     let port = free_port();
     let certs = cert_gen::generate();
     let tmp = tempfile::tempdir().unwrap();
@@ -265,26 +264,79 @@ async fn test_tls_handshake_mtls() {
         port,
         tls: SlaveTlsConfig {
             enabled: true,
-            cert_file: String::new(),
-            key_file: String::new(),
+            cert_file: paths.server_cert.to_str().unwrap().to_string(),
+            key_file: paths.server_key.to_str().unwrap().to_string(),
             ca_file: paths.ca_cert.to_str().unwrap().to_string(),
             require_client_cert: true,
-            pkcs12_file: paths.server_pkcs12.to_str().unwrap().to_string(),
-            pkcs12_password: cert_gen::PKCS12_PASS.to_string(),
+            pkcs12_file: String::new(),
+            pkcs12_password: String::new(),
         },
         ..Default::default()
     };
     let mut slave = SlaveServer::new(transport);
     slave.add_station(Station::with_default_points(1, "mTLS Test", 2)).await.unwrap();
-    let err = slave
-        .start()
-        .await
-        .expect_err("require_client_cert=true 应 fail-fast 报错");
-    let msg = format!("{err}");
-    assert!(
-        msg.contains("require_client_cert"),
-        "应说明 require_client_cert 不可用, 实际: {msg}"
-    );
+    slave.start().await.unwrap();
+    sleep(Duration::from_millis(300)).await;
+
+    // 1) 带客户端证书(PEM 身份)的主站:握手成功
+    let mut master = MasterConnection::new(MasterConfig {
+        target_address: "127.0.0.1".to_string(),
+        port,
+        common_address: 1,
+        tls: TlsConfig {
+            enabled: true,
+            ca_file: paths.ca_cert.to_str().unwrap().to_string(),
+            cert_file: paths.client_cert.to_str().unwrap().to_string(),
+            key_file: paths.client_key.to_str().unwrap().to_string(),
+            pkcs12_file: String::new(),
+            pkcs12_password: String::new(),
+            accept_invalid_certs: false,
+            accept_invalid_hostnames: false,
+            version: iec104sim_core::master::TlsVersionPolicy::default(),
+        },
+        ..Default::default()
+    });
+    let r = master.connect().await;
+    assert!(r.is_ok(), "带客户端证书的 mTLS 连接应成功: {:?}", r.err());
+    sleep(Duration::from_millis(300)).await;
+    master.disconnect().await.unwrap();
+
+    // 2) 不带客户端证书的主站:必须被拒绝(握手失败)
+    let mut bad = MasterConnection::new(MasterConfig {
+        target_address: "127.0.0.1".to_string(),
+        port,
+        common_address: 1,
+        tls: TlsConfig {
+            enabled: true,
+            ca_file: paths.ca_cert.to_str().unwrap().to_string(),
+            cert_file: String::new(),
+            key_file: String::new(),
+            pkcs12_file: String::new(),
+            pkcs12_password: String::new(),
+            accept_invalid_certs: false,
+            accept_invalid_hostnames: false,
+            version: iec104sim_core::master::TlsVersionPolicy::default(),
+        },
+        ..Default::default()
+    });
+    let bad_r = bad.connect().await;
+    // TLS 1.3 下客户端握手可能先"成功", 服务端的拒绝(证书校验失败)alert 稍后才到;
+    // 所以判定"被拒"允许三种表现: connect 直接失败 / 状态掉出 Connected / 总召收不到数据。
+    let mut rejected = bad_r.is_err();
+    if !rejected {
+        sleep(Duration::from_millis(600)).await;
+        rejected = !matches!(bad.state(), iec104sim_core::master::MasterState::Connected);
+    }
+    if !rejected {
+        let _ = bad.send_interrogation(1).await;
+        sleep(Duration::from_millis(800)).await;
+        let data = bad.received_data.read().await;
+        rejected = data.ca_map(1).map(|m| m.len() == 0).unwrap_or(true);
+    }
+    assert!(rejected, "无客户端证书的主站必须被拒绝");
+    let _ = bad.disconnect().await;
+
+    let _ = slave.stop().await;
 }
 
 // =========================================================================
@@ -423,8 +475,7 @@ async fn test_tls_full_protocol() {
 // =========================================================================
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_tls_mtls_full_protocol() {
-    // 2026-12 修订: 同 test_tls_handshake_mtls —— mTLS 在 native-tls 下不生效,
-    // 从站 fail-fast;本用例改为断言该行为(原用例长期失败)。
+    // 双向 TLS 下的完整 104 流程(GI + 变位 + 遥控)。
     let port = free_port();
     let certs = cert_gen::generate();
     let tmp = tempfile::tempdir().unwrap();
@@ -435,12 +486,12 @@ async fn test_tls_mtls_full_protocol() {
         port,
         tls: SlaveTlsConfig {
             enabled: true,
-            cert_file: String::new(),
-            key_file: String::new(),
+            cert_file: paths.server_cert.to_str().unwrap().to_string(),
+            key_file: paths.server_key.to_str().unwrap().to_string(),
             ca_file: paths.ca_cert.to_str().unwrap().to_string(),
             require_client_cert: true,
-            pkcs12_file: paths.server_pkcs12.to_str().unwrap().to_string(),
-            pkcs12_password: cert_gen::PKCS12_PASS.to_string(),
+            pkcs12_file: String::new(),
+            pkcs12_password: String::new(),
         },
         ..Default::default()
     };
@@ -449,11 +500,39 @@ async fn test_tls_mtls_full_protocol() {
     station.batch_add_points(100, 1, AsduTypeId::MSpNa1, "SP").unwrap();
     station.batch_add_points(200, 1, AsduTypeId::MMeNc1, "FL").unwrap();
     slave.add_station(station).await.unwrap();
-    let err = slave
-        .start()
-        .await
-        .expect_err("require_client_cert=true 应 fail-fast 报错");
-    assert!(format!("{err}").contains("require_client_cert"), "实际: {err}");
+    slave
+        .set_remote_ops(RemoteOperationConfig {
+            auto_map_commands: true,
+            ..Default::default()
+        })
+        .await;
+    slave.start().await.unwrap();
+    sleep(Duration::from_millis(400)).await;
+
+    let mut master = MasterConnection::new(MasterConfig {
+        target_address: "127.0.0.1".to_string(),
+        port,
+        common_address: 1,
+        tls: TlsConfig {
+            enabled: true,
+            ca_file: paths.ca_cert.to_str().unwrap().to_string(),
+            cert_file: paths.client_cert.to_str().unwrap().to_string(),
+            key_file: paths.client_key.to_str().unwrap().to_string(),
+            pkcs12_file: String::new(),
+            pkcs12_password: String::new(),
+            accept_invalid_certs: false,
+            accept_invalid_hostnames: false,
+            version: iec104sim_core::master::TlsVersionPolicy::default(),
+        },
+        ..Default::default()
+    });
+    master.connect().await.unwrap();
+    sleep(Duration::from_millis(500)).await;
+
+    run_protocol_checks(&slave, &master).await;
+
+    master.disconnect().await.unwrap();
+    let _ = slave.stop().await;
 }
 
 // =========================================================================

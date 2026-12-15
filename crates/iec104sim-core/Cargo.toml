@@ -14,6 +14,12 @@ log = "0.4"
 rand = "0.8"
 native-tls = "0.2"
 tokio-native-tls = "0.3.1"
+# 双向 TLS(mTLS, IEC 62351-3): 从站校验客户端证书。native-tls 的 acceptor 不暴露
+# 客户端证书校验 API(旧实现只能 fail-fast), 因此这条路径用 rustls。
+# 版本与 Cargo.lock 中已有的一致(hyper-rustls 带入), 不引入新版本。
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = "0.26"
+rustls-pemfile = "2"
 rsa = { version = "0.9", default-features = false, features = ["std", "pem"] }
 
 [dev-dependencies]

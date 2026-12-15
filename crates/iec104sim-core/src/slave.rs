@@ -251,6 +251,83 @@ impl Default for RemoteOperationConfig {
 enum AsyncStream {
     Plain(tokio::net::TcpStream),
     Tls(tokio_native_tls::TlsStream<tokio::net::TcpStream>),
+    /// mTLS(客户端证书校验)走 rustls(IEC 62351-3)。
+    Rustls(tokio_rustls::server::TlsStream<tokio::net::TcpStream>),
+}
+
+/// 从站 TLS 接受器:普通 TLS 用 native-tls(沿用既有路径),
+/// `require_client_cert=true` 时用 rustls 校验客户端证书。
+enum SlaveTlsAcceptor {
+    Native(tokio_native_tls::TlsAcceptor),
+    Rustls(tokio_rustls::TlsAcceptor),
+}
+
+/// 用 rustls 构建 mTLS 接受器:服务端证书/私钥 + 校验客户端证书的 CA。
+/// 仅支持 PEM(cert_file/key_file/ca_file);PKCS12 请走非 mTLS 的 native-tls 路径。
+fn build_rustls_mtls_acceptor(cfg: &SlaveTlsConfig) -> Result<tokio_rustls::TlsAcceptor, SlaveError> {
+    use std::io::BufReader;
+    if !cfg.pkcs12_file.is_empty() {
+        return Err(SlaveError::TlsError(
+            "require_client_cert(双向 TLS)只支持 PEM 证书/私钥, 请填写 cert_file/key_file/ca_file".into(),
+        ));
+    }
+    if cfg.ca_file.trim().is_empty() {
+        return Err(SlaveError::TlsError(
+            "require_client_cert(双向 TLS)必须配置 ca_file(用于校验客户端证书的 CA)".into(),
+        ));
+    }
+    let load_certs = |path: &str| -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, SlaveError> {
+        let p = crate::tls_key::sanitize_fs_path(path);
+        let data = std::fs::read(&p)
+            .map_err(|e| SlaveError::TlsError(format!("读取证书 {p}: {e}")))?;
+        let mut rd = BufReader::new(&data[..]);
+        let certs: Vec<_> = rustls_pemfile::certs(&mut rd)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SlaveError::TlsError(format!("解析证书 {p}: {e}")))?;
+        if certs.is_empty() {
+            return Err(SlaveError::TlsError(format!("证书文件 {p} 里没有 PEM 证书")));
+        }
+        Ok(certs)
+    };
+    let certs = load_certs(&cfg.cert_file)?;
+    let ca_path = crate::tls_key::sanitize_fs_path(&cfg.ca_file);
+    let ca_data = std::fs::read(&ca_path)
+        .map_err(|e| SlaveError::TlsError(format!("读取 CA {ca_path}: {e}")))?;
+    let mut ca_rd = BufReader::new(&ca_data[..]);
+    let mut roots = rustls::RootCertStore::empty();
+    let mut added = 0usize;
+    for c in rustls_pemfile::certs(&mut ca_rd) {
+        let c = c.map_err(|e| SlaveError::TlsError(format!("解析 CA {ca_path}: {e}")))?;
+        roots
+            .add(c)
+            .map_err(|e| SlaveError::TlsError(format!("加载 CA {ca_path}: {e}")))?;
+        added += 1;
+    }
+    if added == 0 {
+        return Err(SlaveError::TlsError(format!("CA 文件 {ca_path} 里没有 PEM 证书")));
+    }
+    let key_path = crate::tls_key::sanitize_fs_path(&cfg.key_file);
+    let key_data = std::fs::read(&key_path)
+        .map_err(|e| SlaveError::TlsError(format!("读取私钥 {key_path}: {e}")))?;
+    let mut key_rd = BufReader::new(&key_data[..]);
+    let key = rustls_pemfile::private_key(&mut key_rd)
+        .map_err(|e| SlaveError::TlsError(format!("解析私钥 {key_path}: {e}")))?
+        .ok_or_else(|| SlaveError::TlsError(format!("私钥文件 {key_path} 里没有 PEM 私钥")))?;
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        provider.clone(),
+    )
+    .build()
+    .map_err(|e| SlaveError::TlsError(format!("构建客户端证书校验器: {e}")))?;
+    let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| SlaveError::TlsError(format!("TLS 版本配置: {e}")))?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(certs, key)
+        .map_err(|e| SlaveError::TlsError(format!("加载服务端身份: {e}")))?;
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg)))
 }
 
 impl tokio::io::AsyncRead for AsyncStream {
@@ -262,6 +339,7 @@ impl tokio::io::AsyncRead for AsyncStream {
         match self.get_mut() {
             AsyncStream::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             AsyncStream::Tls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            AsyncStream::Rustls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -275,6 +353,7 @@ impl tokio::io::AsyncWrite for AsyncStream {
         match self.get_mut() {
             AsyncStream::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             AsyncStream::Tls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            AsyncStream::Rustls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
         }
     }
     fn poll_flush(
@@ -284,6 +363,7 @@ impl tokio::io::AsyncWrite for AsyncStream {
         match self.get_mut() {
             AsyncStream::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
             AsyncStream::Tls(s) => std::pin::Pin::new(s).poll_flush(cx),
+            AsyncStream::Rustls(s) => std::pin::Pin::new(s).poll_flush(cx),
         }
     }
     fn poll_shutdown(
@@ -293,6 +373,7 @@ impl tokio::io::AsyncWrite for AsyncStream {
         match self.get_mut() {
             AsyncStream::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             AsyncStream::Tls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            AsyncStream::Rustls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -1275,39 +1356,41 @@ impl SlaveServer {
             .await
             .map_err(|e| classify_bind_error(&addr_str, &e))?;
 
-        let tls_acceptor: Option<Arc<tokio_native_tls::TlsAcceptor>> = if self.transport.tls.enabled {
+        let tls_acceptor: Option<Arc<SlaveTlsAcceptor>> = if self.transport.tls.enabled {
             let cfg = &self.transport.tls;
-            let identity = if !cfg.pkcs12_file.is_empty() {
-                // 剥掉 Windows「复制为路径」带来的包裹引号/空白(否则 os error 123)。
-                let p12_path = crate::tls_key::sanitize_fs_path(&cfg.pkcs12_file);
-                let p12 = std::fs::read(p12_path)
-                    .map_err(|e| SlaveError::TlsError(format!("读取 PKCS12 {}: {}", p12_path, e)))?;
-                native_tls::Identity::from_pkcs12(&p12, &cfg.pkcs12_password)
-                    .map_err(|e| SlaveError::TlsError(format!("加载 PKCS12 身份: {}", e)))?
+            if cfg.require_client_cert {
+                // 双向 TLS(IEC 62351-3): rustls 校验客户端证书(native-tls 无此 API)。
+                let acc = build_rustls_mtls_acceptor(cfg)?;
+                Some(Arc::new(SlaveTlsAcceptor::Rustls(acc)))
             } else {
-                let cert_path = crate::tls_key::sanitize_fs_path(&cfg.cert_file);
-                let cert = std::fs::read(cert_path)
-                    .map_err(|e| SlaveError::TlsError(format!("读取证书 {}: {}", cert_path, e)))?;
-                // PKCS#1 → PKCS#8 自动转换,详见 master.rs 同段注释。
-                let key = crate::tls_key::load_key_as_pkcs8_pem(&cfg.key_file)
-                    .map_err(SlaveError::TlsError)?;
-                native_tls::Identity::from_pkcs8(&cert, &key)
-                    .map_err(|e| SlaveError::TlsError(format!("加载身份: {}", e)))?
-            };
-            // H4: require_client_cert 在 native-tls 下无法实现(acceptor 不暴露
-            // 客户端证书校验 API)。fail-fast: 明确报错而非静默不校验
-            // (此前"以为有认证实则没有"更危险)。真正 mTLS 需 openssl 集成(后续项)。
-            if self.transport.tls.require_client_cert {
-                return Err(SlaveError::TlsError(
-                    "require_client_cert 在当前 TLS 实现(native-tls)下不可用: \
-                     客户端证书校验未生效。请关闭该开关,或使用 CA 双向认证外的方案".into(),
-                ));
+                // 单向 TLS:沿用 native-tls(支持 PKCS12 身份)。
+                let identity = if !cfg.pkcs12_file.is_empty() {
+                    // 剥掉 Windows「复制为路径」带来的包裹引号/空白(否则 os error 123)。
+                    let p12_path = crate::tls_key::sanitize_fs_path(&cfg.pkcs12_file);
+                    let p12 = std::fs::read(p12_path)
+                        .map_err(|e| SlaveError::TlsError(format!("读取 PKCS12 {}: {}", p12_path, e)))?;
+                    native_tls::Identity::from_pkcs12(&p12, &cfg.pkcs12_password)
+                        .map_err(|e| SlaveError::TlsError(format!("加载 PKCS12 身份: {}", e)))?
+                } else {
+                    let cert_path = crate::tls_key::sanitize_fs_path(&cfg.cert_file);
+                    let cert = std::fs::read(cert_path)
+                        .map_err(|e| SlaveError::TlsError(format!("读取证书 {}: {}", cert_path, e)))?;
+                    // PKCS#1 → PKCS#8 自动转换,详见 master.rs 同段注释。
+                    let key = crate::tls_key::load_key_as_pkcs8_pem(&cfg.key_file)
+                        .map_err(SlaveError::TlsError)?;
+                    native_tls::Identity::from_pkcs8(&cert, &key)
+                        .map_err(|e| SlaveError::TlsError(format!("加载身份: {}", e)))?
+                };
+                let mut builder = native_tls::TlsAcceptor::builder(identity);
+                builder.min_protocol_version(Some(native_tls::Protocol::Tlsv12));
+                let native = builder
+                    .build()
+                    .map_err(|e| SlaveError::TlsError(format!("创建接受器: {}", e)))?;
+                // 包成 async 接受器: TLS 握手/读写都在 tokio 任务里完成(N6)。
+                Some(Arc::new(SlaveTlsAcceptor::Native(
+                    tokio_native_tls::TlsAcceptor::from(native),
+                )))
             }
-            let mut builder = native_tls::TlsAcceptor::builder(identity);
-            builder.min_protocol_version(Some(native_tls::Protocol::Tlsv12));
-            let native = builder.build().map_err(|e| SlaveError::TlsError(format!("创建接受器: {}", e)))?;
-            // 包成 async 接受器: TLS 握手/读写都在 tokio 任务里完成(N6)。
-            Some(Arc::new(tokio_native_tls::TlsAcceptor::from(native)))
         } else { None };
 
         // 每次启动重建停止标志与通知句柄:上一轮的任务(写任务 5ms 轮询、TLS 阻塞
@@ -1470,47 +1553,65 @@ impl SlaveServer {
                         // native-tls(accept/read/write 全阻塞),阻塞线程必须自己读 ACK,
                         // 没法做 k 窗口等待;改用 tokio-native-tls 后 TLS 与明文走同一套
                         // 读循环 + 写任务,序号/k 窗口/t2 语义完全一致。
-                        let stream: AsyncStream = match tls_acceptor {
-                            Some(ref acc) => {
-                                match tokio::time::timeout(
-                                    std::time::Duration::from_secs(10),
-                                    acc.accept(stream),
-                                )
-                                .await
-                                {
-                                    Ok(Ok(tls)) => {
-                                        if let Some(ref lc) = log_collector {
-                                            lc.try_add(LogEntry::new(
-                                                Direction::Rx,
-                                                FrameLabel::ConnectionEvent,
-                                                format!("TLS 握手成功: {}", peer_str),
-                                            ));
-                                        }
-                                        AsyncStream::Tls(tls)
+                        // 接受连接:裸 TCP 或 TLS(单向 native-tls / 双向 rustls mTLS)。
+                        let handshake = async {
+                            match tls_acceptor.as_deref() {
+                                Some(SlaveTlsAcceptor::Native(a)) => a
+                                    .accept(stream)
+                                    .await
+                                    .map(AsyncStream::Tls)
+                                    .map_err(|e| e.to_string()),
+                                Some(SlaveTlsAcceptor::Rustls(a)) => a
+                                    .accept(stream)
+                                    .await
+                                    .map(AsyncStream::Rustls)
+                                    .map_err(|e| e.to_string()),
+                                None => Ok(AsyncStream::Plain(stream)),
+                            }
+                        };
+                        let stream: AsyncStream = if tls_acceptor.is_some() {
+                            match tokio::time::timeout(
+                                std::time::Duration::from_secs(10),
+                                handshake,
+                            )
+                            .await
+                            {
+                                Ok(Ok(s)) => {
+                                    if let Some(ref lc) = log_collector {
+                                        lc.try_add(LogEntry::new(
+                                            Direction::Rx,
+                                            FrameLabel::ConnectionEvent,
+                                            format!("TLS 握手成功: {}", peer_str),
+                                        ));
                                     }
-                                    Ok(Err(e)) => {
-                                        if let Some(ref lc) = log_collector {
-                                            lc.try_add(LogEntry::new(
-                                                Direction::Rx,
-                                                FrameLabel::ConnectionEvent,
-                                                format!("TLS 握手失败: {} - {}", peer_str, e),
-                                            ));
-                                        }
-                                        continue;
+                                    s
+                                }
+                                Ok(Err(e)) => {
+                                    if let Some(ref lc) = log_collector {
+                                        lc.try_add(LogEntry::new(
+                                            Direction::Rx,
+                                            FrameLabel::ConnectionEvent,
+                                            format!("TLS 握手失败: {} - {}", peer_str, e),
+                                        ));
                                     }
-                                    Err(_) => {
-                                        if let Some(ref lc) = log_collector {
-                                            lc.try_add(LogEntry::new(
-                                                Direction::Rx,
-                                                FrameLabel::ConnectionEvent,
-                                                format!("TLS 握手超时(10s): {}", peer_str),
-                                            ));
-                                        }
-                                        continue;
+                                    continue;
+                                }
+                                Err(_) => {
+                                    if let Some(ref lc) = log_collector {
+                                        lc.try_add(LogEntry::new(
+                                            Direction::Rx,
+                                            FrameLabel::ConnectionEvent,
+                                            format!("TLS 握手超时(10s): {}", peer_str),
+                                        ));
                                     }
+                                    continue;
                                 }
                             }
-                            None => AsyncStream::Plain(stream),
+                        } else {
+                            match handshake.await {
+                                Ok(s) => s,
+                                Err(_) => continue,
+                            }
                         };
                         // 明文 / TLS 统一:拆成读半 + 写半,走同一套读循环与写任务。
                         let (rh, wh) = tokio::io::split(stream);
