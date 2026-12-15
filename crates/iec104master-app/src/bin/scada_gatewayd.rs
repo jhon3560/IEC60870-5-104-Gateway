@@ -426,47 +426,47 @@ fn router(scada: AppState, token: String, auth: Arc<AuthManager>, require_pwd_ch
             ok(serde_json::json!({ "ok": true, "service": "scada-gatewayd", "version": env!("CARGO_PKG_VERSION") }))
         }))
         // 单位树
-        .route("/tree", get(|State(s): State<AppState>| async move { result(svc::get_tree(&s)) }))
-        .route("/groups", post(|State(s): State<AppState>, Json(a): Json<svc::GroupArgs>| async move { result(svc::create_group(&s, a)) }))
-        .route("/groups/{id}/rename", post(|State(s): State<AppState>, Path(id): Path<i64>, Json(a): Json<svc::GroupArgs>| async move { result(svc::rename_group(&s, id, a.name)) }))
-        .route("/groups/{id}/move", post(|State(s): State<AppState>, Path(id): Path<i64>, Json(a): Json<svc::GroupArgs>| async move { result(svc::move_group(&s, id, a.parent_id)) }))
-        .route("/groups/{id}", axum::routing::delete(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(svc::delete_group(&s, id)) }))
+        .route("/tree", get(|State(s): State<AppState>| async move { result(spawn_blocking_result(move || svc::get_tree(&s)).await) }))
+        .route("/groups", post(|State(s): State<AppState>, Json(a): Json<svc::GroupArgs>| async move { result(spawn_blocking_result(move || svc::create_group(&s, a)).await) }))
+        .route("/groups/{id}/rename", post(|State(s): State<AppState>, Path(id): Path<i64>, Json(a): Json<svc::GroupArgs>| async move { result(spawn_blocking_result(move || svc::rename_group(&s, id, a.name)).await) }))
+        .route("/groups/{id}/move", post(|State(s): State<AppState>, Path(id): Path<i64>, Json(a): Json<svc::GroupArgs>| async move { result(spawn_blocking_result(move || svc::move_group(&s, id, a.parent_id)).await) }))
+        .route("/groups/{id}", axum::routing::delete(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(spawn_blocking_result(move || svc::delete_group(&s, id)).await) }))
         // 子站
-        .route("/stations", post(|State(s): State<AppState>, Json(a): Json<svc::StationArgs>| async move { result(svc::create_station(&s, a)) }))
-        .route("/stations/{id}", post(|State(s): State<AppState>, Path(id): Path<i64>, Json(a): Json<svc::StationArgs>| async move { result(svc::update_station(&s, id, a.name, a.group_id)) }))
-        .route("/stations/{id}/start", post(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(svc::set_station_enabled_by_id(&s, id, true)) }))
-        .route("/stations/{id}/stop", post(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(svc::set_station_enabled_by_id(&s, id, false)) }))
-        .route("/stations/{id}", axum::routing::delete(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(svc::delete_station(&s, id)) }))
+        .route("/stations", post(|State(s): State<AppState>, Json(a): Json<svc::StationArgs>| async move { result(spawn_blocking_result(move || svc::create_station(&s, a)).await) }))
+        .route("/stations/{id}", post(|State(s): State<AppState>, Path(id): Path<i64>, Json(a): Json<svc::StationArgs>| async move { result(spawn_blocking_result(move || svc::update_station(&s, id, a.name, a.group_id)).await) }))
+        .route("/stations/{id}/start", post(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(spawn_blocking_result(move || svc::set_station_enabled_by_id(&s, id, true)).await) }))
+        .route("/stations/{id}/stop", post(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(spawn_blocking_result(move || svc::set_station_enabled_by_id(&s, id, false)).await) }))
+        .route("/stations/{id}", axum::routing::delete(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(spawn_blocking_result(move || svc::delete_station(&s, id)).await) }))
         .route("/stations/enable", post(|State(s): State<AppState>, Json(a): Json<serde_json::Value>| async move {
-            let sid = a.get("stationId").and_then(|v| v.as_str()).unwrap_or("");
+            let sid = a.get("stationId").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let enabled = a.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-            result(svc::set_station_enabled(&s, sid, enabled))
+            result(spawn_blocking_result(move || svc::set_station_enabled(&s, &sid, enabled)).await)
         }))
         // 链路
-        .route("/stations/{sid}/links", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::list_links(&s, &sid)) }))
-        .route("/links", post(|State(s): State<AppState>, Json(a): Json<svc::LinkArgs>| async move { result(svc::create_link(&s, a)) }))
-        .route("/links/{id}", post(|State(s): State<AppState>, Path(id): Path<i64>, Json(a): Json<svc::LinkArgs>| async move { result(svc::update_link(&s, a, id)) }))
-        .route("/links/{id}/start", post(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(svc::set_link_enabled(&s, id, true)) }))
-        .route("/links/{id}/stop", post(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(svc::set_link_enabled(&s, id, false)) }))
-        .route("/links/{id}", axum::routing::delete(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(svc::delete_link(&s, id)) }))
+        .route("/stations/{sid}/links", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(spawn_blocking_result(move || svc::list_links(&s, &sid)).await) }))
+        .route("/links", post(|State(s): State<AppState>, Json(a): Json<svc::LinkArgs>| async move { result(spawn_blocking_result(move || svc::create_link(&s, a)).await) }))
+        .route("/links/{id}", post(|State(s): State<AppState>, Path(id): Path<i64>, Json(a): Json<svc::LinkArgs>| async move { result(spawn_blocking_result(move || svc::update_link(&s, a, id)).await) }))
+        .route("/links/{id}/start", post(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(spawn_blocking_result(move || svc::set_link_enabled(&s, id, true)).await) }))
+        .route("/links/{id}/stop", post(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(spawn_blocking_result(move || svc::set_link_enabled(&s, id, false)).await) }))
+        .route("/links/{id}", axum::routing::delete(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(spawn_blocking_result(move || svc::delete_link(&s, id)).await) }))
         // 测点
-        .route("/stations/{sid}/points", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::list_points(&s, &sid)) }))
+        .route("/stations/{sid}/points", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(spawn_blocking_result(move || svc::list_points(&s, &sid)).await) }))
         .route("/stations/{sid}/points", axum::routing::delete(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(spawn_blocking_result(move || svc::delete_station_points(&s, &sid)).await) }))
-        .route("/stations/{sid}/points/csv", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::export_points_csv(&s, &sid)) }))
+        .route("/stations/{sid}/points/csv", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(spawn_blocking_result(move || svc::export_points_csv(&s, &sid)).await) }))
         .route("/stations/{sid}/points/csv", post(|State(s): State<AppState>, Path(sid): Path<String>, Query(q): Query<ImportModeQuery>, body: String| async move { result(spawn_blocking_result(move || svc::import_points_csv(&s, &sid, &body, q.replace())).await) }))
         .route("/points/csv/template", get(|| async move { ok(svc::points_csv_template()) }))
-        .route("/points", post(|State(s): State<AppState>, Json(a): Json<svc::PointArgs>| async move { result(svc::create_point(&s, a)) }))
-        .route("/points/{id}", post(|State(s): State<AppState>, Path(id): Path<i64>, Json(a): Json<svc::PointArgs>| async move { result(svc::update_point(&s, a, id)) }))
-        .route("/points/{id}", axum::routing::delete(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(svc::delete_point(&s, id)) }))
+        .route("/points", post(|State(s): State<AppState>, Json(a): Json<svc::PointArgs>| async move { result(spawn_blocking_result(move || svc::create_point(&s, a)).await) }))
+        .route("/points/{id}", post(|State(s): State<AppState>, Path(id): Path<i64>, Json(a): Json<svc::PointArgs>| async move { result(spawn_blocking_result(move || svc::update_point(&s, a, id)).await) }))
+        .route("/points/{id}", axum::routing::delete(|State(s): State<AppState>, Path(id): Path<i64>| async move { result(spawn_blocking_result(move || svc::delete_point(&s, id)).await) }))
         .route("/points/bulk", post(|State(s): State<AppState>, Json(a): Json<Vec<svc::PointArgs>>| async move { result(spawn_blocking_result(move || svc::bulk_create_points(&s, a)).await) }))
         // 离线报文解析(服务端复用 iec104sim-core::decode)。
-        .route("/tools/parse-frame", post(|Json(b): Json<ParseFrameReq>| async move { result(svc::parse_frame_hex(&b.hex)) }))
+        .route("/tools/parse-frame", post(|Json(b): Json<ParseFrameReq>| async move { result(spawn_blocking_result(move || svc::parse_frame_hex(&b.hex)).await) }))
         // 参数
-        .route("/stations/{sid}/params", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::get_params(&s, &sid)) }))
-        .route("/params", post(|State(s): State<AppState>, Json(p): Json<iec104master_app_lib::scada_db::StationParams>| async move { result(svc::save_params(&s, p)) }))
+        .route("/stations/{sid}/params", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(spawn_blocking_result(move || svc::get_params(&s, &sid)).await) }))
+        .route("/params", post(|State(s): State<AppState>, Json(p): Json<iec104master_app_lib::scada_db::StationParams>| async move { result(spawn_blocking_result(move || svc::save_params(&s, p)).await) }))
         // SOE
         .route("/trend", get(|State(s): State<AppState>, Query(q): Query<iec104master_app_lib::scada_service::TrendQuery>| async move { result(spawn_blocking_result(move || svc::trend_query(&s, q)).await) }))
-        .route("/soe", get(|State(s): State<AppState>, Query(q): Query<SoeQuery>| async move { result(svc::query_soe(&s, q.station_id.as_deref(), q.before_id, q.limit)) }))
+        .route("/soe", get(|State(s): State<AppState>, Query(q): Query<SoeQuery>| async move { result(spawn_blocking_result(move || svc::query_soe(&s, q.station_id.as_deref(), q.before_id, q.limit)).await) }))
         // 运行时状态
         .route("/status", get(|State(s): State<AppState>, Query(q): Query<LocalQuery>| async move {
             let local = q.local.as_deref().is_some_and(|v| v == "1" || v == "true");
@@ -477,9 +477,9 @@ fn router(scada: AppState, token: String, auth: Arc<AuthManager>, require_pwd_ch
                 Err(e) => fail(e),
             }
         }))
-        .route("/stations/{sid}/detail", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::station_detail(&s, &sid)) }))
-        .route("/stations/{sid}/links/status", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::list_link_status(&s, &sid)) }))
-        .route("/stations/{sid}/links/{lid}/logs", get(|State(s): State<AppState>, Path((sid, lid)): Path<(String, String)>| async move { result(svc::link_logs(&s, &sid, &lid)) }))
+        .route("/stations/{sid}/detail", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(spawn_blocking_result(move || svc::station_detail(&s, &sid)).await) }))
+        .route("/stations/{sid}/links/status", get(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(spawn_blocking_result(move || svc::list_link_status(&s, &sid)).await) }))
+        .route("/stations/{sid}/links/{lid}/logs", get(|State(s): State<AppState>, Path((sid, lid)): Path<(String, String)>| async move { result(spawn_blocking_result(move || svc::link_logs(&s, &sid, &lid)).await) }))
         // 运行控制
         .route("/stations/{sid}/gi", post(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::send_gi(&s, &sid).await) }))
         .route("/stations/{sid}/clock", post(|State(s): State<AppState>, Path(sid): Path<String>| async move { result(svc::send_clock_sync(&s, &sid).await) }))
@@ -487,18 +487,18 @@ fn router(scada: AppState, token: String, auth: Arc<AuthManager>, require_pwd_ch
         .route("/control", post(|State(s): State<AppState>, Json(a): Json<svc::ControlArgs>| async move { result(svc::send_control(&s, a).await) }))
         // InfluxDB
         .route("/influx/config", get(|State(s): State<AppState>| async move { ok(svc::get_influx_config(&s)) }))
-        .route("/influx/config", post(|State(s): State<AppState>, Json(c): Json<iec104master_app_lib::scada_influx::InfluxConfig>| async move { result(svc::save_influx_config(&s, c)) }))
+        .route("/influx/config", post(|State(s): State<AppState>, Json(c): Json<iec104master_app_lib::scada_influx::InfluxConfig>| async move { result(spawn_blocking_result(move || svc::save_influx_config(&s, c)).await) }))
         .route("/influx/stats", get(|State(s): State<AppState>| async move { ok(svc::get_influx_stats(&s)) }))
-        .route("/influx/test", post(|Json(c): Json<iec104master_app_lib::scada_influx::InfluxConfig>| async move { result(svc::test_influx(c)) }))
+        .route("/influx/test", post(|Json(c): Json<iec104master_app_lib::scada_influx::InfluxConfig>| async move { result(spawn_blocking_result(move || svc::test_influx(c)).await) }))
         // MQTT
         .route("/mqtt/config", get(|State(s): State<AppState>| async move { ok(svc::get_mqtt_config(&s)) }))
-        .route("/mqtt/config", post(|State(s): State<AppState>, Json(c): Json<iec104master_app_lib::scada_mqtt::MqttConfig>| async move { result(svc::save_mqtt_config(&s, c)) }))
+        .route("/mqtt/config", post(|State(s): State<AppState>, Json(c): Json<iec104master_app_lib::scada_mqtt::MqttConfig>| async move { result(spawn_blocking_result(move || svc::save_mqtt_config(&s, c)).await) }))
         .route("/mqtt/stats", get(|State(s): State<AppState>| async move { ok(svc::get_mqtt_stats(&s)) }))
-        .route("/mqtt/test", post(|Json(c): Json<iec104master_app_lib::scada_mqtt::MqttConfig>| async move { result(svc::test_mqtt(c)) }))
+        .route("/mqtt/test", post(|Json(c): Json<iec104master_app_lib::scada_mqtt::MqttConfig>| async move { result(spawn_blocking_result(move || svc::test_mqtt(c)).await) }))
         // 集群
         .route("/cluster/status", get(|State(s): State<AppState>| async move { ok(svc::cluster_report(&s)) }))
         .route("/cluster/config", get(|State(s): State<AppState>| async move { ok(svc::get_cluster_config(&s)) }))
-        .route("/cluster/config", post(|State(s): State<AppState>, Json(c): Json<iec104master_app_lib::scada_cluster::ClusterConfig>| async move { result(svc::save_cluster_config(&s, c)) }))
+        .route("/cluster/config", post(|State(s): State<AppState>, Json(c): Json<iec104master_app_lib::scada_cluster::ClusterConfig>| async move { result(spawn_blocking_result(move || svc::save_cluster_config(&s, c)).await) }))
         .route("/cluster/config-dump", get(|State(s): State<AppState>| async move {
             // P1-18: 集群未启用(或无管理器/令牌为空)时该端点不透出任何配置 ——
             // 加密形同虚设的明文泄露路径直接封死(404);启用时 payload 已脱敏
