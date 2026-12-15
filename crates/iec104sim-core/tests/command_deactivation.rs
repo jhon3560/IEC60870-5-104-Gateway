@@ -206,12 +206,14 @@ async fn slave_replies_deactivation_con_for_cot8_gi() {
     while read_one_frame(&mut stream).is_some() {}
 
     // 现在发 COT=8(停止激活)的 GI。
+    // 注意:N(S) 必须递增到 1 —— 从站按 IEC 60870-5-104 校验 V(R),
+    // 复用 N(S)=0 会被判为重复帧(只回确认、不重复执行)。
     send(
         &mut stream,
         &[
             0x68,
             0x0E,
-            0x00,
+            0x02,
             0x00,
             0x00,
             0x00,
@@ -566,13 +568,13 @@ async fn slave_cot8_deactivation_aborts_inflight_gi_scan() {
             20,
         ],
     );
-    // 立即(不等扫描跑完)发 COT=8 停止激活。
+    // 立即(不等扫描跑完)发 COT=8 停止激活(N(S)=1,避免被判重复帧)。
     send(
         &mut stream,
         &[
             0x68,
             0x0E,
-            0x00,
+            0x02,
             0x00,
             0x00,
             0x00,
