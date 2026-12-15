@@ -458,6 +458,9 @@ pub fn save_params(scada: &Arc<ScadaState>, p: StationParams) -> Result<(), Stri
     if !(1..=16383).contains(&p.w) {
         return Err("w 须在 1..=16383 之间".into());
     }
+    if p.norm_divisor != 32768 && p.norm_divisor != 32767 {
+        return Err("归一化值换算分母只能是 32768(标准)或 32767".into());
+    }
     err(scada.db.upsert_params(&p))?;
     scada.runtime.reconcile(&p.station_id);
     config_changed(scada);

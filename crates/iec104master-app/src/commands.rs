@@ -692,6 +692,8 @@ pub async fn send_control_command(
     };
 
     let mode = resolve_control_mode(request.control_mode.as_deref(), request.select);
+    // SbO 分支的帧在应用层手工组装, 必须用与连接一致的地址域布局(非默认布局站)。
+    let layout = conn.lock().await.config.layout;
     let ca = request.common_address;
     let ioa = request.ioa;
     let qu = request
@@ -772,8 +774,8 @@ pub async fn send_control_command(
     match request.command_type.as_str() {
         "single" => {
             let value = parse_bool(&request.value)?;
-            let select_frame = build_control_frames_single(ca, ioa, value, true, qu, cot);
-            let execute_frame = build_control_frames_single(ca, ioa, value, false, qu, cot);
+            let select_frame = build_control_frames_single(&layout, ca, ioa, value, true, qu, cot);
+            let execute_frame = build_control_frames_single(&layout, ca, ioa, value, false, qu, cot);
             let event = DetailEvent {
                 kind: "single_command".to_string(),
                 payload: serde_json::json!({ "ioa": ioa, "val": value, "qu": qu, "cot": cot }),
@@ -786,8 +788,8 @@ pub async fn send_control_command(
         }
         "double" => {
             let value = request.value.parse::<u8>().map_err(|e| format!("{}", e))?;
-            let select_frame = build_control_frames_double(ca, ioa, value, true, qu, cot);
-            let execute_frame = build_control_frames_double(ca, ioa, value, false, qu, cot);
+            let select_frame = build_control_frames_double(&layout, ca, ioa, value, true, qu, cot);
+            let execute_frame = build_control_frames_double(&layout, ca, ioa, value, false, qu, cot);
             let event = DetailEvent {
                 kind: "double_command".to_string(),
                 payload: serde_json::json!({ "ioa": ioa, "val": value, "qu": qu, "cot": cot }),
@@ -800,8 +802,8 @@ pub async fn send_control_command(
         }
         "step" => {
             let value = request.value.parse::<u8>().map_err(|e| format!("{}", e))?;
-            let select_frame = build_control_frames_step(ca, ioa, value, true, qu, cot);
-            let execute_frame = build_control_frames_step(ca, ioa, value, false, qu, cot);
+            let select_frame = build_control_frames_step(&layout, ca, ioa, value, true, qu, cot);
+            let execute_frame = build_control_frames_step(&layout, ca, ioa, value, false, qu, cot);
             let event = DetailEvent {
                 kind: "step_command".to_string(),
                 payload: serde_json::json!({ "ioa": ioa, "val": value, "qu": qu, "cot": cot }),
@@ -814,8 +816,8 @@ pub async fn send_control_command(
         }
         "setpoint_normalized" => {
             let value = request.value.parse::<i16>().map_err(|e| format!("{}", e))?;
-            let select_frame = build_control_frames_setpoint_norm(ca, ioa, value, true, qu, cot);
-            let execute_frame = build_control_frames_setpoint_norm(ca, ioa, value, false, qu, cot);
+            let select_frame = build_control_frames_setpoint_norm(&layout, ca, ioa, value, true, qu, cot);
+            let execute_frame = build_control_frames_setpoint_norm(&layout, ca, ioa, value, false, qu, cot);
             let event = DetailEvent {
                 kind: "setpoint_normalized".to_string(),
                 payload: serde_json::json!({ "ioa": ioa, "val": value, "ql": qu, "cot": cot }),
@@ -828,8 +830,8 @@ pub async fn send_control_command(
         }
         "setpoint_scaled" => {
             let value = request.value.parse::<i16>().map_err(|e| format!("{}", e))?;
-            let select_frame = build_control_frames_setpoint_scaled(ca, ioa, value, true, qu, cot);
-            let execute_frame = build_control_frames_setpoint_scaled(ca, ioa, value, false, qu, cot);
+            let select_frame = build_control_frames_setpoint_scaled(&layout, ca, ioa, value, true, qu, cot);
+            let execute_frame = build_control_frames_setpoint_scaled(&layout, ca, ioa, value, false, qu, cot);
             let event = DetailEvent {
                 kind: "setpoint_scaled".to_string(),
                 payload: serde_json::json!({ "ioa": ioa, "val": value, "ql": qu, "cot": cot }),
@@ -842,8 +844,8 @@ pub async fn send_control_command(
         }
         "setpoint_float" => {
             let value = request.value.parse::<f32>().map_err(|e| format!("{}", e))?;
-            let select_frame = build_control_frames_setpoint_float(ca, ioa, value, true, qu, cot);
-            let execute_frame = build_control_frames_setpoint_float(ca, ioa, value, false, qu, cot);
+            let select_frame = build_control_frames_setpoint_float(&layout, ca, ioa, value, true, qu, cot);
+            let execute_frame = build_control_frames_setpoint_float(&layout, ca, ioa, value, false, qu, cot);
             let event = DetailEvent {
                 kind: "setpoint_float".to_string(),
                 payload: serde_json::json!({ "ioa": ioa, "val": value, "ql": qu, "cot": cot }),
@@ -958,65 +960,71 @@ fn parse_bool(s: &str) -> Result<bool, String> {
 }
 
 // Frame builders for SbO (need raw frames before SSN/RSN patching)
-fn build_control_frames_single(ca: u16, ioa: u32, value: bool, select: bool, qu: u8, cot: u8) -> Vec<u8> {
-    let ca_bytes = ca.to_le_bytes();
-    let ioa_bytes = ioa.to_le_bytes();
+/// 把 ASDU 体拼成完整 I 帧(APCI 6 字节 + ASDU)。`body` 是类型标识之后的字节。
+fn wrap_i_frame(layout: &iec104sim_core::layout::AsduLayout, body: &[u8]) -> Vec<u8> {
+    debug_assert!(body.len() + 4 <= 253, "APDU 长度超限");
+    let mut f = vec![0x68, (body.len() + 4) as u8, 0x00, 0x00, 0x00, 0x00];
+    f.extend_from_slice(body);
+    f
+}
+
+/// 组装一条控制方向 ASDU: type | VSQ=1 | COT | CA | IOA | value_bytes。
+/// 地址域宽度取链路布局(ca_len/cot_len/ioa_len), 不再写死默认 2/2/3 ——
+/// 否则非默认布局的站(1/1/2 等)SbO 选择帧会发成畸形帧。
+fn build_control_asdu(
+    layout: &iec104sim_core::layout::AsduLayout,
+    type_id: u8,
+    ca: u16,
+    ioa: u32,
+    cot: u8,
+    value_bytes: &[u8],
+) -> Vec<u8> {
+    let mut body = vec![type_id, 0x01];
+    layout.write_cot(&mut body, cot & 0x3F, false, false, 0);
+    layout.write_ca(&mut body, ca);
+    layout.write_ioa(&mut body, ioa);
+    body.extend_from_slice(value_bytes);
+    wrap_i_frame(layout, &body)
+}
+
+fn build_control_frames_single(layout: &iec104sim_core::layout::AsduLayout, ca: u16, ioa: u32, value: bool, select: bool, qu: u8, cot: u8) -> Vec<u8> {
     let mut sco = (qu & 0x1F) << 2;
     if value { sco |= 0x01; }
     if select { sco |= 0x80; }
-    vec![0x68, 0x0E, 0x00, 0x00, 0x00, 0x00, 45, 0x01, cot, 0x00,
-         ca_bytes[0], ca_bytes[1], ioa_bytes[0], ioa_bytes[1], ioa_bytes[2], sco]
+    build_control_asdu(layout, 45, ca, ioa, cot, &[sco])
 }
 
-fn build_control_frames_double(ca: u16, ioa: u32, value: u8, select: bool, qu: u8, cot: u8) -> Vec<u8> {
-    let ca_bytes = ca.to_le_bytes();
-    let ioa_bytes = ioa.to_le_bytes();
+fn build_control_frames_double(layout: &iec104sim_core::layout::AsduLayout, ca: u16, ioa: u32, value: u8, select: bool, qu: u8, cot: u8) -> Vec<u8> {
     let mut dco = (value & 0x03) | ((qu & 0x1F) << 2);
     if select { dco |= 0x80; }
-    vec![0x68, 0x0E, 0x00, 0x00, 0x00, 0x00, 46, 0x01, cot, 0x00,
-         ca_bytes[0], ca_bytes[1], ioa_bytes[0], ioa_bytes[1], ioa_bytes[2], dco]
+    build_control_asdu(layout, 46, ca, ioa, cot, &[dco])
 }
 
-fn build_control_frames_step(ca: u16, ioa: u32, value: u8, select: bool, qu: u8, cot: u8) -> Vec<u8> {
-    let ca_bytes = ca.to_le_bytes();
-    let ioa_bytes = ioa.to_le_bytes();
+fn build_control_frames_step(layout: &iec104sim_core::layout::AsduLayout, ca: u16, ioa: u32, value: u8, select: bool, qu: u8, cot: u8) -> Vec<u8> {
     let mut rco = (value & 0x03) | ((qu & 0x1F) << 2);
     if select { rco |= 0x80; }
-    vec![0x68, 0x0E, 0x00, 0x00, 0x00, 0x00, 47, 0x01, cot, 0x00,
-         ca_bytes[0], ca_bytes[1], ioa_bytes[0], ioa_bytes[1], ioa_bytes[2], rco]
+    build_control_asdu(layout, 47, ca, ioa, cot, &[rco])
 }
 
-fn build_control_frames_setpoint_norm(ca: u16, ioa: u32, value: i16, select: bool, ql: u8, cot: u8) -> Vec<u8> {
-    let ca_bytes = ca.to_le_bytes();
-    let ioa_bytes = ioa.to_le_bytes();
+fn build_control_frames_setpoint_norm(layout: &iec104sim_core::layout::AsduLayout, ca: u16, ioa: u32, value: i16, select: bool, ql: u8, cot: u8) -> Vec<u8> {
+    let mut qos = ql & 0x7F;
+    if select { qos |= 0x80; }
     let nva_bytes = value.to_le_bytes();
-    let mut qos = ql & 0x7F;
-    if select { qos |= 0x80; }
-    vec![0x68, 0x10, 0x00, 0x00, 0x00, 0x00, 48, 0x01, cot, 0x00,
-         ca_bytes[0], ca_bytes[1], ioa_bytes[0], ioa_bytes[1], ioa_bytes[2],
-         nva_bytes[0], nva_bytes[1], qos]
+    build_control_asdu(layout, 48, ca, ioa, cot, &[nva_bytes[0], nva_bytes[1], qos])
 }
 
-fn build_control_frames_setpoint_scaled(ca: u16, ioa: u32, value: i16, select: bool, ql: u8, cot: u8) -> Vec<u8> {
-    let ca_bytes = ca.to_le_bytes();
-    let ioa_bytes = ioa.to_le_bytes();
+fn build_control_frames_setpoint_scaled(layout: &iec104sim_core::layout::AsduLayout, ca: u16, ioa: u32, value: i16, select: bool, ql: u8, cot: u8) -> Vec<u8> {
+    let mut qos = ql & 0x7F;
+    if select { qos |= 0x80; }
     let sva_bytes = value.to_le_bytes();
-    let mut qos = ql & 0x7F;
-    if select { qos |= 0x80; }
-    vec![0x68, 0x10, 0x00, 0x00, 0x00, 0x00, 49, 0x01, cot, 0x00,
-         ca_bytes[0], ca_bytes[1], ioa_bytes[0], ioa_bytes[1], ioa_bytes[2],
-         sva_bytes[0], sva_bytes[1], qos]
+    build_control_asdu(layout, 49, ca, ioa, cot, &[sva_bytes[0], sva_bytes[1], qos])
 }
 
-fn build_control_frames_setpoint_float(ca: u16, ioa: u32, value: f32, select: bool, ql: u8, cot: u8) -> Vec<u8> {
-    let ca_bytes = ca.to_le_bytes();
-    let ioa_bytes = ioa.to_le_bytes();
-    let val_bytes = value.to_le_bytes();
+fn build_control_frames_setpoint_float(layout: &iec104sim_core::layout::AsduLayout, ca: u16, ioa: u32, value: f32, select: bool, ql: u8, cot: u8) -> Vec<u8> {
     let mut qos = ql & 0x7F;
     if select { qos |= 0x80; }
-    vec![0x68, 0x12, 0x00, 0x00, 0x00, 0x00, 50, 0x01, cot, 0x00,
-         ca_bytes[0], ca_bytes[1], ioa_bytes[0], ioa_bytes[1], ioa_bytes[2],
-         val_bytes[0], val_bytes[1], val_bytes[2], val_bytes[3], qos]
+    let val_bytes = value.to_le_bytes();
+    build_control_asdu(layout, 50, ca, ioa, cot, &[val_bytes[0], val_bytes[1], val_bytes[2], val_bytes[3], qos])
 }
 
 // ---------------------------------------------------------------------------
@@ -1024,12 +1032,13 @@ fn build_control_frames_setpoint_float(ca: u16, ioa: u32, value: f32, select: bo
 // ---------------------------------------------------------------------------
 
 /// 主站侧把归一化值显示为线上原始 NVA 整数 (-32768..32767)，而非 [-1,1) 小数。
-/// `round(value * 32767)` 可无损还原原始 NVA：f32 往返误差 < 0.002，远小于 0.5。
-fn normalized_raw_string(value: f32) -> String {
-    ((value * 32767.0).round() as i16).to_string()
+/// 分母取链路布局的 `normalized_divisor`(默认 32768 标准, 可配 32767):
+/// `round(value * 分母)` 可无损还原原始 NVA。
+fn normalized_raw_string(value: f32, divisor: f32) -> String {
+    ((value * divisor).round().clamp(-32768.0, 32767.0) as i16).to_string()
 }
 
-fn point_to_info(ca: u16, p: &iec104sim_core::data_point::DataPoint) -> ReceivedDataPointInfo {
+fn point_to_info(ca: u16, p: &iec104sim_core::data_point::DataPoint, divisor: f32) -> ReceivedDataPointInfo {
     ReceivedDataPointInfo {
         ioa: p.ioa,
         common_address: ca,
@@ -1037,7 +1046,7 @@ fn point_to_info(ca: u16, p: &iec104sim_core::data_point::DataPoint) -> Received
         asdu_type_id: p.asdu_type as u8,
         category: p.asdu_type.category().key().to_string(),
         value: match &p.value {
-            iec104sim_core::data_point::DataPointValue::Normalized { value } => normalized_raw_string(*value),
+            iec104sim_core::data_point::DataPointValue::Normalized { value } => normalized_raw_string(*value, divisor),
             _ => p.value.display(),
         },
         quality_ov: p.quality.ov,
@@ -1083,11 +1092,12 @@ pub async fn get_received_data(
     };
 
     let guard = conn.lock().await;
+    let divisor = guard.config.layout.norm_divisor_f();
     let data = guard.received_data.read().await;
     let result: Vec<ReceivedDataPointInfo> = data
         .all_sorted()
         .iter()
-        .map(|(ca, p)| point_to_info(*ca, p))
+        .map(|(ca, p)| point_to_info(*ca, p, divisor))
         .collect();
 
     Ok(result)
@@ -1108,11 +1118,12 @@ pub async fn get_received_data_since(
     };
 
     let guard = conn.lock().await;
+    let divisor = guard.config.layout.norm_divisor_f();
     let data = guard.received_data.read().await;
     let points: Vec<ReceivedDataPointInfo> = data
         .changed_since(since_seq)
         .iter()
-        .map(|(ca, p)| point_to_info(*ca, p))
+        .map(|(ca, p)| point_to_info(*ca, p, divisor))
         .collect();
 
     Ok(IncrementalDataResponse {
@@ -1467,19 +1478,28 @@ mod tests {
     #[test]
     fn build_single_select_bit_set() {
         // value=true, select=true, qu=0 → SCO = 0x80 | 0x01 = 0x81
-        let sel = build_control_frames_single(1, 1, true, true, 0, 6);
+        let layout = iec104sim_core::layout::AsduLayout::default();
+        let sel = build_control_frames_single(&layout, 1, 1, true, true, 0, 6);
         assert_eq!(*sel.last().unwrap(), 0x81, "select 帧 SCO 应置 S/E 位(bit7)");
         // value=true, select=false → SCO = 0x01
-        let exe = build_control_frames_single(1, 1, true, false, 0, 6);
+        let exe = build_control_frames_single(&layout, 1, 1, true, false, 0, 6);
         assert_eq!(*exe.last().unwrap(), 0x01, "execute 帧 SCO 不应置 S/E 位");
     }
 
     #[test]
     fn normalized_raw_string_recovers_wire_nva() {
-        // 主站把线上 NVA 解码为 `nva as f32 / 32767.0`；显示必须无损还原成原始整数。
-        for nva in [-32768i16, -32767, -16384, -1, 0, 1, 16384, 32766, 32767] {
-            let decoded = nva as f32 / 32767.0;
-            assert_eq!(super::normalized_raw_string(decoded), nva.to_string(), "nva={}", nva);
+        // 主站把线上 NVA 解码为 `nva as f32 / 布局分母`;显示必须无损还原成原始整数。
+        // 默认 32768(标准), 兼容 32767 口径。
+        for divisor in [32768.0f32, 32767.0f32] {
+            for nva in [-32768i16, -32767, -16384, -1, 0, 1, 16384, 32766, 32767] {
+                let decoded = nva as f32 / divisor;
+                assert_eq!(
+                    super::normalized_raw_string(decoded, divisor),
+                    nva.to_string(),
+                    "nva={} divisor={}",
+                    nva, divisor
+                );
+            }
         }
     }
 

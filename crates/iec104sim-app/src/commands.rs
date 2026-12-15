@@ -1050,9 +1050,10 @@ fn parse_value_for(point: &DataPoint, value: &str) -> Result<DataPointValue, Str
         }
         DataPointValue::Normalized { .. } => {
             // 输入与显示对齐:用户输入原始 NVA 整数 (-32768..32767),内部仍存 [-1,1) f32。
-            // 上送编码用 `value * 32767`(见 slave.rs),故此处反向换算 `nva / 32767`。
+            // 上送编码用 `value * 分母`(slave.rs, 布局默认 32768 标准),故此处反向换算
+            // `nva / 32768`。
             let nva = value.trim().parse::<i16>().map_err(|e| format!("{}", e))?;
-            DataPointValue::Normalized { value: nva as f32 / 32767.0 }
+            DataPointValue::Normalized { value: nva as f32 / 32768.0 }
         }
         DataPointValue::Scaled { .. } => {
             let v = value.parse::<i16>().map_err(|e| format!("{}", e))?;
@@ -1287,14 +1288,17 @@ pub async fn batch_update_data_points(
 /// 与主站数据表一致、便于和报文逐字节对照。编解码用 `nva as f32 / 32767.0`
 /// (见 decode.rs / slave.rs),故 `round(value * 32767)` 反向无损还原:f32 往返
 /// 误差 < 0.002,远小于 0.5。
-fn normalized_raw_string(value: f32) -> String {
-    ((value * 32767.0).round() as i16).to_string()
+/// 归一化值 → 线上原始 NVA 整数显示(分母取服务器布局的 normalized_divisor,
+/// 默认 32768 标准; 可配 32767)。
+fn normalized_raw_string(value: f32, divisor: f32) -> String {
+    ((value * divisor).round().clamp(-32768.0, 32767.0) as i16).to_string()
 }
 
 /// Map a core `DataPoint` to the serialisable `DataPointInfo` the UI consumes.
 fn data_point_to_info(
     p: &DataPoint,
     def_map: &std::collections::HashMap<(u32, AsduTypeId), &InformationObjectDef>,
+    divisor: f32,
 ) -> DataPointInfo {
     let def = def_map.get(&(p.ioa, p.asdu_type));
     DataPointInfo {
@@ -1310,7 +1314,7 @@ fn data_point_to_info(
         select_before_operate: def.and_then(|d| d.select_before_operate),
         group: def.and_then(|d| d.group),
         value: match &p.value {
-            DataPointValue::Normalized { value } => normalized_raw_string(*value),
+            DataPointValue::Normalized { value } => normalized_raw_string(*value, divisor),
             _ => p.value.display(),
         },
         quality_ov: p.quality.ov,
@@ -1334,12 +1338,12 @@ pub async fn list_data_points(
     // 仅在极短时间内持有全局 servers 锁:克隆该服务器的 stations 句柄(Arc)后立即释放,
     // 避免把下面 O(N) 的 def_map 构建与序列化压在全局锁内,拖住 start_server/stop_server
     // 等写操作(它们需要 servers 的写锁)。
-    let stations_arc = {
+    let (stations_arc, divisor) = {
         let servers = state.servers.read().await;
         let srv = servers
             .get(&server_id)
             .ok_or_else(|| format!("server {} not found", server_id))?;
-        srv.server.stations.clone()
+        (srv.server.stations.clone(), srv.server.transport.layout.norm_divisor_f())
     };
     let stations = stations_arc.read().await;
     let station = stations
@@ -1356,7 +1360,7 @@ pub async fn list_data_points(
 
     let result: Vec<DataPointInfo> = points
         .into_iter()
-        .map(|p| data_point_to_info(p, &def_map))
+        .map(|p| data_point_to_info(p, &def_map, divisor))
         .collect();
 
     Ok(result)
@@ -1375,12 +1379,12 @@ pub async fn get_data_point(
     asdu_type: String,
 ) -> Result<Option<DataPointInfo>, String> {
     let ty = parse_asdu_type(&asdu_type)?;
-    let stations_arc = {
+    let (stations_arc, divisor) = {
         let servers = state.servers.read().await;
         let srv = servers
             .get(&server_id)
             .ok_or_else(|| format!("server {} not found", server_id))?;
-        srv.server.stations.clone()
+        (srv.server.stations.clone(), srv.server.transport.layout.norm_divisor_f())
     };
     let stations = stations_arc.read().await;
     let station = stations
@@ -1396,7 +1400,7 @@ pub async fn get_data_point(
             .filter(|d| d.ioa == ioa && d.asdu_type == ty)
             .map(|d| ((d.ioa, d.asdu_type), d))
             .collect();
-    Ok(Some(data_point_to_info(p, &def_map)))
+    Ok(Some(data_point_to_info(p, &def_map, divisor)))
 }
 
 /// Incremental variant of `list_data_points`: returns only points whose
@@ -1412,12 +1416,12 @@ pub async fn list_data_points_since(
 ) -> Result<IncrementalDataResponse, String> {
     // 同 list_data_points:短暂持锁克隆 stations 句柄后释放,O(N) 的 changed_since
     // 序列化在全局锁外进行,不阻塞 start_server/stop_server 的写锁。
-    let stations_arc = {
+    let (stations_arc, divisor) = {
         let servers = state.servers.read().await;
         let srv = servers
             .get(&server_id)
             .ok_or_else(|| format!("server {} not found", server_id))?;
-        srv.server.stations.clone()
+        (srv.server.stations.clone(), srv.server.transport.layout.norm_divisor_f())
     };
     let stations = stations_arc.read().await;
     let station = stations
@@ -1432,7 +1436,7 @@ pub async fn list_data_points_since(
     let points: Vec<DataPointInfo> = station.data_points
         .changed_since(since_seq)
         .into_iter()
-        .map(|p| data_point_to_info(p, &def_map))
+        .map(|p| data_point_to_info(p, &def_map, divisor))
         .collect();
 
     Ok(IncrementalDataResponse {
@@ -1497,8 +1501,13 @@ pub async fn export_logs_csv(
 #[tauri::command]
 
 /// H10: 路径白名单(与主站应用同规则)。
+/// 路径白名单——拒绝任意路径读写。允许范围: 用户文档/下载/桌面、
+/// 系统临时目录(经规范化后判定,防 .. 穿越)。
+/// P0-10(与 master-app 保持一致): 不再允许整根 HOME(可覆盖 ~/.ssh、~/.bashrc 等),
+/// 并拒绝任何以 `.` 开头的路径组件(隐藏文件/目录)。
 fn path_is_allowed(path: &str) -> bool {
     let Ok(p) = std::path::Path::new(path).canonicalize() else {
+        // 目标不存在(写场景): 校验其父目录。
         let Ok(parent) = std::path::Path::new(path)
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
@@ -1508,9 +1517,12 @@ fn path_is_allowed(path: &str) -> bool {
         };
         return path_is_allowed(&parent.to_string_lossy());
     };
+    if p.iter().any(|c| c.to_string_lossy().starts_with('.')) {
+        return false;
+    }
     let home = std::env::var("HOME").unwrap_or_default();
     let dirs = [
-        home.clone(),
+        std::env::var("XDG_DOCUMENTS_DIR").unwrap_or_default(),
         format!("{home}/Documents"),
         format!("{home}/Downloads"),
         format!("{home}/Desktop"),
@@ -2246,7 +2258,7 @@ mod tests {
         let mut p = DataPoint::new(100, AsduTypeId::MMeNc1);
         p.quality = QualityFlags { nt: true, sb: true, ..Default::default() };
         let def_map: HashMap<(u32, AsduTypeId), &InformationObjectDef> = HashMap::new();
-        let info = data_point_to_info(&p, &def_map);
+        let info = data_point_to_info(&p, &def_map, 32768.0);
         assert!(info.quality_nt, "nt 透传");
         assert!(info.quality_sb, "sb 透传");
         assert!(!info.quality_iv && !info.quality_ov && !info.quality_bl, "未置位为 false");
@@ -2256,7 +2268,7 @@ mod tests {
     fn data_point_to_info_good_all_false() {
         let p = DataPoint::new(100, AsduTypeId::MSpNa1);
         let def_map: HashMap<(u32, AsduTypeId), &InformationObjectDef> = HashMap::new();
-        let info = data_point_to_info(&p, &def_map);
+        let info = data_point_to_info(&p, &def_map, 32768.0);
         assert!(!info.quality_iv && !info.quality_nt && !info.quality_sb && !info.quality_bl && !info.quality_ov);
     }
 
@@ -2297,14 +2309,14 @@ mod tests {
         let def_map: HashMap<(u32, AsduTypeId), &InformationObjectDef> = HashMap::new();
         // 显示:内部 [-1,1) f32 → 原始 NVA 整数,与主站/线上一致。
         for nva in [-32767i16, -16384, -1, 0, 1, 16384, 32766, 32767] {
-            let p = norm(1, nva as f32 / 32767.0);
-            assert_eq!(data_point_to_info(&p, &def_map).value, nva.to_string(), "display nva={}", nva);
+            let p = norm(1, nva as f32 / 32768.0);
+            assert_eq!(data_point_to_info(&p, &def_map, 32768.0).value, nva.to_string(), "display nva={}", nva);
         }
         // 输入:用户输原始整数 → 内部 f32;再显示应原样还原(往返无损)。
         for nva in [-32767i16, -1, 0, 1, 16384, 32767] {
             let parsed = parse_value_for(&norm(1, 0.0), &nva.to_string()).unwrap();
             let p = DataPoint::with_value(1, AsduTypeId::MMeNa1, parsed);
-            assert_eq!(data_point_to_info(&p, &def_map).value, nva.to_string(), "roundtrip nva={}", nva);
+            assert_eq!(data_point_to_info(&p, &def_map, 32768.0).value, nva.to_string(), "roundtrip nva={}", nva);
         }
         // 小数输入应被拒(已改为整数语义)。
         assert!(parse_value_for(&norm(1, 0.0), "0.5").is_err());
