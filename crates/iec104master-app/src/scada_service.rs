@@ -335,10 +335,54 @@ pub fn list_links(scada: &Arc<ScadaState>, station_id: &str) -> Result<Vec<Link>
     err(scada.db.list_links(station_id))
 }
 
-pub fn create_link(scada: &Arc<ScadaState>, args: LinkArgs) -> Result<Link, String> {
+/// 链路配置基本校验(协议/IP/端口)。
+fn validate_link_args(args: &LinkArgs) -> Result<(), String> {
     if args.link_id.trim().is_empty() {
         return Err("链路编码不能为空".into());
     }
+    // 与 scada_runtime 的协议分派保持一致(新增协议时两处同改)。
+    const PROTOCOLS: [&str; 7] = [
+        "iec104", "modbus_tcp", "modbus_udp", "modbus_rtu", "iec102", "iec102_ft12", "opcua",
+    ];
+    if !PROTOCOLS.contains(&args.protocol.as_str()) {
+        return Err(format!(
+            "不支持的链路协议: {} (可选: {})",
+            args.protocol,
+            PROTOCOLS.join(" / ")
+        ));
+    }
+    if args.ip.trim().is_empty() {
+        return Err("链路地址(IP/串口设备路径)不能为空".into());
+    }
+    // 串口(RTU / FT1.2)端口字段无意义; 网络协议端口必须 1..=65535。
+    let is_serial = matches!(args.protocol.as_str(), "modbus_rtu" | "iec102_ft12")
+        || args.ip.starts_with("/dev/")
+        || args.ip.starts_with("COM")
+        || args.ip.starts_with(r"\\.\");
+    if !is_serial && args.port == 0 {
+        return Err("端口不能为 0".into());
+    }
+    if args.protocol == "modbus_tcp" || args.protocol == "modbus_udp" {
+        if !(1..=247).contains(&args.modbus_slave_id) {
+            return Err(format!("Modbus 从站号须在 1..=247, 实际 {}", args.modbus_slave_id));
+        }
+    }
+    if args.protocol == "modbus_rtu" {
+        if !(5..=8).contains(&args.modbus_data_bits) {
+            return Err(format!("Modbus RTU 数据位须在 5..=8, 实际 {}", args.modbus_data_bits));
+        }
+        if args.modbus_stop_bits != 1 && args.modbus_stop_bits != 2 {
+            return Err(format!("Modbus RTU 停止位须为 1 或 2, 实际 {}", args.modbus_stop_bits));
+        }
+        if !matches!(args.modbus_parity.as_str(), "none" | "odd" | "even") {
+            return Err(format!("Modbus RTU 校验须为 none/odd/even, 实际 {}", args.modbus_parity));
+        }
+    }
+    Ok(())
+}
+
+pub fn create_link(scada: &Arc<ScadaState>, args: LinkArgs) -> Result<Link, String> {
+    validate_link_args(&args)?;
     let l = err(scada.db.create_link(&args.to_link(0)))?;
     scada.runtime.reconcile(&args.station_id);
     config_changed(scada);
@@ -346,6 +390,7 @@ pub fn create_link(scada: &Arc<ScadaState>, args: LinkArgs) -> Result<Link, Stri
 }
 
 pub fn update_link(scada: &Arc<ScadaState>, args: LinkArgs, id: i64) -> Result<(), String> {
+    validate_link_args(&args)?;
     let old = err(scada.db.get_link(id))?.ok_or("链路不存在")?;
     let new = args.to_link(id);
     err(scada.db.update_link(&new))?;
@@ -1499,5 +1544,78 @@ mod config_dump_tests {
             serde_json::from_str(&redacted).unwrap();
         assert_eq!(parsed.password, "", "口令应被置空");
         assert_eq!(parsed.username, "root", "用户名等其余字段保留");
+    }
+}
+
+#[cfg(test)]
+mod link_validation_tests {
+    use super::*;
+
+    fn base_args() -> LinkArgs {
+        LinkArgs {
+            station_id: "S1".into(),
+            link_id: "L1".into(),
+            name: "主链路".into(),
+            ip: "192.168.1.10".into(),
+            port: 2404,
+            common_addr: 1,
+            role: "main".into(),
+            priority: 1,
+            enabled: true,
+            use_tls: false,
+            ca_file: String::new(),
+            cert_file: String::new(),
+            key_file: String::new(),
+            accept_invalid_certs: false,
+            accept_invalid_hostnames: false,
+            tls_version: "auto".into(),
+            protocol: "iec104".into(),
+            modbus_slave_id: 1,
+            modbus_baud: 9600,
+            modbus_data_bits: 8,
+            modbus_stop_bits: 1,
+            modbus_parity: "none".into(),
+        }
+    }
+
+    #[test]
+    fn validate_link_args_rejects_bad_config() {
+        assert!(validate_link_args(&base_args()).is_ok());
+
+        let mut a = base_args();
+        a.protocol = "bogus".into();
+        assert!(validate_link_args(&a).is_err(), "未知协议应拒绝");
+
+        let mut a = base_args();
+        a.ip = "  ".into();
+        assert!(validate_link_args(&a).is_err(), "空地址应拒绝");
+
+        let mut a = base_args();
+        a.port = 0;
+        assert!(validate_link_args(&a).is_err(), "网络协议端口 0 应拒绝");
+
+        // 串口 RTU 不要求端口
+        let mut a = base_args();
+        a.protocol = "modbus_rtu".into();
+        a.ip = "/dev/ttyUSB0".into();
+        a.port = 0;
+        assert!(validate_link_args(&a).is_ok(), "串口链路端口无意义");
+
+        let mut a = base_args();
+        a.protocol = "modbus_tcp".into();
+        a.modbus_slave_id = 248;
+        assert!(validate_link_args(&a).is_err(), "Modbus 从站号越界应拒绝");
+
+        let mut a = base_args();
+        a.protocol = "modbus_rtu".into();
+        a.ip = "/dev/ttyUSB0".into();
+        a.modbus_data_bits = 9;
+        assert!(validate_link_args(&a).is_err());
+        a.modbus_data_bits = 8;
+        a.modbus_stop_bits = 3;
+        assert!(validate_link_args(&a).is_err());
+        a.modbus_stop_bits = 1;
+        a.modbus_parity = "mark".into();
+        assert!(validate_link_args(&a).is_err());
     }
 }
