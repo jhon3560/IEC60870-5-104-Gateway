@@ -15,8 +15,8 @@
 | [security.md](security.md) | **安全设计**：信任边界、鉴权/限速、TLS/mTLS、OPC UA 安全策略、集群加密、**已知缺口** | 安全、架构 |
 | [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md) | **已知不足与设计取舍**（一份清单看完所有"没做/刻意不做/打了折扣"的地方） | 全部 |
 | [AUDIT_2026-12.md](AUDIT_2026-12.md) | **2026-12 审计与修复纪要**：问题编号、证据、修法、残留项 | 开发、验收 |
-| [IOT_EDGE_PLAN.md](IOT_EDGE_PLAN.md) | **4G 端侧物联网网关规划**（分支 `feature/iot-edge-gateway`）：裁剪/采集·透传·监听/诊断/远程维护/认证·授权(License)/防盗版/公网安全基线/UI/里程碑 | 产品、开发 |
-| [IOT_CLOUD_PLAN.md](IOT_CLOUD_PLAN.md) | **端侧配套云端平台规划**（分支 `feature/iot-edge-gateway`）：账号租户/设备注册认领/远程控制/配置·OTA·诊断任务/告警报表/License 签发/开放 API/数据模型/里程碑 | 产品、开发 |
+| [IOT_EDGE_PLAN.md](IOT_EDGE_PLAN.md) | **4G 网关端云交付计划**：单站试点 → 内部运维 → 内部推广 → 对外交付；首站接法、资源约束和验收单 | 产品、实施、研发 |
+| [IOT_CLOUD_PLAN.md](IOT_CLOUD_PLAN.md) | **公司网关管理服务设计**：账号分配、实时状态与故障判断、设备上报、后续受限维护 | 产品、研发、值班 |
 | [DEPLOY.md](DEPLOY.md) | **部署手册**：单机 / 高可用、时序库三选一、systemd、升级 | 实施、交付 |
 | [OPS.md](OPS.md) | **运维手册**：服务管理、巡检、日志解读、备份恢复、HA 运维、故障排查 | 运维、值班 |
 | [PAGE_MANUAL.md](PAGE_MANUAL.md) | **控制台页面手册**（逐页截图 + 说明） | 用户 |
