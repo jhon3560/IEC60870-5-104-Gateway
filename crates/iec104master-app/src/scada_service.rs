@@ -736,6 +736,16 @@ pub async fn send_control(scada: &Arc<ScadaState>, args: ControlArgs) -> Result<
         .get(&args.station_id)
         .cloned()
         .ok_or_else(|| format!("子站 {} 未在运行", args.station_id))?;
+    // IOA 必须能放进该子站布局的 ioa_len 字节(1/2/3 → 255/65535/16777215);
+    // 超界会被 3 字节截断成另一个测点 —— 遥控发错点比报错危险得多(参数取自运行时缓存, 不查库)。
+    let ioa_len = st.params.read().unwrap().ioa_len.clamp(1, 3) as u32;
+    let max_ioa = (1u32 << (8 * ioa_len)) - 1;
+    if args.ioa > max_ioa {
+        return Err(format!(
+            "IOA {} 超出该子站信息体地址长度({} 字节, 最大 {})",
+            args.ioa, ioa_len, max_ioa
+        ));
+    }
     let active = st.active_link.read().unwrap().clone().ok_or("无活跃链路")?;
     let lr = st.links.read().unwrap().get(&active).cloned().ok_or("活跃链路不存在")?;
     lr.send_control(&args.kind, args.ioa, args.value, args.select, args.qu).await

@@ -528,3 +528,41 @@ async fn concurrent_same_key_controls_are_serialized() {
     // 让从站收尾
     drop(slave);
 }
+
+// =========================================================================
+// IOA 越界回归: 超过布局 ioa_len 的 IOA 必须报错而不是截断成另一个测点。
+// =========================================================================
+#[tokio::test]
+async fn ioa_beyond_layout_is_rejected() {
+    let port = free_port();
+    let cfg = MasterConfig {
+        target_address: "127.0.0.1".into(),
+        port,
+        common_address: 1,
+        ..Default::default()
+    };
+    let master = MasterConnection::new(cfg);
+    // 未连接也会先做参数校验(先于 send_frame)。
+    let r = master.send_single_command(0x100_0000, true, false, 1, 0, 6).await;
+    assert!(r.is_err(), "IOA 超过 24 位应被拒绝: {r:?}");
+    let msg = format!("{}", r.unwrap_err());
+    assert!(msg.contains("ioa_len") || msg.contains("超出"), "错误应说明原因: {msg}");
+
+    // 2 字节 IOA 布局: 0x10000 越界
+    let mut layout = iec104sim_core::layout::AsduLayout::default();
+    layout.ioa_len = 2;
+    let mut cfg2 = MasterConfig {
+        target_address: "127.0.0.1".into(),
+        port,
+        common_address: 1,
+        ..Default::default()
+    };
+    cfg2.layout = layout;
+    let m2 = MasterConnection::new(cfg2);
+    assert!(m2.send_single_command(0x1_0000, true, false, 1, 0, 6).await.is_err());
+    // 边界值应通过校验(连接失败是另一回事, 但不应是"超出布局")
+    let r = m2.send_single_command(0xFFFF, true, false, 1, 0, 6).await;
+    if let Err(e) = r {
+        assert!(!format!("{e}").contains("超出地址布局"), "0xFFFF 应合法: {e}");
+    }
+}

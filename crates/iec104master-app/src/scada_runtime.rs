@@ -670,6 +670,9 @@ impl StationRuntime {
             h.abort();
         }
         self.arbiter_stop.notify_waiters();
+        // 停站后活跃链路必须清空: 旧实现只发 ActiveLink=None 事件却没改 active_link,
+        // all_status/详情仍显示原活跃链路(且 dispatch 仍按旧 id 放行)。
+        *self.active_link.write().unwrap() = None;
         if let Some(mgr) = self.mgr.upgrade() {
             mgr.emit(&ScadaEvent::ActiveLink { station_id: self.station_id.clone(), link_id: None });
         }

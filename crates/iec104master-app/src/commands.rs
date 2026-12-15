@@ -696,6 +696,14 @@ pub async fn send_control_command(
     let layout = conn.lock().await.config.layout;
     let ca = request.common_address;
     let ioa = request.ioa;
+    // IOA 超出布局 ioa_len 会被截断成另一个测点(遥控发错点), 提前拒绝。
+    let max_ioa = (1u32 << (8 * layout.ioa_len.clamp(1, 3))) - 1;
+    if ioa > max_ioa {
+        return Err(format!(
+            "IOA {} 超出地址布局 ioa_len={} 字节(最大 {})",
+            ioa, layout.ioa_len, max_ioa
+        ));
+    }
     let qu = request
         .qualifier
         .unwrap_or_else(|| default_qualifier(&request.command_type));

@@ -1164,8 +1164,26 @@ impl MasterConnection {
         self.send_counter_read_with_qcc(ca, None, Some(8)).await
     }
 
+    /// IOA 必须能放进当前布局的 ioa_len 字节(1/2/3 → 255/65535/16777215)。
+    /// 超界会在 write_ioa 里被截断成**另一个**测点 —— 遥控发错点比报错危险得多。
+    fn check_ioa(&self, ioa: u32) -> Result<(), MasterError> {
+        let max = match self.config.layout.ioa_len {
+            1 => 0xFFu32,
+            2 => 0xFFFFu32,
+            _ => 0xFF_FFFFu32,
+        };
+        if ioa > max {
+            return Err(MasterError::SendError(format!(
+                "IOA {ioa} 超出地址布局 ioa_len={} 字节(最大 {max})",
+                self.config.layout.ioa_len
+            )));
+        }
+        Ok(())
+    }
+
     /// Send Single Command.
     pub async fn send_single_command(&self, ioa: u32, value: bool, select: bool, ca: u16, qu: u8, cot: u8) -> Result<(), MasterError> {
+        self.check_ioa(ioa)?;
         let frame = build_single_command(&self.config.layout, ca, ioa, value, select, qu, cot);
         let detail = format!("单点命令 IOA={} val={} sel={} QU={} COT={}", ioa, value, select, qu, cot);
         let event = crate::log_entry::DetailEvent {
@@ -1177,6 +1195,7 @@ impl MasterConnection {
 
     /// Send Double Command.
     pub async fn send_double_command(&self, ioa: u32, value: u8, select: bool, ca: u16, qu: u8, cot: u8) -> Result<(), MasterError> {
+        self.check_ioa(ioa)?;
         let frame = build_double_command(&self.config.layout, ca, ioa, value, select, qu, cot);
         let detail = format!("双点命令 IOA={} val={} sel={} QU={} COT={}", ioa, value, select, qu, cot);
         let event = crate::log_entry::DetailEvent {
@@ -1188,6 +1207,7 @@ impl MasterConnection {
 
     /// Send Step Command.
     pub async fn send_step_command(&self, ioa: u32, value: u8, select: bool, ca: u16, qu: u8, cot: u8) -> Result<(), MasterError> {
+        self.check_ioa(ioa)?;
         let frame = build_step_command(&self.config.layout, ca, ioa, value, select, qu, cot);
         let detail = format!("步调节命令 IOA={} val={} sel={} QU={} COT={}", ioa, value, select, qu, cot);
         let event = crate::log_entry::DetailEvent {
@@ -1199,6 +1219,7 @@ impl MasterConnection {
 
     /// Send Set-point (normalized) command.
     pub async fn send_setpoint_normalized(&self, ioa: u32, nva: i16, select: bool, ca: u16, ql: u8, cot: u8) -> Result<(), MasterError> {
+        self.check_ioa(ioa)?;
         let frame = build_setpoint_normalized(&self.config.layout, ca, ioa, nva, select, ql, cot);
         let detail = format!("归一化设定值 IOA={} val={} sel={} QL={} COT={}", ioa, nva, select, ql, cot);
         let event = crate::log_entry::DetailEvent {
@@ -1210,6 +1231,7 @@ impl MasterConnection {
 
     /// Send Set-point (scaled) command.
     pub async fn send_setpoint_scaled(&self, ioa: u32, value: i16, select: bool, ca: u16, ql: u8, cot: u8) -> Result<(), MasterError> {
+        self.check_ioa(ioa)?;
         let frame = build_setpoint_scaled(&self.config.layout, ca, ioa, value, select, ql, cot);
         let detail = format!("标度化设定值 IOA={} val={} sel={} QL={} COT={}", ioa, value, select, ql, cot);
         let event = crate::log_entry::DetailEvent {
@@ -1221,6 +1243,7 @@ impl MasterConnection {
 
     /// Send Set-point (short float) command.
     pub async fn send_setpoint_float(&self, ioa: u32, value: f32, select: bool, ca: u16, ql: u8, cot: u8) -> Result<(), MasterError> {
+        self.check_ioa(ioa)?;
         let frame = build_setpoint_float_command(&self.config.layout, ca, ioa, value, select, ql, cot);
         let detail = format!("浮点设定值 IOA={} val={:.3} sel={} QL={} COT={}", ioa, value, select, ql, cot);
         let event = crate::log_entry::DetailEvent {
@@ -1232,6 +1255,7 @@ impl MasterConnection {
 
     /// Send Bitstring 32-bit Command (C_BO_NA_1, type 51).
     pub async fn send_bitstring_command(&self, ioa: u32, value: u32, ca: u16, cot: u8) -> Result<(), MasterError> {
+        self.check_ioa(ioa)?;
         let frame = build_bitstring_command(&self.config.layout, ca, ioa, value, cot);
         let detail = format!("位串命令 IOA={} val=0x{:08X} COT={}", ioa, value, cot);
         let event = crate::log_entry::DetailEvent {
