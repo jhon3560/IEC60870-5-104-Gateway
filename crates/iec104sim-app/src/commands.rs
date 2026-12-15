@@ -1518,6 +1518,9 @@ pub async fn save_logs_csv(
     server_id: String,
     path: String,
 ) -> Result<(), String> {
+    // 与其他保存类命令一致: 只允许写到用户目录/文档/下载/桌面/临时目录
+    // (旧实现漏了这一步 —— 前端可指示写任意路径)。
+    ensure_path_allowed(&path)?;
     let csv = export_logs_csv(state, server_id).await?;
     let content = format!("\u{FEFF}{}", csv);
     std::fs::write(&path, content).map_err(|e| format!("写入 CSV 失败: {e}"))

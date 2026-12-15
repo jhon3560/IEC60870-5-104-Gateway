@@ -40,6 +40,18 @@ pub fn verify_password(pwd: &str, hash: &str) -> bool {
         .is_some()
 }
 
+/// 用户不存在时也走一遍 argon2(对一个固定的假哈希校验), 让"用户名不存在"与
+/// "密码错误"两条路径耗时相近 —— 否则靠响应时间就能枚举有效用户名(2026-12 审计)。
+fn verify_password_dummy(pwd: &str) {
+    // 现算一个真实的 argon2 哈希(只做一次)再校验, 这样参数与真实校验完全一致,
+    // 耗时才对齐; 该哈希不对应任何账户。
+    static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let h = DUMMY.get_or_init(|| hash_password("iec104sim-dummy-password-never-matches").unwrap_or_default());
+    if !h.is_empty() {
+        let _ = verify_password(pwd, h);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 会话
 // ---------------------------------------------------------------------------
@@ -59,7 +71,16 @@ pub struct AuthManager {
     /// 连续 5 次失败锁 60 秒;gc 清理超 1 小时未活动的项;
     /// P2-38: 表容量封顶 MAX_FAIL_ENTRIES,超限淘汰最旧键。
     fails: RwLock<HashMap<(String, String), (u32, Instant)>>,
+    /// 同一 IP 的总失败次数(跨用户名): 防止换着用户名刷 argon2 烧 CPU
+    /// (每个用户名 5 次/分 的限制拦不住"每个用户名试 5 次就换下一个")。
+    fails_by_ip: RwLock<HashMap<String, (u32, Instant)>>,
 }
+
+/// 单 (ip, username) 60 秒内最多失败次数。
+const MAX_FAILS_PER_KEY: u32 = 5;
+/// 单 IP 60 秒内总失败次数上限(跨用户名)。
+const MAX_FAILS_PER_IP: u32 = 30;
+const FAIL_WINDOW: Duration = Duration::from_secs(60);
 
 impl AuthManager {
     pub fn new(db: Arc<Database>) -> Arc<Self> {
@@ -67,6 +88,7 @@ impl AuthManager {
             db,
             sessions: RwLock::new(HashMap::new()),
             fails: RwLock::new(HashMap::new()),
+            fails_by_ip: RwLock::new(HashMap::new()),
         });
         am.ensure_default_user();
         am
@@ -106,15 +128,57 @@ impl AuthManager {
         }
     }
 
-    /// 校验用户名密码;成功返回 session_id。失败限速 5 次/60 秒。
+    /// 记一次登录失败: 更新 (ip, username) 与 ip 两级计数并封顶淘汰。
+    fn note_failure(&self, ip: &str, username: &str) {
+        let mut fails = self.fails.write().unwrap();
+        let key = (ip.to_string(), username.to_string());
+        let e = fails.entry(key).or_insert((0, Instant::now()));
+        e.0 += 1;
+        e.1 = Instant::now();
+        // P2-38: 表容量上限 —— (ip, username) 组合可被海量用户名撑大,
+        // 超限淘汰最旧一条(刚写入的是最新,不会被误删)。
+        if fails.len() > MAX_FAIL_ENTRIES {
+            if let Some(oldest_key) = fails
+                .iter()
+                .min_by_key(|(_, (_, last))| *last)
+                .map(|(k, _)| k.clone())
+            {
+                fails.remove(&oldest_key);
+            }
+        }
+        drop(fails);
+        let mut by_ip = self.fails_by_ip.write().unwrap();
+        let e = by_ip.entry(ip.to_string()).or_insert((0, Instant::now()));
+        e.0 += 1;
+        e.1 = Instant::now();
+        if by_ip.len() > MAX_FAIL_ENTRIES {
+            if let Some(oldest) = by_ip.iter().min_by_key(|(_, (_, last))| *last).map(|(k, _)| k.clone()) {
+                by_ip.remove(&oldest);
+            }
+        }
+    }
+
+    /// 校验用户名密码;成功返回 session_id。
+    /// 失败限速: 单 (ip, username) 5 次/60 秒;单 IP 30 次/60 秒(跨用户名)。
     pub fn login(&self, ip: &str, username: &str, password: &str) -> Result<String, String> {
         // 限速检查
         {
             let fails = self.fails.read().unwrap();
             let key = (ip.to_string(), username.to_string());
             if let Some((n, last)) = fails.get(&key) {
-                if *n >= 5 && last.elapsed() < Duration::from_secs(60) {
-                    return Err(format!("登录失败次数过多,请 {} 秒后再试", (60 - last.elapsed().as_secs()).max(1)));
+                if *n >= MAX_FAILS_PER_KEY && last.elapsed() < FAIL_WINDOW {
+                    return Err(format!(
+                        "登录失败次数过多,请 {} 秒后再试",
+                        (FAIL_WINDOW.as_secs() - last.elapsed().as_secs()).max(1)
+                    ));
+                }
+            }
+            if let Some((n, last)) = self.fails_by_ip.read().unwrap().get(ip) {
+                if *n >= MAX_FAILS_PER_IP && last.elapsed() < FAIL_WINDOW {
+                    return Err(format!(
+                        "该来源登录失败过于频繁,请 {} 秒后再试",
+                        (FAIL_WINDOW.as_secs() - last.elapsed().as_secs()).max(1)
+                    ));
                 }
             }
         }
@@ -129,30 +193,20 @@ impl AuthManager {
                 |r| r.get(0),
             )
             .ok();
-        let ok = hash
-            .as_deref()
-            .map(|h| verify_password(password, h))
-            .unwrap_or(false);
-        if !ok {
-            let mut fails = self.fails.write().unwrap();
-            let key = (ip.to_string(), username.to_string());
-            let e = fails.entry(key).or_insert((0, Instant::now()));
-            e.0 += 1;
-            e.1 = Instant::now();
-            // P2-38: 表容量上限 —— (ip, username) 组合可被海量用户名撑大,
-            // 超限淘汰最旧一条(刚写入的是最新,不会被误删)。
-            if fails.len() > MAX_FAIL_ENTRIES {
-                if let Some(oldest_key) = fails
-                    .iter()
-                    .min_by_key(|(_, (_, last))| *last)
-                    .map(|(k, _)| k.clone())
-                {
-                    fails.remove(&oldest_key);
-                }
+        let ok = match hash.as_deref() {
+            Some(h) => verify_password(password, h),
+            None => {
+                // 与"密码错误"路径耗时对齐(防用户名枚举计时侧信道)。
+                verify_password_dummy(password);
+                false
             }
+        };
+        if !ok {
+            self.note_failure(ip, username);
             return Err("用户名或密码错误".into());
         }
         self.fails.write().unwrap().remove(&(ip.to_string(), username.to_string()));
+        self.fails_by_ip.write().unwrap().remove(ip);
 
         // 签发会话(票据即 session_id,可作 Bearer 用于桌面壳跨源访问)。
         let default_pwd = self.using_default_password(username);
@@ -294,6 +348,25 @@ mod tests {
     }
 
     #[test]
+    fn login_unknown_user_still_costs_argon2_time() {
+        use std::time::Instant;
+        let db = Arc::new(Database::open(std::env::temp_dir().join(format!("auth_dummy_{}.db", std::process::id()))).unwrap());
+        let auth = AuthManager::new(db);
+        // 已知用户错密码
+        let t0 = Instant::now();
+        let _ = auth.login("1.1.1.1", "admin", "wrong-password");
+        let known = t0.elapsed();
+        // 未知用户: 也必须走一遍 argon2(耗时同量级, 否则可枚举用户名)
+        let t1 = Instant::now();
+        let _ = auth.login("1.1.1.2", "no-such-user-xyz", "wrong-password");
+        let unknown = t1.elapsed();
+        assert!(
+            unknown.as_millis() >= known.as_millis() / 2 && unknown.as_millis() >= 1,
+            "未知用户路径耗时应与已知用户同量级(known={known:?}, unknown={unknown:?})"
+        );
+    }
+
+    #[test]
     fn login_rate_limit() {
         let db = Arc::new(Database::open_in_memory().unwrap());
         let am = AuthManager::new(db);
@@ -315,10 +388,12 @@ mod tests {
         let db = Arc::new(Database::open_in_memory().unwrap());
         let am = AuthManager::new(db);
         // 灌入超过上限的不同 (ip, username) 失败组合(每个键独立计数)。
+        // 直接灌计数(login 每次失败都要跑 argon2, 4160 次会跑几分钟;
+        // 这里要测的是"表封顶+淘汰", 与 argon2 无关)。
         for i in 0..(MAX_FAIL_ENTRIES + 64) {
             let ip = format!("10.0.{}.{}", i / 250, i % 250);
             let user = format!("u{i}");
-            assert!(am.login(&ip, &user, "bad").is_err(), "第 {i} 次失败应报错");
+            am.note_failure(&ip, &user);
         }
         let n = am.fails.read().unwrap().len();
         assert!(n <= MAX_FAIL_ENTRIES, "fails 表不得超上限,实际 {n}");
