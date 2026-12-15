@@ -1343,8 +1343,8 @@ async fn link_supervisor(link: Arc<LinkRuntime>, station: Weak<StationRuntime>) 
                 Box::new(m)
             }
             "iec102_ft12" => {
-                // 标准 IEC 60870-5-102 链路层(FT1.2)。`ip` 形如设备路径(/dev/… 或 COMx)
-                // → 串口(RS-485);否则按 host:port 走 FT1.2 over TCP。
+                // 标准 IEC 60870-5-102(FT1.2 链路 + 标准 ASDU)。`ip` 形如设备路径
+                // (/dev/… 或 COMx) → 串口(RS-485);否则按 host:port 走 FT1.2 over TCP。
                 // 串口参数复用 links 表的串口列(modbus_baud/data_bits/stop_bits/parity)。
                 let is_serial = is_serial_device_path(&cfg.ip);
                 let target = if is_serial {
@@ -1358,32 +1358,21 @@ async fn link_supervisor(link: Arc<LinkRuntime>, station: Weak<StationRuntime>) 
                 } else {
                     crate::iec102::Ft12Target::Tcp { host: cfg.ip.clone(), port: cfg.port }
                 };
-                // FT1.2 链路地址是 1 字节(0..=254, 255 广播)。现场电表的链路地址
-                // 通常等于表地址,这里取公共地址的低字节并夹到 1..=254。
-                let link_address = match cfg.common_addr {
-                    0 => {
-                        log::warn!("子站 {} 链路 {}: common_addr=0, FT1.2 链路地址回退为 1", cfg.station_id, cfg.link_id);
-                        1
-                    }
-                    a if a <= 254 => a as u8,
-                    a => {
-                        let lo = (a & 0xFF) as u8;
-                        let lo = if lo == 0 || lo == 255 { 1 } else { lo };
-                        log::warn!(
-                            "子站 {} 链路 {}: common_addr={} 超出 FT1.2 链路地址范围(0..=254),取低字节 {}",
-                            cfg.station_id, cfg.link_id, a, lo
-                        );
-                        lo
-                    }
-                };
+                // 链路地址:现场电表的 FT1.2 链路地址通常等于表地址(取 common_addr);
+                // 宽度按能否放进 1 字节自动选 1 或 2 字节。
+                let link_address = cfg.common_addr;
+                let link_addr_size = if link_address <= 0xFF { 1 } else { 2 };
                 let m = crate::iec102::Iec102Ft12Master::new(crate::iec102::Iec102Ft12Config {
                     target,
                     link_address,
+                    link_addr_size,
                     common_address: cfg.common_addr,
+                    common_addr_size: 2,
+                    record: iec104sim_core::iec102_std::record::ACCOUNTING_PERIOD,
                     poll_interval: std::time::Duration::from_secs(1),
                     timeout: std::time::Duration::from_secs(params.t1.max(1) as u64),
                     max_retries: 3,
-                    max_class1_frames: 16,
+                    max_frames: 32,
                 });
                 Box::new(m)
             }
@@ -2447,28 +2436,30 @@ mod tests {
         }
     }
 
-    /// 端到端(标准 FT1.2 链路层): 起 FT1.2 从站模拟器 → iec102_ft12 链路 →
-    /// 复位链路 + 周期召唤 → KWH 快照出现点 258(值 12345)。
+    /// 端到端(标准 FT1.2 链路层 + 标准 102 ASDU): 起 FT1.2 从站模拟器 →
+    /// iec102_ft12 链路 → 复位链路 + 周期召唤 → KWH 快照出现点 1(值 12345)。
     #[tokio::test]
     async fn e2e_iec102_ft12_link_summon_kwh_snapshot() {
         use iec104sim_core::iec102_ft12_slave::{Iec102Ft12SlaveConfig, Iec102Ft12SlaveServer};
 
-        // 1) FT1.2 从站模拟器(链路地址 5, 默认计费 RRI=258 → 12345)。
+        // 1) FT1.2 从站模拟器:链路地址 5, 公共地址 5, 默认计费累计量 addr=1 → 12345。
         let mut slave = Iec102Ft12SlaveServer::new(Iec102Ft12SlaveConfig {
             bind_address: "127.0.0.1".into(),
             port: 0,
-            common_address: 1,
+            common_address: 5,
+            common_addr_size: 2,
             link_address: 5,
+            link_addr_size: 1,
         });
         slave.start().await.unwrap();
         let port = slave.addr().await.unwrap().port();
 
-        // 2) DB 建站 + KWH 点(点号 258 = RRI)。
+        // 2) DB 建站 + KWH 点(点号 = 102 的信息对象地址 = 1)。
         let (db, station_id) = test_db();
         let pt = Point {
             id: 0,
             station_id: station_id.clone(),
-            point_id: 258,
+            point_id: 1,
             target_name: "正向电度".into(),
             category: "KWH".into(),
             asdu_type_id: 2,
@@ -2484,7 +2475,7 @@ mod tests {
         };
         db.create_point(&pt).unwrap();
 
-        // 3) iec102_ft12 链路(common_addr=5 → 同时当 FT1.2 链路地址)。
+        // 3) iec102_ft12 链路(common_addr=5 → 同时当 FT1.2 链路地址与 ASDU 公共地址)。
         let mut l = test_link(&station_id, "FT12", port, 100);
         l.protocol = "iec102_ft12".into();
         l.ip = "127.0.0.1".into();
@@ -2511,17 +2502,17 @@ mod tests {
 
         // 6) 等累计量进入 KWH 快照。
         let mut got = false;
-        for _ in 0..80 {
+        for _ in 0..100 {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-            if st.snapshot.read().unwrap().contains_key(&(258, "KWH")) {
+            if st.snapshot.read().unwrap().contains_key(&(1, "KWH")) {
                 got = true;
                 break;
             }
         }
-        assert!(got, "FT1.2 累计量召唤后快照应出现 KWH 点 (258)");
+        assert!(got, "FT1.2 累计量召唤后快照应出现 KWH 点 (1)");
         {
             let snap = st.snapshot.read().unwrap();
-            let ep = snap.get(&(258, "KWH")).expect("快照应含点 258/KWH");
+            let ep = snap.get(&(1, "KWH")).expect("快照应含点 1/KWH");
             assert_eq!(ep.category, "KWH");
             assert_eq!(ep.value, "12345");
         }

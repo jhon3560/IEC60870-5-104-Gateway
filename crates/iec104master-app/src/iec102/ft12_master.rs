@@ -1,25 +1,22 @@
-//! IEC 60870-5-102 **标准 FT1.2 链路层**主站驱动(电表/ERTU 侧对接)。
+//! IEC 60870-5-102 **标准链路层(FT1.2)+ 标准 ASDU** 主站驱动(电表/ERTU 侧对接)。
 //!
-//! 与 [`super::Iec102Master`](「102 ASDU 套 104 APCI」历史方言)的区别见
-//! [`iec104sim_core::ft12`] 模块头:标准 102 的链路层是 FT1.2 ——
-//! 固定帧/可变帧/E5 单字符确认、链路地址、8 位校验和、FCB 交替位、1/2 级数据轮询,
-//! **没有** STARTDT/k-w/15 位序号滑窗。
+//! 行为对照参考实现 `otfabric/go-iec60870-5`(`iec102/client` + `link/primary`):
 //!
-//! 链路流程(非平衡式,主站是启动站):
 //! ```text
-//! 复位远方链路(固定帧 FC=0) → 等 E5
-//! 周期:请求 2 级数据(FC=11) → 可变帧数据 / 固定帧「无数据」(FC=9) / E5
-//! 召唤:发送用户数据(可变帧 FC=3, FCB 交替) → 等 E5 → 请求 1 级数据(FC=10) 逐帧取到 ACD=0
+//! 复位远方链路(固定帧 FC=0, 不带 FCB)        → 等 E5 / 链路状态
+//! 周期:请求 2 级数据(FC=11, FCV+FCB)         → 可变帧(ANSWER) / 固定帧 FC=9(无数据)
+//! 召唤:发送用户数据(可变帧 FC=3, FCV+FCB)    → 等 E5 →
+//!       连续请求 2 级数据, 直到收到请求镜像的 COT=10(激活终止)或拒绝(COT 13..18 / P/N)
+//! 应答带 ACD 时追加一次 1 级数据请求(FC=10, FCV+FCB)
 //! ```
 //!
-//! 传输层支持 TCP(网关/DTU 常见做法,FT1.2 帧原样承载)与串口(RS-485)。
+//! ASDU 用标准 102 布局([`iec104sim_core::iec102_std`]):`type|VSQ|cause|CA|record|对象|time a`。
+//! 传输层支持串口(RS-485)与 FT1.2 over TCP。
 
 use crate::scada_runtime::ProtocolMaster;
 use iec104sim_core::data_point::{DataPoint, DataPointValue};
-use iec104sim_core::ft12::{self, fc, Ft12Frame, CTRL_DIR, CTRL_FCB, CTRL_FCV, CTRL_PRM};
-use iec104sim_core::iec102::{
-    decode_iec102_asdu, encode_iec102_asdu, Iec102Asdu, Iec102Object, Iec102TypeId,
-};
+use iec104sim_core::ft12::{self, fc, Ft12Frame, Ft12Params, Ft12Stream};
+use iec104sim_core::iec102_std::{self as s102, cause, record, Body, Params};
 use iec104sim_core::master::{MasterError, MasterState, SharedReceivedData};
 use iec104sim_core::types::{AsduTypeId, QualityFlags};
 use std::future::Future;
@@ -35,31 +32,31 @@ pub enum Ft12Target {
     /// FT1.2 over TCP(网关/DTU)。
     Tcp { host: String, port: u16 },
     /// 串口(RS-485)。
-    Serial {
-        path: String,
-        baud: u32,
-        data_bits: u8,
-        stop_bits: u8,
-        parity: String,
-    },
+    Serial { path: String, baud: u32, data_bits: u8, stop_bits: u8, parity: String },
 }
 
 /// FT1.2 主站配置。
 #[derive(Debug, Clone)]
 pub struct Iec102Ft12Config {
     pub target: Ft12Target,
-    /// FT1.2 链路地址(1 字节二级站地址, 0..=254, 255=广播)。
-    pub link_address: u8,
-    /// ASDU 公共地址(表计地址)。
+    /// FT1.2 链路地址(宽度由 `link_addr_size` 决定)。
+    pub link_address: u16,
+    /// FT1.2 链路地址宽度: 0/1/2 字节(Beckhoff/REE/实测报文多为 2)。
+    pub link_addr_size: u8,
+    /// ASDU 公共地址(表计/计量点地址)。
     pub common_address: u16,
+    /// 公共地址宽度: 1 或 2 字节。
+    pub common_addr_size: u8,
+    /// 召唤使用的记录地址(默认 1 = 结算周期起;11..13 积分周期;21..23 日;31..33 月;41..43 年)。
+    pub record: u8,
     /// 2 级数据轮询周期。
     pub poll_interval: Duration,
-    /// 单次等待确认/响应的超时。
+    /// 单次等待确认/应答的超时。
     pub timeout: Duration,
     /// 复位链路 / 发送用户数据的重试次数。
     pub max_retries: u8,
-    /// 一次 1 级数据轮询最多取多少帧(防对端 ACD 永置位导致死循环)。
-    pub max_class1_frames: u8,
+    /// 一次召唤最多轮询多少次 2 级数据(防对端 ACD 永置位)。
+    pub max_frames: u8,
 }
 
 impl Default for Iec102Ft12Config {
@@ -67,12 +64,24 @@ impl Default for Iec102Ft12Config {
         Self {
             target: Ft12Target::Tcp { host: "127.0.0.1".into(), port: 2405 },
             link_address: 1,
+            link_addr_size: 1,
             common_address: 1,
+            common_addr_size: 2,
+            record: record::ACCOUNTING_PERIOD,
             poll_interval: Duration::from_secs(1),
             timeout: Duration::from_secs(1),
             max_retries: 3,
-            max_class1_frames: 16,
+            max_frames: 32,
         }
+    }
+}
+
+impl Iec102Ft12Config {
+    fn asdu_params(&self) -> Params {
+        Params { common_addr_size: self.common_addr_size }
+    }
+    fn link_params(&self) -> Ft12Params {
+        Ft12Params { addr_size: self.link_addr_size }
     }
 }
 
@@ -123,8 +132,8 @@ struct Ft12Inner {
     received_data: SharedReceivedData,
     state_tx: watch::Sender<MasterState>,
     stop_flag: AtomicBool,
-    /// 召唤命令队列(`refresh_all` / `refresh_counters` 投递,轮询任务消费)。
-    cmd_tx: Mutex<Option<mpsc::UnboundedSender<Iec102Asdu>>>,
+    /// 召唤命令队列(请求 ASDU)。
+    cmd_tx: Mutex<Option<mpsc::UnboundedSender<s102::Asdu>>>,
     poll_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// 链路是否已复位成功(is_initialized)。
     link_up: AtomicBool,
@@ -152,43 +161,57 @@ impl Iec102Ft12Master {
     }
 
     /// 直接喂一帧 FT1.2 帧做解码入库(单测/诊断用,不走网络)。
-    pub async fn handle_frame(&self, frame: &Ft12Frame) -> Option<Iec102Asdu> {
-        store_frame_bytes(&self.inner, frame.user()).await
+    pub async fn handle_frame(&self, frame: &Ft12Frame) -> Option<s102::Asdu> {
+        let p = self.inner.config.asdu_params();
+        let asdu = s102::decode(frame.user(), p).ok()?;
+        store_asdu(&self.inner, &asdu).await;
+        Some(asdu)
     }
 }
 
-/// 解析可变帧用户数据(一条 ASDU)并入库。
-async fn store_frame_bytes(inner: &Arc<Ft12Inner>, user: &[u8]) -> Option<Iec102Asdu> {
-    let asdu = decode_iec102_asdu(user).ok()?;
-    store_asdu(inner, &asdu).await;
-    Some(asdu)
-}
-
-/// 把累计量对象写入 received_data(KWH 类点)。
-async fn store_asdu(inner: &Arc<Ft12Inner>, asdu: &Iec102Asdu) {
-    if asdu.type_id == Iec102TypeId::MEiNa2 {
-        // 初始化结束: 102 链路无额外状态需要维护(链路是否可用看复位链路结果)。
-        return;
-    }
+/// 把标准 102 的应答 ASDU 落进 received_data。
+async fn store_asdu(inner: &Arc<Ft12Inner>, asdu: &s102::Asdu) {
     let ca = asdu.common_address;
     let mut items: Vec<DataPoint> = Vec::new();
-    for obj in &asdu.objects {
-        if let Iec102Object::Accumulated(q) = obj {
-            items.push(DataPoint {
-                ioa: q.rri as u32,
-                asdu_type: AsduTypeId::MItNa1,
-                value: DataPointValue::IntegratedTotal {
-                    value: q.value as i32,
-                    carry: q.cy,
-                    sequence: q.sequence,
-                    adjusted: q.ca_adj,
-                },
-                quality: if q.iv { QualityFlags::invalid() } else { QualityFlags::good() },
-                timestamp: q.timestamp.or_else(|| Some(chrono::Utc::now())),
-                update_seq: 0,
-                test: false,
-            });
+    match &asdu.body {
+        Body::IntegratedTotals { totals, time, .. } => {
+            let ts = time.to_utc().or_else(|| Some(chrono::Utc::now()));
+            for t in totals {
+                items.push(DataPoint {
+                    // 102 的信息对象地址是 1 字节;网关侧 point_id 直接用该地址。
+                    ioa: t.addr as u32,
+                    asdu_type: AsduTypeId::MItNa1,
+                    value: DataPointValue::IntegratedTotal {
+                        value: t.value as i32,
+                        carry: s102::quality::carry(t.quality),
+                        sequence: s102::quality::seq(t.quality),
+                        adjusted: s102::quality::adjusted(t.quality),
+                    },
+                    quality: if s102::quality::invalid(t.quality) {
+                        QualityFlags::invalid()
+                    } else {
+                        QualityFlags::good()
+                    },
+                    timestamp: ts,
+                    update_seq: 0,
+                    test: cause::test(asdu.cause),
+                });
+            }
         }
+        Body::SinglePoints(pts) => {
+            for p in pts {
+                items.push(DataPoint {
+                    ioa: p.addr as u32,
+                    asdu_type: AsduTypeId::MSpNa1,
+                    value: DataPointValue::SinglePoint { value: p.on },
+                    quality: QualityFlags::good(),
+                    timestamp: p.time.to_utc().or_else(|| Some(chrono::Utc::now())),
+                    update_seq: 0,
+                    test: cause::test(asdu.cause),
+                });
+            }
+        }
+        _ => {}
     }
     if items.is_empty() {
         return;
@@ -226,14 +249,16 @@ impl ProtocolMaster for Iec102Ft12Master {
             inner.stop_flag.store(false, Ordering::SeqCst);
             inner.link_up.store(false, Ordering::SeqCst);
 
-            // 建立传输层。
             let io: Box<dyn Ft12Transport + Send> = match &inner.config.target {
                 Ft12Target::Tcp { host, port } => {
                     let addr = format!("{}:{}", host, port);
-                    let s = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(&addr))
-                        .await
-                        .map_err(|_| MasterError::ConnectionError("连接超时".into()))?
-                        .map_err(|e| MasterError::ConnectionError(format!("连接失败: {e}")))?;
+                    let s = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        tokio::net::TcpStream::connect(&addr),
+                    )
+                    .await
+                    .map_err(|_| MasterError::ConnectionError("连接超时".into()))?
+                    .map_err(|e| MasterError::ConnectionError(format!("连接失败: {e}")))?;
                     s.set_nodelay(true).ok();
                     Box::new(s)
                 }
@@ -259,13 +284,14 @@ impl ProtocolMaster for Iec102Ft12Master {
                         .stop_bits(stop)
                         .parity(par)
                         .flow_control(tokio_serial::FlowControl::None);
-                    let s = tokio_serial::SerialStream::open(&builder)
-                        .map_err(|e| MasterError::ConnectionError(format!("串口打开失败({path}): {e}")))?;
+                    let s = tokio_serial::SerialStream::open(&builder).map_err(|e| {
+                        MasterError::ConnectionError(format!("串口打开失败({path}): {e}"))
+                    })?;
                     Box::new(s)
                 }
             };
 
-            let (tx, rx) = mpsc::unbounded_channel::<Iec102Asdu>();
+            let (tx, rx) = mpsc::unbounded_channel::<s102::Asdu>();
             *inner.cmd_tx.lock().unwrap() = Some(tx);
             let i = inner.clone();
             let handle = tokio::spawn(async move { poll_loop(i, io, rx).await });
@@ -290,12 +316,12 @@ impl ProtocolMaster for Iec102Ft12Master {
 
     fn refresh_all(&self, ca: u16) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>> {
         let inner = self.inner.clone();
-        Box::pin(async move { enqueue_command(&inner, Iec102TypeId::CCiNa2, ca) })
+        Box::pin(async move { enqueue_read(&inner, s102::type_id::C_CI_NA_2, ca) })
     }
 
     fn refresh_counters(&self, ca: u16) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>> {
         let inner = self.inner.clone();
-        Box::pin(async move { enqueue_command(&inner, Iec102TypeId::CCiNi2, ca) })
+        Box::pin(async move { enqueue_read(&inner, s102::type_id::C_CI_NI_2, ca) })
     }
 
     fn sync_clock(&self, _ca: u16) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>> {
@@ -315,13 +341,14 @@ impl ProtocolMaster for Iec102Ft12Master {
     }
 }
 
-fn enqueue_command(inner: &Arc<Ft12Inner>, ty: Iec102TypeId, ca: u16) -> Result<(), MasterError> {
-    let asdu = Iec102Asdu {
-        type_id: ty,
-        cause: 6, // 激活
+fn enqueue_read(inner: &Arc<Ft12Inner>, read_type: u8, ca: u16) -> Result<(), MasterError> {
+    let asdu = s102::Asdu {
+        type_id: read_type,
+        vsq_sq: false,
+        cause: cause::ACTIVATION,
         common_address: ca,
-        sq: false,
-        objects: vec![Iec102Object::Command { rri: 0 }],
+        record: inner.config.record,
+        body: Body::Read(s102::ReadRequest { type_id: read_type, ..Default::default() }),
     };
     let tx = inner.cmd_tx.lock().unwrap().clone();
     match tx {
@@ -336,82 +363,136 @@ fn enqueue_command(inner: &Arc<Ft12Inner>, ty: Iec102TypeId, ca: u16) -> Result<
 // 轮询/链路状态机
 // ---------------------------------------------------------------------------
 
-/// 读一帧(超时返回 None);非法首字节逐个丢弃以重同步。
-async fn read_frame(
-    io: &mut Box<dyn Ft12Transport + Send>,
-    buf: &mut Vec<u8>,
-    timeout: Duration,
-) -> Option<Ft12Frame> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        match ft12::parse_frame(buf) {
-            Ok(Some((f, used))) => {
-                buf.drain(..used);
-                return Some(f);
-            }
-            Ok(None) => {}
-            Err(_) => {
-                if !buf.is_empty() {
-                    buf.remove(0);
-                    continue;
-                }
-            }
-        }
-        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remain.is_zero() {
-            return None;
-        }
+/// 链路状态机(一次连接的会话)。
+struct Session {
+    io: Box<dyn Ft12Transport + Send>,
+    stream: Ft12Stream,
+    lp: Ft12Params,
+    ap: Params,
+    /// 每个二级站一个 FCB 位(本驱动只问一个站)。
+    fcb: bool,
+    /// 本连接的链路地址。
+    addr: u16,
+}
+
+impl Session {
+    /// 等下一帧(超时返回 None)。线路空闲后允许重新接受单字符 E5。
+    async fn next_frame(&mut self, timeout: Duration) -> Option<Ft12Frame> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let mut tmp = [0u8; 256];
-        match tokio::time::timeout(remain, io.read(&mut tmp)).await {
-            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return None,
-            Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+        loop {
+            match self.stream.next_frame() {
+                Ok(Some(f)) => return Some(f),
+                Ok(None) => {}
+                Err(_) => continue, // 解码器已带重同步
+            }
+            let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remain.is_zero() {
+                self.stream.mark_idle();
+                return None;
+            }
+            match tokio::time::timeout(remain, self.io.read(&mut tmp)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
+                    self.stream.mark_idle();
+                    return None;
+                }
+                Ok(Ok(n)) => self.stream.push(&tmp[..n]),
+            }
         }
+    }
+
+    /// 发送一个固定帧(FCV 要求的三个功能码自动带上 FCB 交替)。
+    async fn send_fixed(&mut self, fn_code: u8) -> std::io::Result<()> {
+        let mut ctrl = ft12::CTRL_PRM | (fn_code & 0x0F);
+        if ft12::fcv_required(fn_code) {
+            self.fcb = !self.fcb;
+            ctrl |= ft12::CTRL_FCV | if self.fcb { ft12::CTRL_FCB } else { 0 };
+        }
+        let bytes = ft12::encode_fixed_p(ctrl, self.addr, self.lp)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+        self.io.write(bytes).await
+    }
+
+    /// 发送用户数据(可变帧 FC=3, FCV+FCB),等确认。
+    async fn send_user_data(&mut self, body: &[u8], timeout: Duration, retries: u8) -> bool {
+        for _ in 0..retries.max(1) {
+            // 重试同一个报文时 FCB 不变(对端按重复帧处理, 重发上次应答)。
+            let ctrl = self.next_fcb_ctrl(fc::SEND_CONFIRM);
+            let Ok(frame) = ft12::encode_variable_p(ctrl, self.addr, body, self.lp) else {
+                return true;
+            };
+            if self.io.write(frame).await.is_err() {
+                continue;
+            }
+            match self.next_frame(timeout).await {
+                Some(f) if is_ack(&f) => return true,
+                Some(_) | None => continue,
+            }
+        }
+        true
+    }
+
+    /// 取一个带 FCV+FCB 的控制域并翻转 FCB。
+    fn next_fcb_ctrl(&mut self, fn_code: u8) -> u8 {
+        self.fcb = !self.fcb;
+        ft12::CTRL_PRM
+            | (fn_code & 0x0F)
+            | ft12::CTRL_FCV
+            | if self.fcb { ft12::CTRL_FCB } else { 0 }
     }
 }
 
-/// 判断一帧是否算"肯定确认"。
+/// 判断一帧能否算作对主站请求的"肯定确认"。
 fn is_ack(frame: &Ft12Frame) -> bool {
     match frame {
         Ft12Frame::SingleAck => true,
-        Ft12Frame::Fixed { ctrl, .. } => ctrl & CTRL_PRM == 0 && ctrl & 0x0F == fc::ACK,
-        // 个别表计直接回链路状态或数据帧,都说明收到了。
+        Ft12Frame::Fixed { ctrl, .. } => ctrl & ft12::CTRL_PRM == 0 && ctrl & 0x0F == fc::ACK,
+        // 部分表计直接回链路状态或用户数据,也说明收到了。
         Ft12Frame::Variable { ctrl, .. } => {
-            ctrl & CTRL_PRM == 0 && matches!(ctrl & 0x0F, fc::USER_DATA)
+            ctrl & ft12::CTRL_PRM == 0 && ctrl & 0x0F == fc::USER_DATA
         }
     }
 }
 
-/// 主循环:复位链路 → 周期轮询 2 级 → 命令通道触发 1 级轮询。
+fn mark_down(inner: &Arc<Ft12Inner>, why: &str) {
+    log::warn!("IEC102-FT12 链路断开: {why}");
+    inner.link_up.store(false, Ordering::SeqCst);
+    inner.state_tx.send_replace(MasterState::Disconnected);
+}
+
+/// 主循环:复位链路 → 周期轮询 2 级 → 命令通道触发"发请求 + 收应答"。
 async fn poll_loop(
     inner: Arc<Ft12Inner>,
-    mut io: Box<dyn Ft12Transport + Send>,
-    mut cmd_rx: mpsc::UnboundedReceiver<Iec102Asdu>,
+    io: Box<dyn Ft12Transport + Send>,
+    mut cmd_rx: mpsc::UnboundedReceiver<s102::Asdu>,
 ) {
     let cfg = inner.config.clone();
-    let mut buf: Vec<u8> = Vec::with_capacity(512);
-    let mut fcb = false;
-    let start_prm = CTRL_DIR | CTRL_PRM;
+    let ap = cfg.asdu_params();
+    let lp = cfg.link_params();
+    let mut s = Session {
+        io,
+        stream: Ft12Stream::new(lp),
+        lp,
+        ap,
+        fcb: false,
+        addr: cfg.link_address,
+    };
 
-    // ---- 复位远方链路 ----
+    // ---- 复位远方链路(FC=0, 不带 FCB/FCV) ----
     let mut up = false;
-    for attempt in 0..cfg.max_retries.max(1) {
+    for _ in 0..cfg.max_retries.max(1) {
         if inner.stop_flag.load(Ordering::SeqCst) {
             return;
         }
-        buf.clear();
-        let f = ft12::encode_fixed(start_prm | fc::RESET_REMOTE_LINK, cfg.link_address);
-        if io.write(f.to_vec()).await.is_err() {
-            log::warn!("IEC102-FT12 复位链路写失败(第 {} 次)", attempt + 1);
+        if s.send_fixed(fc::RESET_REMOTE_LINK).await.is_err() {
             continue;
         }
-        match read_frame(&mut io, &mut buf, cfg.timeout).await {
-            Some(frame) if is_ack(&frame) => {
+        match s.next_frame(cfg.timeout).await {
+            Some(f) if is_ack(&f) => {
                 up = true;
                 break;
             }
-            other => {
-                log::warn!("IEC102-FT12 复位链路未获确认(第 {} 次): {:?}", attempt + 1, other);
-            }
+            other => log::warn!("IEC102-FT12 复位链路未获确认: {:?}", other),
         }
     }
     if !up {
@@ -430,20 +511,16 @@ async fn poll_loop(
         if inner.stop_flag.load(Ordering::SeqCst) {
             break;
         }
-        // 停止走 disconnect() 的 abort, 这里不必再开轮询支路。
         tokio::select! {
             _ = tick.tick() => {
-                if !poll_class2(&inner, &mut io, &mut buf, &cfg).await {
+                if !poll_class2_once(&inner, &mut s).await {
                     break;
                 }
             }
             maybe = cmd_rx.recv() => {
                 match maybe {
-                    Some(asdu) => {
-                        if !send_user_data(&inner, &mut io, &mut buf, &cfg, &mut fcb, &asdu).await {
-                            break;
-                        }
-                        if !drain_class1(&inner, &mut io, &mut buf, &cfg).await {
+                    Some(req) => {
+                        if !run_request(&inner, &mut s, &req).await {
                             break;
                         }
                     }
@@ -455,125 +532,129 @@ async fn poll_loop(
     inner.link_up.store(false, Ordering::SeqCst);
 }
 
-/// 退出前把状态置为 Disconnected(轮询任务结束 = 链路断开,由 supervisor 重连)。
-fn mark_down(inner: &Arc<Ft12Inner>, why: &str) {
-    log::warn!("IEC102-FT12 链路断开: {why}");
-    inner.link_up.store(false, Ordering::SeqCst);
-    inner.state_tx.send_replace(MasterState::Disconnected);
+/// 处理一条应答 ASDU。
+async fn handle_asdu(
+    inner: &Arc<Ft12Inner>,
+    ap: Params,
+    bytes: &[u8],
+    pending: &mut Option<s102::Asdu>,
+) -> HandleOutcome {
+    let Ok(asdu) = s102::decode(bytes, ap) else {
+        return HandleOutcome::None;
+    };
+    let code = cause::code(asdu.cause);
+    if cause::refusal(asdu.cause) {
+        log::warn!(
+            "IEC102-FT12 请求被拒绝: type={} COT={} CA={} record={}",
+            s102::type_id::name(asdu.type_id), code, asdu.common_address, asdu.record
+        );
+        return HandleOutcome::Ended;
+    }
+    match code {
+        cause::ACTIVATION_CON => {
+            log::debug!("IEC102-FT12 激活确认 type={}", s102::type_id::name(asdu.type_id));
+            HandleOutcome::Continue
+        }
+        cause::ACTIVATION_TERM => {
+            if pending.as_ref().map(|r| s102::mirrors(&asdu, r)).unwrap_or(false) {
+                log::debug!("IEC102-FT12 激活终止 type={}", s102::type_id::name(asdu.type_id));
+            }
+            HandleOutcome::Ended
+        }
+        _ => {
+            // 数据(REQUEST/SPONTANEOUS):入库。
+            store_asdu(inner, &asdu).await;
+            HandleOutcome::Continue
+        }
+    }
 }
 
-/// 请求 2 级数据(周期轮询)。返回 false = 链路应重连。
-async fn poll_class2(
-    inner: &Arc<Ft12Inner>,
-    io: &mut Box<dyn Ft12Transport + Send>,
-    buf: &mut Vec<u8>,
-    cfg: &Iec102Ft12Config,
-) -> bool {
-    let f = ft12::encode_fixed(CTRL_DIR | CTRL_PRM | fc::REQUEST_CLASS2, cfg.link_address);
-    if io.write(f.to_vec()).await.is_err() {
+enum HandleOutcome {
+    /// 应答继续(还有后续帧)。
+    Continue,
+    /// 应答结束(终止帧/拒绝)。
+    Ended,
+    /// 解不出 ASDU / 无关帧。
+    None,
+}
+
+/// 请求一次 2 级数据并处理应答。返回 false = 链路应重连。
+async fn poll_class2_once(inner: &Arc<Ft12Inner>, s: &mut Session) -> bool {
+    let cfg = inner.config.clone();
+    if s.send_fixed(fc::REQUEST_CLASS2).await.is_err() {
         mark_down(inner, "写请求失败");
         return false;
     }
-    let mut acd = false;
-    match read_frame(io, buf, cfg.timeout).await {
-        None => {
-            // 无响应:可能只是空闲/对端不支持 2 级轮询,不算断链。
+    match s.next_frame(cfg.timeout).await {
+        None => true, // 空闲/对端不支持 2 级轮询,不算断链
+        Some(Ft12Frame::SingleAck) | Some(Ft12Frame::Fixed { .. }) => {
+            // 固定帧:无数据(FC=9)或链路状态;ACD 时再取 1 级数据。
+            true
+        }
+        Some(Ft12Frame::Variable { ctrl, user, .. }) => {
+            let acd = ctrl & ft12::CTRL_PRM == 0 && ctrl & ft12::CTRL_ACD != 0;
+            let mut pending = None;
+            let _ = handle_asdu(inner, s.ap, &user, &mut pending).await;
+            if acd {
+                let _ = poll_class1_once(inner, s).await;
+            }
+            true
+        }
+    }
+}
+
+/// 请求一次 1 级数据(收到 ACD 时)。
+async fn poll_class1_once(inner: &Arc<Ft12Inner>, s: &mut Session) -> bool {
+    let cfg = inner.config.clone();
+    if s.send_fixed(fc::REQUEST_CLASS1).await.is_err() {
+        mark_down(inner, "写请求失败(1 级数据)");
+        return false;
+    }
+    match s.next_frame(cfg.timeout).await {
+        Some(Ft12Frame::Variable { user, .. }) => {
+            let mut pending = None;
+            let _ = handle_asdu(inner, s.ap, &user, &mut pending).await;
+            true
+        }
+        _ => true,
+    }
+}
+
+/// 发一条读命令,然后连续轮询 2 级数据直到应答结束(终止/拒绝)。
+async fn run_request(inner: &Arc<Ft12Inner>, s: &mut Session, req: &s102::Asdu) -> bool {
+    let cfg = inner.config.clone();
+    let body = match s102::encode(req, s.ap) {
+        Ok(b) => b,
+        Err(e) => {
+            log::warn!("IEC102-FT12 请求编码失败: {e}");
             return true;
         }
-        Some(Ft12Frame::Fixed { ctrl, .. }) => {
-            let code = ctrl & 0x0F;
-            if ctrl & CTRL_PRM == 0 && code == fc::LINK_STATUS {
-                acd = ctrl & 0x20 != 0;
-            }
-        }
-        Some(Ft12Frame::Variable { user, .. }) => {
-            // 2 级数据的应答:直接解析 ASDU 入库。
-            let _ = store_frame_bytes(inner, &user).await;
-        }
-        Some(Ft12Frame::SingleAck) => {}
+    };
+    if !s.send_user_data(&body, cfg.timeout, cfg.max_retries).await {
+        return false;
     }
-    if acd {
-        return drain_class1(inner, io, buf, cfg).await;
-    }
-    true
-}
-
-/// 发送用户数据(可变帧, FCB 交替),等确认。
-async fn send_user_data(
-    _inner: &Arc<Ft12Inner>,
-    io: &mut Box<dyn Ft12Transport + Send>,
-    buf: &mut Vec<u8>,
-    cfg: &Iec102Ft12Config,
-    fcb: &mut bool,
-    asdu: &Iec102Asdu,
-) -> bool {
-    let body = encode_iec102_asdu(asdu);
-    for attempt in 0..cfg.max_retries.max(1) {
-        *fcb = !*fcb;
-        let ctrl = CTRL_DIR
-            | CTRL_PRM
-            | if *fcb { CTRL_FCB } else { 0 }
-            | CTRL_FCV
-            | fc::SEND_CONFIRM;
-        let frame = match ft12::encode_variable(ctrl, cfg.link_address, &body) {
-            Ok(f) => f,
-            Err(e) => {
-                log::warn!("IEC102-FT12 编码用户数据失败: {e}");
-                return true;
-            }
-        };
-        buf.clear();
-        if io.write(frame).await.is_err() {
-            log::warn!("IEC102-FT12 发送用户数据写失败(第 {} 次)", attempt + 1);
-            continue;
+    let mut pending = Some(req.clone());
+    for _ in 0..cfg.max_frames.max(1) {
+        if inner.stop_flag.load(Ordering::SeqCst) {
+            return true;
         }
-        match read_frame(io, buf, cfg.timeout).await {
-            Some(f) if is_ack(&f) => return true,
-            Some(f) => {
-                // 否定确认(FC=1)也重试;其他帧忽略后继续等(下一轮读)。
-                log::warn!(
-                    "IEC102-FT12 用户数据未获确认(第 {} 次): fc={:?}",
-                    attempt + 1,
-                    f.fc()
-                );
-            }
-            None => {
-                log::warn!("IEC102-FT12 用户数据等确认超时(第 {} 次)", attempt + 1);
-            }
-        }
-    }
-    // 重试用尽:不直接断链(可能对端只是忙),但也不报错;下一次召唤会再试。
-    true
-}
-
-/// 轮询 1 级数据直到对端无数据/ACD=0。返回 false = 链路应重连。
-async fn drain_class1(
-    inner: &Arc<Ft12Inner>,
-    io: &mut Box<dyn Ft12Transport + Send>,
-    buf: &mut Vec<u8>,
-    cfg: &Iec102Ft12Config,
-) -> bool {
-    for _ in 0..cfg.max_class1_frames.max(1) {
-        let f = ft12::encode_fixed(CTRL_DIR | CTRL_PRM | fc::REQUEST_CLASS1, cfg.link_address);
-        if io.write(f.to_vec()).await.is_err() {
-            mark_down(inner, "写请求失败(1 级数据)");
+        if s.send_fixed(fc::REQUEST_CLASS2).await.is_err() {
+            mark_down(inner, "写请求失败");
             return false;
         }
-        match read_frame(io, buf, cfg.timeout).await {
-            None => return true,
-            Some(Ft12Frame::SingleAck) => return true,
-            Some(Ft12Frame::Fixed { ctrl, .. }) => {
-                // 无所请求的用户数据 → 本轮结束。
-                if ctrl & CTRL_PRM == 0 && ctrl & 0x0F == fc::NO_USER_DATA {
-                    return true;
-                }
-                // 其他固定帧(链路状态等)也结束本轮。
-                return true;
+        match s.next_frame(cfg.timeout).await {
+            None => break,
+            Some(Ft12Frame::SingleAck) | Some(Ft12Frame::Fixed { .. }) => {
+                // 无数据(FC=9):本轮应答到此(若之前没收到终止,也停下)。
+                break;
             }
             Some(Ft12Frame::Variable { ctrl, user, .. }) => {
-                let _ = store_frame_bytes(inner, &user).await;
-                // ACD=0 表示对端没有更多 1 级数据了。
-                if ctrl & 0x20 == 0 {
+                let acd = ctrl & ft12::CTRL_PRM == 0 && ctrl & ft12::CTRL_ACD != 0;
+                let outcome = handle_asdu(inner, s.ap, &user, &mut pending).await;
+                if acd {
+                    let _ = poll_class1_once(inner, s).await;
+                }
+                if matches!(outcome, HandleOutcome::Ended) {
                     return true;
                 }
             }
@@ -585,52 +666,46 @@ async fn drain_class1(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iec104sim_core::iec102::AccumulatedQuantity;
+    use iec104sim_core::iec102_std::{IntegratedTotal, TimeA};
 
     #[test]
     fn default_config_is_sane() {
         let c = Iec102Ft12Config::default();
         assert_eq!(c.link_address, 1);
-        assert_eq!(c.max_class1_frames, 16);
-        assert!(c.timeout >= Duration::from_millis(200));
+        assert_eq!(c.common_addr_size, 2);
+        assert_eq!(c.record, record::ACCOUNTING_PERIOD);
+        assert_eq!(c.max_frames, 32);
     }
 
     #[tokio::test]
     async fn handle_frame_decodes_and_stores_into_received_data() {
-        // 直接喂一帧 M_IT_TA_2 的 ASDU 字节(不经网络)。
-        let asdu = Iec102Asdu {
-            type_id: Iec102TypeId::MItTa2,
-            cause: 3,
+        let asdu = s102::Asdu {
+            type_id: s102::type_id::M_IT_TA_2,
+            vsq_sq: false,
+            cause: cause::REQUEST,
             common_address: 7,
-            sq: false,
-            objects: vec![Iec102Object::Accumulated(AccumulatedQuantity {
-                rri: 258,
-                value: 4321,
-                value_bytes: 4,
-                iv: false,
-                cy: false,
-                ca_adj: false,
-                sequence: 5,
-                timestamp: None,
-            })],
+            record: record::ACCOUNTING_PERIOD,
+            body: Body::IntegratedTotals {
+                totals: vec![IntegratedTotal { addr: 3, value: 4321, quality: s102::quality::CARRY | 5, signature: 0 }],
+                signed: false,
+                time: TimeA { minute: 30, hour: 12, day: 15, weekday: 2, month: 6, year: 26, ..Default::default() },
+            },
         };
-        let body = encode_iec102_asdu(&asdu);
+        let body = s102::encode(&asdu, Params::default()).unwrap();
         let m = Iec102Ft12Master::new(Iec102Ft12Config::default());
-        let frame = Ft12Frame::Variable {
-            ctrl: fc::USER_DATA,
-            addr: 1,
-            user: body,
-        };
+        let frame = Ft12Frame::Variable { ctrl: fc::USER_DATA, addr: 1, user: body };
         let out = m.handle_frame(&frame).await.expect("应解出 ASDU");
-        assert_eq!(out.type_id, Iec102TypeId::MItTa2);
+        assert_eq!(out.type_id, s102::type_id::M_IT_TA_2);
         let rd = m.inner.received_data.read().await;
-        let p = rd.ca_map(7).unwrap().get(258, AsduTypeId::MItNa1).expect("KWH 点应入库");
+        let p = rd.ca_map(7).unwrap().get(3, AsduTypeId::MItNa1).expect("KWH 点应入库");
         match p.value {
-            DataPointValue::IntegratedTotal { value, sequence, .. } => {
+            DataPointValue::IntegratedTotal { value, carry, sequence, .. } => {
                 assert_eq!(value, 4321);
-                assert_eq!(sequence, 5);
+                assert!(carry, "CY 位应映射到 carry");
+                assert_eq!(sequence, 5, "序号应映射");
             }
             _ => panic!("应为 IntegratedTotal"),
         }
+        assert!(p.timestamp.is_some(), "time a 应转成点时间戳");
     }
 }

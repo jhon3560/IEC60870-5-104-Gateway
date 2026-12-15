@@ -14,6 +14,7 @@ pub mod ca_debouncer;
 pub mod decode;
 pub mod ft12;
 pub mod iec102;
+pub mod iec102_std;
 pub mod iec102_slave;
 pub mod iec102_ft12_slave;
 pub(crate) mod tls_key;

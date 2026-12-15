@@ -1,25 +1,25 @@
-//! IEC 60870-5-102 **标准链路层(FT1.2)** 从站模拟器 —— 电表/ERTU 侧。
+//! IEC 60870-5-102 **标准链路层(FT1.2)+ 标准 ASDU** 从站模拟器 —— 电表/ERTU 侧。
 //!
-//! 与 [`crate::iec102_slave`] 的区别:`iec102_slave` 走的是「102 ASDU 套 104 APCI」
-//! 的历史方言(0x68 + 4 字节控制域 + STARTDT)。本模块实现**标准 FT1.2**:
+//! 行为对照参考实现 `otfabric/go-iec60870-5`(`iec102/server` + `link/secondary`):
 //!
 //! ```text
-//! 主站 → 表计  复位远方链路      固定帧 10 C A CS 16      (FC=0)
-//! 表计 → 主站  确认              E5
-//! 主站 → 表计  请求链路状态      固定帧 FC=9               → 表计回 固定帧 FC=11
-//! 主站 → 表计  发送召唤命令      可变帧 FC=3 + ASDU(C_CI_NA_2) → 表计回 E5
-//! 主站 → 表计  请求 1 级数据      固定帧 FC=10              → 表计回 可变帧 FC=8 + ASDU(ACD 表明还有)
-//! 主站 → 表计  请求 2 级数据      固定帧 FC=11              → 无数据回 固定帧 FC=9
+//! 主站 → 表计  复位远方链路   固定帧 FC=0            → E5
+//! 主站 → 表计  请求链路状态   固定帧 FC=9            → 固定帧 FC=11(状态)
+//! 主站 → 表计  读累计量       可变帧 FC=3 + C_CI_*_2 → E5(确认)
+//! 主站 → 表计  请求 2 级数据  固定帧 FC=11(FCV+FCB)  → 可变帧 FC=8 + M_IT_*_2(数据)
+//!                                                    → ... → 可变帧 FC=8 + 请求镜像(COT=10 终止)
+//!                                                    → 固定帧 FC=9(无数据)
+//! 主站 → 表计  请求 1 级数据  固定帧 FC=10           → 固定帧 FC=9(102 的应答都是 2 级数据)
 //! ```
 //!
-//! 传输层为 TCP(FT1.2 over TCP: 帧内容与串口 FT1.2 完全一致,只是链路换成 TCP),
-//! 便于在没有串口/电表的机器上做端到端联调。
+//! 应答 ASDU 用标准 102 布局(见 [`crate::iec102_std`]):`type|VSQ|cause|CA|record|对象|time a`。
+//! 传输层为 TCP(FT1.2 over TCP,帧内容与串口 FT1.2 完全一致),便于无串口环境联调。
 
-use crate::ft12::{self, fc, CTRL_ACD, CTRL_FCV};
-use crate::iec102::{
-    decode_iec102_asdu, AccumulatedQuantity, Iec102Asdu, Iec102Object, Iec102TypeId,
+use crate::ft12::{self, fc, Ft12Params, Ft12Stream};
+use crate::iec102_std::{
+    self as s102, cause, Body, IntegratedTotal, Params, TimeA,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,15 +27,27 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-/// FT1.2 从站配置。
+/// 一个累计量点(RRI/信息对象地址是 1 字节)。
+#[derive(Debug, Clone, Copy)]
+pub struct CounterPoint {
+    pub addr: u8,
+    pub value: u32,
+    /// 计数值字节宽度: 2 / 3 / 4(决定用 M_IT_TA_2/TA_2 的哪一个类型)。
+    pub width: u8,
+}
+
 #[derive(Debug, Clone)]
 pub struct Iec102Ft12SlaveConfig {
     pub bind_address: String,
     pub port: u16,
-    /// ASDU 公共地址(表计地址)。
+    /// ASDU 公共地址(表计/计量点地址)。
     pub common_address: u16,
-    /// FT1.2 链路地址(1 字节, 0..=254)。
-    pub link_address: u8,
+    /// 公共地址长度: 1 或 2 字节。
+    pub common_addr_size: u8,
+    /// FT1.2 链路地址。
+    pub link_address: u16,
+    /// FT1.2 链路地址宽度: 0/1/2 字节。
+    pub link_addr_size: u8,
 }
 
 impl Default for Iec102Ft12SlaveConfig {
@@ -44,25 +56,36 @@ impl Default for Iec102Ft12SlaveConfig {
             bind_address: "0.0.0.0".into(),
             port: 2405,
             common_address: 1,
+            common_addr_size: 2,
             link_address: 1,
+            link_addr_size: 1,
         }
     }
 }
 
-/// FT1.2 从站错误。
+impl Iec102Ft12SlaveConfig {
+    fn asdu_params(&self) -> Params {
+        Params { common_addr_size: self.common_addr_size }
+    }
+    fn link_params(&self) -> Ft12Params {
+        Ft12Params { addr_size: self.link_addr_size }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Iec102Ft12SlaveError {
     #[error("绑定失败: {0}")]
     Bind(String),
 }
 
-/// IEC102 FT1.2 从站模拟器。
 pub struct Iec102Ft12SlaveServer {
     config: Iec102Ft12SlaveConfig,
-    /// 计费累计量(rri → 对象), C_CI_NA_2 召唤时回送 M_IT_TA_2。
-    billing: HashMap<u16, AccumulatedQuantity>,
-    /// 运行累计量, C_CI_NI_2 召唤时回送 M_IT_TG_2。
-    runtime: HashMap<u16, AccumulatedQuantity>,
+    /// 计费累计量(C_CI_NA_2/108/116 应答)。
+    billing: Vec<CounterPoint>,
+    /// 运行累计量(C_CI_NI_2 应答)。
+    runtime: Vec<CounterPoint>,
+    /// 公共时标(time a)的积分周期末时刻。
+    time: TimeA,
     shutdown: Arc<AtomicBool>,
     bounded: Arc<Mutex<Option<SocketAddr>>>,
     handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -70,46 +93,27 @@ pub struct Iec102Ft12SlaveServer {
 
 impl Iec102Ft12SlaveServer {
     pub fn new(config: Iec102Ft12SlaveConfig) -> Self {
-        let now = Some(chrono::Utc::now());
-        let mut billing = HashMap::new();
-        billing.insert(
-            258,
-            AccumulatedQuantity {
-                rri: 258, value: 12345, value_bytes: 4, iv: false, cy: false,
-                ca_adj: false, sequence: 0, timestamp: now,
-            },
-        );
-        let mut runtime = HashMap::new();
-        runtime.insert(
-            258,
-            AccumulatedQuantity {
-                rri: 258, value: 5678, value_bytes: 4, iv: false, cy: false,
-                ca_adj: false, sequence: 0, timestamp: now,
-            },
-        );
         Self {
             config,
-            billing,
-            runtime,
+            billing: vec![CounterPoint { addr: 1, value: 12345, width: 4 }],
+            runtime: vec![CounterPoint { addr: 1, value: 5678, width: 4 }],
+            time: TimeA::from_utc(chrono::Utc::now()),
             shutdown: Arc::new(AtomicBool::new(false)),
             bounded: Arc::new(Mutex::new(None)),
             handle: Mutex::new(None),
         }
     }
 
-    pub fn add_billing_counter(&mut self, rri: u16, value: u32, value_bytes: u8) {
-        self.billing.insert(rri, self.mk_count(rri, value, value_bytes));
+    /// 覆盖计费累计量点表(信息对象地址 1 字节)。
+    pub fn set_billing(mut self, pts: Vec<CounterPoint>) -> Self {
+        self.billing = pts;
+        self
     }
 
-    pub fn add_runtime_counter(&mut self, rri: u16, value: u32, value_bytes: u8) {
-        self.runtime.insert(rri, self.mk_count(rri, value, value_bytes));
-    }
-
-    fn mk_count(&self, rri: u16, value: u32, value_bytes: u8) -> AccumulatedQuantity {
-        AccumulatedQuantity {
-            rri, value, value_bytes, iv: false, cy: false, ca_adj: false,
-            sequence: 0, timestamp: Some(chrono::Utc::now()),
-        }
+    /// 覆盖运行累计量点表。
+    pub fn set_runtime(mut self, pts: Vec<CounterPoint>) -> Self {
+        self.runtime = pts;
+        self
     }
 
     pub async fn start(&mut self) -> Result<(), Iec102Ft12SlaveError> {
@@ -117,11 +121,14 @@ impl Iec102Ft12SlaveServer {
         let listener = TcpListener::bind(bind.as_str())
             .await
             .map_err(|e| Iec102Ft12SlaveError::Bind(e.to_string()))?;
-        let bound = listener.local_addr().map_err(|e| Iec102Ft12SlaveError::Bind(e.to_string()))?;
+        let bound = listener
+            .local_addr()
+            .map_err(|e| Iec102Ft12SlaveError::Bind(e.to_string()))?;
         *self.bounded.lock().unwrap() = Some(bound);
         self.shutdown.store(false, Ordering::SeqCst);
         let billing = self.billing.clone();
         let runtime = self.runtime.clone();
+        let time = self.time;
         let cfg = self.config.clone();
         let shutdown = self.shutdown.clone();
         let handle = tokio::spawn(async move {
@@ -136,7 +143,7 @@ impl Iec102Ft12SlaveServer {
                         let shutdown = shutdown.clone();
                         let cfg = cfg.clone();
                         tokio::spawn(async move {
-                            handle_conn(stream, billing, runtime, cfg, shutdown).await;
+                            handle_conn(stream, billing, runtime, time, cfg, shutdown).await;
                         });
                     }
                     Err(_) => break,
@@ -154,29 +161,62 @@ impl Iec102Ft12SlaveServer {
         }
     }
 
-    /// 实际监听地址(bind 后有效)。
     pub async fn addr(&self) -> Option<SocketAddr> {
         *self.bounded.lock().unwrap()
     }
 }
 
-/// 单连接处理:收 FT1.2 帧 → 按功能码应答。
+/// 把累计量点表编成一条 M_IT_* 数据 ASDU(cause=REQUEST, 带公共 time a)。
+fn build_totals_asdu(
+    cfg: &Iec102Ft12SlaveConfig,
+    pts: &[CounterPoint],
+    data_type: u8,
+    rec: u8,
+    time: TimeA,
+) -> Option<s102::Asdu> {
+    if pts.is_empty() {
+        return None;
+    }
+    let totals: Vec<IntegratedTotal> = pts
+        .iter()
+        .map(|p| IntegratedTotal { addr: p.addr, value: p.value, quality: 0, signature: 0 })
+        .collect();
+    Some(s102::Asdu {
+        type_id: data_type,
+        vsq_sq: false,
+        cause: cause::REQUEST,
+        common_address: cfg.common_address,
+        record: rec,
+        body: Body::IntegratedTotals { totals, signed: false, time },
+    })
+}
+
+/// 读命令 → (数据 ASDU 类型, 用计费还是运行点表)。
+fn read_target(req_type: u8) -> Option<(u8, bool)> {
+    match req_type {
+        s102::type_id::C_CI_NA_2 => Some((s102::type_id::M_IT_TA_2, true)),
+        s102::type_id::C_CI_NE_2 => Some((s102::type_id::M_IT_TD_2, true)),
+        s102::type_id::C_CI_NI_2 => Some((s102::type_id::M_IT_TG_2, false)),
+        s102::type_id::C_CI_NN_2 => Some((s102::type_id::M_IT_TK_2, false)),
+        _ => None,
+    }
+}
+
 async fn handle_conn(
     mut stream: TcpStream,
-    billing: HashMap<u16, AccumulatedQuantity>,
-    runtime: HashMap<u16, AccumulatedQuantity>,
+    billing: Vec<CounterPoint>,
+    runtime: Vec<CounterPoint>,
+    time: TimeA,
     cfg: Iec102Ft12SlaveConfig,
     shutdown: Arc<AtomicBool>,
 ) {
     let _ = stream.set_nodelay(true);
-    let mut buf: Vec<u8> = Vec::with_capacity(1024);
+    let lp = cfg.link_params();
+    let ap = cfg.asdu_params();
+    let mut st = Ft12Stream::new(lp);
     let mut read_buf = [0u8; 512];
-    // 1 级数据待取队列(召唤命令产生的 ASDU 应答)。
-    let mut pending: VecDeque<Iec102Asdu> = VecDeque::new();
-    // 从动站帧控制域:PRM=0, DIR=0。
-    let secondary_ctrl = |fc_code: u8, acd: bool| -> u8 {
-        fc_code | if acd { CTRL_ACD } else { 0 }
-    };
+    // 2 级数据待取队列(应答 = 数据 ASDU + 请求镜像终止帧)。
+    let mut class2: VecDeque<Vec<u8>> = VecDeque::new();
 
     loop {
         if shutdown.load(Ordering::SeqCst) {
@@ -186,109 +226,105 @@ async fn handle_conn(
             Ok(Ok(0)) => break,
             Ok(Ok(n)) => n,
             Ok(Err(_)) => break,
-            Err(_) => continue, // 空闲
-        };
-        buf.extend_from_slice(&read_buf[..n]);
-        for frame in ft12::extract_frames(&mut buf) {
-            // 只处理启动站(主站)发来的帧。
-            if !frame.is_primary() {
+            Err(_) => {
+                st.mark_idle();
                 continue;
             }
+        };
+        st.push(&read_buf[..n]);
+
+        loop {
+            let frame = match st.next_frame() {
+                Ok(Some(f)) => f,
+                Ok(None) => break,
+                Err(_) => continue, // 解码器已自行重同步
+            };
+            if !frame.is_primary() {
+                continue; // 只处理主站发来的帧
+            }
             let Some(addr) = frame.addr() else { continue };
-            if addr != cfg.link_address && addr != 255 {
-                continue; // 不是发给本站的
+            if addr != cfg.link_address && addr != lp.max_addr() {
+                continue; // 不是发给本站的(最大地址视作广播)
             }
             let Some(fc_code) = frame.fc() else { continue };
             match fc_code {
                 fc::RESET_REMOTE_LINK | fc::RESET_USER_PROCESS => {
-                    pending.clear();
+                    class2.clear();
                     let _ = stream.write_all(&ft12::encode_single_ack()).await;
                 }
                 fc::TEST_LINK => {
                     let _ = stream.write_all(&ft12::encode_single_ack()).await;
                 }
                 fc::REQUEST_LINK_STATUS => {
-                    let f = ft12::encode_fixed(secondary_ctrl(fc::LINK_STATUS, false), cfg.link_address);
-                    let _ = stream.write_all(&f).await;
+                    // 链路状态:固定帧,PRM=0,FC=11。
+                    if let Ok(f) = ft12::encode_fixed_p(fc::LINK_STATUS, cfg.link_address, lp) {
+                        let _ = stream.write_all(&f).await;
+                    }
                 }
-                fc::REQUEST_CLASS1 | fc::REQUEST_ACCESS => {
-                    match pending.pop_front() {
-                        Some(asdu) => {
-                            let more = !pending.is_empty();
-                            let ctrl = secondary_ctrl(fc::USER_DATA, more);
-                            if let Ok(bytes) = crate::iec102::encode_iec102_ft12(
-                                ctrl, cfg.link_address, &asdu,
-                            ) {
-                                let _ = stream.write_all(&bytes).await;
+                fc::REQUEST_CLASS2 | fc::REQUEST_CLASS1 => {
+                    // 102 的应答都是 2 级数据;1 级队列为空 → 无数据。
+                    let next = if fc_code == fc::REQUEST_CLASS2 { class2.pop_front() } else { None };
+                    match next {
+                        Some(bytes) => {
+                            // 102 的应答都是 2 级数据:不置 ACD(ACD 只表示"有 1 级数据/事件",
+                            // 拿它暗示"还有 2 级数据"会让主站去拉不存在的 1 级队列。
+                            // 主站靠继续轮询 2 级、直到收到终止帧或 FC=9 来收完应答)。
+                            if let Ok(f) = ft12::encode_variable_p(fc::USER_DATA, cfg.link_address, &bytes, lp) {
+                                let _ = stream.write_all(&f).await;
                             }
                         }
                         None => {
-                            // 无所请求的用户数据(固定帧, ACD=0)。
-                            let f = ft12::encode_fixed(secondary_ctrl(fc::NO_USER_DATA, false), cfg.link_address);
-                            let _ = stream.write_all(&f).await;
-                        }
-                    }
-                }
-                fc::REQUEST_CLASS2 => {
-                    // 本站无 2 级数据。
-                    let f = ft12::encode_fixed(secondary_ctrl(fc::NO_USER_DATA, false), cfg.link_address);
-                    let _ = stream.write_all(&f).await;
-                }
-                fc::SEND_CONFIRM | fc::SEND_NO_REPLY => {
-                    // 用户数据(召唤命令等)。
-                    let user = frame.user();
-                    match decode_iec102_asdu(user) {
-                        Ok(asdu) => {
-                            let reply: Option<Iec102Asdu> = match asdu.type_id {
-                                Iec102TypeId::CCiNa2 => Some(Iec102Asdu {
-                                    type_id: Iec102TypeId::MItTa2,
-                                    cause: 3, // 突发
-                                    common_address: cfg.common_address,
-                                    sq: false,
-                                    objects: billing
-                                        .values()
-                                        .map(|q| Iec102Object::Accumulated(*q))
-                                        .collect(),
-                                }),
-                                Iec102TypeId::CCiNi2 => Some(Iec102Asdu {
-                                    type_id: Iec102TypeId::MItTg2,
-                                    cause: 3,
-                                    common_address: cfg.common_address,
-                                    sq: false,
-                                    objects: runtime
-                                        .values()
-                                        .map(|q| Iec102Object::Accumulated(*q))
-                                        .collect(),
-                                }),
-                                _ => None,
-                            };
-                            if let Some(r) = reply {
-                                if !r.objects.is_empty() {
-                                    pending.push_back(r);
-                                }
-                            }
-                            if fc_code == fc::SEND_CONFIRM {
-                                // 肯定确认;召唤数据随后由主站的 1 级数据请求取走。
-                                let _ = stream.write_all(&ft12::encode_single_ack()).await;
-                            }
-                        }
-                        Err(_) => {
-                            if fc_code == fc::SEND_CONFIRM {
-                                // 否定确认。
-                                let f = ft12::encode_fixed(
-                                    secondary_ctrl(fc::NACK, false) | CTRL_FCV,
-                                    cfg.link_address,
-                                );
+                            // 无所请求的用户数据(固定帧 FC=9)。
+                            if let Ok(f) = ft12::encode_fixed_p(fc::NO_USER_DATA, cfg.link_address, lp) {
                                 let _ = stream.write_all(&f).await;
                             }
                         }
                     }
                 }
+                fc::SEND_CONFIRM | fc::SEND_NO_REPLY => {
+                    let user = frame.user();
+                    match s102::decode(user, ap) {
+                        Ok(req) => {
+                            let mut queued = false;
+                            if let Some((dtype, billing_src)) = read_target(req.type_id) {
+                                let pts = if billing_src { &billing } else { &runtime };
+                                if let Some(data) = build_totals_asdu(&cfg, pts, dtype, req.record, time) {
+                                    if let Ok(b) = s102::encode(&data, ap) {
+                                        class2.push_back(b);
+                                        queued = true;
+                                    }
+                                }
+                            }
+                            // 终止帧 = 请求镜像(COT=10)。
+                            let term = s102::Asdu {
+                                cause: cause::ACTIVATION_TERM,
+                                ..req.clone()
+                            };
+                            if let Ok(b) = s102::encode(&term, ap) {
+                                class2.push_back(b);
+                            } else {
+                                queued = false;
+                            }
+                            let _ = queued;
+                            if fc_code == fc::SEND_CONFIRM {
+                                let _ = stream.write_all(&ft12::encode_single_ack()).await;
+                            }
+                        }
+                        Err(_) => {
+                            // 解不出 ASDU:否定确认。
+                            if fc_code == fc::SEND_CONFIRM {
+                                if let Ok(f) = ft12::encode_fixed_p(fc::NACK, cfg.link_address, lp) {
+                                    let _ = stream.write_all(&f).await;
+                                }
+                            }
+                        }
+                    }
+                }
                 _ => {
-                    // 其他功能码: 忽略(真实表计会回否定确认)。
                     if fc_code == fc::SEND_CONFIRM {
-                        let f = ft12::encode_fixed(secondary_ctrl(fc::NACK, false), cfg.link_address);
-                        let _ = stream.write_all(&f).await;
+                        if let Ok(f) = ft12::encode_fixed_p(fc::NOT_IMPLEMENTED, cfg.link_address, lp) {
+                            let _ = stream.write_all(&f).await;
+                        }
                     }
                 }
             }
@@ -299,75 +335,98 @@ async fn handle_conn(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ft12::{encode_fixed, encode_variable, Ft12Frame, CTRL_DIR, CTRL_PRM};
-    use crate::iec102::{encode_iec102_asdu, Iec102Asdu, Iec102Object, Iec102TypeId};
+    use crate::ft12::Ft12Frame;
+    use crate::iec102_std::record;
 
-    async fn read_frame(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Option<Ft12Frame> {
+    async fn read_frame(stream: &mut TcpStream, st: &mut Ft12Stream) -> Option<Ft12Frame> {
         let mut tmp = [0u8; 512];
-        for _ in 0..20 {
-            if let Ok(Some((f, used))) = ft12::parse_frame(buf) {
-                buf.drain(..used);
+        for _ in 0..40 {
+            if let Ok(Some(f)) = st.next_frame() {
                 return Some(f);
             }
             match tokio::time::timeout(Duration::from_millis(200), stream.read(&mut tmp)).await {
                 Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return None,
-                Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+                Ok(Ok(n)) => st.push(&tmp[..n]),
             }
         }
         None
     }
 
-    /// 端到端: 复位链路 → E5;发送 C_CI_NA_2 → E5;请求 1 级数据 → M_IT_TA_2(ACD=0);
-    /// 再请求 → 无数据(FC=9)。
-    #[tokio::test]
-    async fn ft12_slave_serves_billing_counters() {
+    async fn spawn(link_addr: u16, addr_size: u8) -> (Iec102Ft12SlaveServer, SocketAddr) {
         let mut server = Iec102Ft12SlaveServer::new(Iec102Ft12SlaveConfig {
-            bind_address: "127.0.0.1".into(),
             port: 0,
-            common_address: 1,
-            link_address: 5,
+            link_address: link_addr,
+            link_addr_size: addr_size,
+            ..Default::default()
         });
-        server.add_billing_counter(300, 999, 4);
         server.start().await.unwrap();
         let addr = server.addr().await.unwrap();
+        (server, addr)
+    }
 
+    /// 端到端(1 字节链路地址):复位链路 → 请求类 2 → 读最老周期(C_CI_NA_2) →
+    /// 数据 M_IT_TA_2(COT=5, 带 time a) → 终止(请求镜像, COT=10) → 无数据(FC=9)。
+    #[tokio::test]
+    async fn ft12_slave_serves_billing_with_standard_asdu() {
+        let (mut server, addr) = spawn(5, 1).await;
+        let lp = Ft12Params::default();
+        let ap = Params::default();
         let mut s = TcpStream::connect(addr).await.unwrap();
-        let mut buf = Vec::new();
-        let dir_prm = CTRL_DIR | CTRL_PRM;
+        let mut st = Ft12Stream::new(lp);
 
         // 复位链路 → E5
-        s.write_all(&encode_fixed(dir_prm | fc::RESET_REMOTE_LINK, 5)).await.unwrap();
-        assert_eq!(read_frame(&mut s, &mut buf).await, Some(Ft12Frame::SingleAck));
+        s.write_all(&ft12::encode_fixed_p(ft12::CTRL_PRM | fc::RESET_REMOTE_LINK, 5, lp).unwrap()).await.unwrap();
+        assert_eq!(read_frame(&mut s, &mut st).await, Some(Ft12Frame::SingleAck));
 
-        // 发送召唤命令(C_CI_NA_2)
-        let cmd = Iec102Asdu {
-            type_id: Iec102TypeId::CCiNa2,
-            cause: 6,
+        // 读最老积分周期计费累计量:type 104, record=ACCOUNTING_PERIOD, 无对象
+        let req = s102::Asdu {
+            type_id: s102::type_id::C_CI_NA_2,
+            vsq_sq: false,
+            cause: cause::ACTIVATION,
             common_address: 1,
-            sq: false,
-            objects: vec![Iec102Object::Command { rri: 0 }],
+            record: record::ACCOUNTING_PERIOD,
+            body: Body::Read(s102::ReadRequest { type_id: s102::type_id::C_CI_NA_2, ..Default::default() }),
         };
-        let body = encode_iec102_asdu(&cmd);
-        let frame = encode_variable(dir_prm | CTRL_FCV | fc::SEND_CONFIRM, 5, &body).unwrap();
-        s.write_all(&frame).await.unwrap();
-        assert_eq!(read_frame(&mut s, &mut buf).await, Some(Ft12Frame::SingleAck));
+        let body = s102::encode(&req, ap).unwrap();
+        let ctrl = ft12::CTRL_PRM | ft12::CTRL_FCB | ft12::CTRL_FCV | fc::SEND_CONFIRM;
+        s.write_all(&ft12::encode_variable_p(ctrl, 5, &body, lp).unwrap()).await.unwrap();
+        assert_eq!(read_frame(&mut s, &mut st).await, Some(Ft12Frame::SingleAck));
 
-        // 请求 1 级数据 → 可变帧 M_IT_TA_2(2 个计费累计量: 默认 258 + 新增 300)
-        s.write_all(&encode_fixed(dir_prm | fc::REQUEST_CLASS1, 5)).await.unwrap();
-        let f = read_frame(&mut s, &mut buf).await.expect("应收到数据帧");
+        // 请求 2 级数据 → 数据帧
+        s.write_all(&ft12::encode_fixed_p(ft12::CTRL_PRM | ft12::CTRL_FCV | fc::REQUEST_CLASS2, 5, lp).unwrap()).await.unwrap();
+        let f = read_frame(&mut s, &mut st).await.expect("应收到数据帧");
         let Ft12Frame::Variable { ctrl, addr: a, user } = &f else {
             panic!("应为可变帧, 实际 {f:?}");
         };
         assert_eq!(*a, 5);
-        assert_eq!(ctrl & CTRL_PRM, 0, "从动站帧 PRM 应为 0");
+        assert_eq!(ctrl & ft12::CTRL_PRM, 0, "从动站帧 PRM 必须为 0");
         assert_eq!(ctrl & 0x0F, fc::USER_DATA);
-        let asdu = decode_iec102_asdu(user).unwrap();
-        assert_eq!(asdu.type_id, Iec102TypeId::MItTa2);
-        assert_eq!(asdu.objects.len(), 2, "应含 258 与 300 两个累计量");
+        let data = s102::decode(user, ap).unwrap();
+        assert_eq!(data.type_id, s102::type_id::M_IT_TA_2);
+        assert_eq!(data.cause, cause::REQUEST, "数据帧 COT 应为 5(request)");
+        assert_eq!(data.record, record::ACCOUNTING_PERIOD);
+        match data.body {
+            Body::IntegratedTotals { totals, time, .. } => {
+                assert_eq!(totals.len(), 1);
+                assert_eq!(totals[0].addr, 1);
+                assert_eq!(totals[0].value, 12345);
+                assert_eq!(time, TimeA::from_utc(TimeA::from_utc(chrono::Utc::now()).to_utc().unwrap()));
+            }
+            other => panic!("应为累计量, 实际 {other:?}"),
+        }
 
-        // 再请求 1 级数据 → 无数据(固定帧 FC=9)
-        s.write_all(&encode_fixed(dir_prm | fc::REQUEST_CLASS1, 5)).await.unwrap();
-        let f = read_frame(&mut s, &mut buf).await.expect("应收到无数据帧");
+        // 再请求 2 级 → 终止帧(请求镜像, COT=10)
+        s.write_all(&ft12::encode_fixed_p(ft12::CTRL_PRM | ft12::CTRL_FCV | fc::REQUEST_CLASS2, 5, lp).unwrap()).await.unwrap();
+        let f = read_frame(&mut s, &mut st).await.expect("应收到终止帧");
+        let Ft12Frame::Variable { user, .. } = &f else { panic!("应为可变帧") };
+        let term = s102::decode(user, ap).unwrap();
+        assert_eq!(term.type_id, s102::type_id::C_CI_NA_2, "终止帧应为请求镜像");
+        assert_eq!(term.cause, cause::ACTIVATION_TERM);
+        assert!(s102::mirrors(&term, &req));
+
+        // 再请求 2 级 → 无数据(固定帧 FC=9)
+        s.write_all(&ft12::encode_fixed_p(ft12::CTRL_PRM | ft12::CTRL_FCV | fc::REQUEST_CLASS2, 5, lp).unwrap()).await.unwrap();
+        let f = read_frame(&mut s, &mut st).await.expect("应收到无数据帧");
         match f {
             Ft12Frame::Fixed { ctrl, .. } => assert_eq!(ctrl & 0x0F, fc::NO_USER_DATA),
             other => panic!("应为固定帧, 实际 {other:?}"),
@@ -376,29 +435,76 @@ mod tests {
         let _ = server.stop().await;
     }
 
-    /// 链路状态请求 → 固定帧 FC=11。
+    /// 运行累计量召唤(C_CI_NI_2 = 112) → M_IT_TG_2(8)。
     #[tokio::test]
-    async fn ft12_slave_reports_link_status() {
-        let mut server = Iec102Ft12SlaveServer::new(Iec102Ft12SlaveConfig {
-            bind_address: "127.0.0.1".into(),
-            port: 0,
-            common_address: 1,
-            link_address: 1,
-        });
-        server.start().await.unwrap();
-        let addr = server.addr().await.unwrap();
+    async fn ft12_slave_serves_operational_counters() {
+        let (mut server, addr) = spawn(1, 1).await;
+        let lp = Ft12Params::default();
+        let ap = Params::default();
         let mut s = TcpStream::connect(addr).await.unwrap();
-        let mut buf = Vec::new();
-        s.write_all(&encode_fixed(CTRL_DIR | CTRL_PRM | fc::REQUEST_LINK_STATUS, 1)).await.unwrap();
-        let f = read_frame(&mut s, &mut buf).await.unwrap();
+        let mut st = Ft12Stream::new(lp);
+        s.write_all(&ft12::encode_fixed_p(ft12::CTRL_PRM | fc::RESET_REMOTE_LINK, 1, lp).unwrap()).await.unwrap();
+        assert_eq!(read_frame(&mut s, &mut st).await, Some(Ft12Frame::SingleAck));
+
+        let req = s102::Asdu {
+            type_id: s102::type_id::C_CI_NI_2,
+            vsq_sq: false,
+            cause: cause::ACTIVATION,
+            common_address: 1,
+            record: record::ACCOUNTING_PERIOD,
+            body: Body::Read(s102::ReadRequest { type_id: s102::type_id::C_CI_NI_2, ..Default::default() }),
+        };
+        let body = s102::encode(&req, ap).unwrap();
+        s.write_all(&ft12::encode_variable_p(ft12::CTRL_PRM | ft12::CTRL_FCV | fc::SEND_CONFIRM, 1, &body, lp).unwrap()).await.unwrap();
+        assert_eq!(read_frame(&mut s, &mut st).await, Some(Ft12Frame::SingleAck));
+        s.write_all(&ft12::encode_fixed_p(ft12::CTRL_PRM | ft12::CTRL_FCV | fc::REQUEST_CLASS2, 1, lp).unwrap()).await.unwrap();
+        let f = read_frame(&mut s, &mut st).await.unwrap();
+        let data = s102::decode(f.user(), ap).unwrap();
+        assert_eq!(data.type_id, s102::type_id::M_IT_TG_2);
+        assert_eq!(data.body, Body::IntegratedTotals {
+            totals: vec![IntegratedTotal { addr: 1, value: 5678, quality: 0, signature: 0 }],
+            signed: false,
+            time: match data.body.clone() { Body::IntegratedTotals { time, .. } => time, _ => unreachable!() },
+        });
+        let _ = server.stop().await;
+    }
+
+    /// 链路状态请求 → 固定帧 FC=11;不解的 ASDU → 否定确认(FC=1)。
+    #[tokio::test]
+    async fn ft12_slave_status_and_nack() {
+        let (mut server, addr) = spawn(1, 1).await;
+        let lp = Ft12Params::default();
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let mut st = Ft12Stream::new(lp);
+        s.write_all(&ft12::encode_fixed_p(ft12::CTRL_PRM | fc::REQUEST_LINK_STATUS, 1, lp).unwrap()).await.unwrap();
+        let f = read_frame(&mut s, &mut st).await.unwrap();
         match f {
             Ft12Frame::Fixed { ctrl, addr } => {
                 assert_eq!(addr, 1);
-                assert_eq!(ctrl & CTRL_PRM, 0);
+                assert_eq!(ctrl & ft12::CTRL_PRM, 0);
                 assert_eq!(ctrl & 0x0F, fc::LINK_STATUS);
             }
             other => panic!("应为固定帧, 实际 {other:?}"),
         }
+        // 用户数据不是合法 ASDU → NACK
+        s.write_all(&ft12::encode_variable_p(ft12::CTRL_PRM | ft12::CTRL_FCV | fc::SEND_CONFIRM, 1, &[0x01, 0x02], lp).unwrap()).await.unwrap();
+        let f = read_frame(&mut s, &mut st).await.unwrap();
+        match f {
+            Ft12Frame::Fixed { ctrl, .. } => assert_eq!(ctrl & 0x0F, fc::NACK),
+            other => panic!("应为 NACK 固定帧, 实际 {other:?}"),
+        }
+        let _ = server.stop().await;
+    }
+
+    /// 链路地址不匹配 → 不应答。
+    #[tokio::test]
+    async fn ft12_slave_ignores_other_link_address() {
+        let (mut server, addr) = spawn(5, 1).await;
+        let lp = Ft12Params::default();
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let mut st = Ft12Stream::new(lp);
+        s.write_all(&ft12::encode_fixed_p(ft12::CTRL_PRM | fc::RESET_REMOTE_LINK, 7, lp).unwrap()).await.unwrap();
+        assert!(read_frame(&mut s, &mut st).await.is_none(), "地址 7 ≠ 本站 5, 不应有应答");
         let _ = server.stop().await;
     }
 }
