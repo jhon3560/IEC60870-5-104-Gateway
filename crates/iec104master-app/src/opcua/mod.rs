@@ -34,6 +34,9 @@ use tokio::sync::{mpsc, watch};
 
 /// OPC UA 数据命名空间(步骤1 约定: 数值 nodeId = `NodeId::new(2, point_id)`)。
 const OPC_UA_NS: u16 = 2;
+/// 单次 Read 请求的节点数上限(OPC UA 服务端 MaxNodesPerRead 常见 100/1000,
+/// 取 500 兼顾效率与兼容; 超过时服务端回 BadTooManyOperations)。
+const MAX_NODES_PER_READ: usize = 500;
 
 /// OPC UA 主站配置。
 #[derive(Debug, Clone)]
@@ -51,6 +54,35 @@ pub struct OpcUaConfig {
     pub ca: u16,
     /// 点表(步骤1: nodeId 用数值与 point_id 对应)。
     pub points: Vec<Point>,
+    /// 安全策略: "None"(默认, 明文) / "Basic256Sha256" / "Aes128Sha256RsaOaep" /
+    /// "Aes256Sha256RsaPss" / "Basic256" / "Basic128Rsa15"(后两个已弃用)。
+    /// 非 None 需要 PKI 目录里本端证书+私钥(own/)与服务端信任链(trusted/)。
+    pub security_policy: String,
+    /// 安全模式: "None"(默认) / "Sign" / "SignAndEncrypt"。
+    pub security_mode: String,
+    /// PKI 目录(证书/私钥/信任列表)。None 策略可留空(用临时目录);
+    /// 非 None 策略必须填, 否则建连前就报错。
+    pub pki_dir: Option<String>,
+    /// 是否信任未知服务端证书(None 策略下默认 true 兼容旧行为; 非 None 策略默认 false)。
+    pub trust_server_certs: bool,
+}
+
+impl Default for OpcUaConfig {
+    fn default() -> Self {
+        Self {
+            endpoint_url: String::new(),
+            username: None,
+            password: None,
+            poll_interval: Duration::from_secs(1),
+            connect_timeout: Duration::from_secs(30),
+            ca: 1,
+            points: Vec::new(),
+            security_policy: "None".into(),
+            security_mode: "None".into(),
+            pki_dir: None,
+            trust_server_certs: true,
+        }
+    }
 }
 
 /// 后台轮询线程 → 桥接线程的原始读数(保持 opcua 类型,映射放在 tokio 侧)。
@@ -395,10 +427,35 @@ fn establish_session(cfg: &OpcUaConfig) -> Result<Arc<RwLock<Session>>, String> 
         _ => (IdentityToken::Anonymous, UserTokenPolicy::anonymous()),
     };
 
+    // OPC UA 安全策略/模式(O5): 旧实现写死 None+None+trust_server_certs(true),
+    // 等于明文、不校验服务端证书。现在按配置选择; 非 None 策略必须先有 PKI 目录。
+    let policy = cfg
+        .security_policy
+        .parse::<SecurityPolicy>()
+        .map_err(|_| format!("OPC UA 安全策略无法识别: {}", cfg.security_policy))?;
+    let mode: MessageSecurityMode = cfg.security_mode.as_str().into();
+    let uses_security = !matches!(policy, SecurityPolicy::None);
+    if uses_security && matches!(mode, MessageSecurityMode::None) {
+        return Err(format!(
+            "OPC UA 安全策略 {} 不能配安全模式 None(应选 Sign 或 SignAndEncrypt)",
+            cfg.security_policy
+        ));
+    }
+    if uses_security && cfg.pki_dir.is_none() {
+        return Err(format!(
+            "OPC UA 安全策略 {} 需要 pki_dir(PKI 目录: own 证书/私钥 + trusted 服务端证书)",
+            cfg.security_policy
+        ));
+    }
+    let pki_dir = cfg
+        .pki_dir
+        .clone()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("iec104sim-opcua-pki"));
     let endpoint = ClientEndpoint {
         url: cfg.endpoint_url.clone(),
-        security_policy: SecurityPolicy::None.to_str().to_string(),
-        security_mode: MessageSecurityMode::None.to_string(),
+        security_policy: policy.to_str().to_string(),
+        security_mode: mode.to_string(),
         user_token_id: match identity {
             IdentityToken::UserName(ref u, _) => u.clone(),
             _ => ANONYMOUS_USER_TOKEN_ID.to_string(),
@@ -408,19 +465,21 @@ fn establish_session(cfg: &OpcUaConfig) -> Result<Arc<RwLock<Session>>, String> 
     let mut client = ClientBuilder::new()
         .application_name("IEC104Sim OPC UA Master")
         .application_uri("urn:iec104sim:opcua-master")
-        .pki_dir(std::env::temp_dir().join("iec104sim-opcua-pki"))
+        .pki_dir(pki_dir)
         .endpoints(vec![("default", endpoint)])
         .default_endpoint("default")
-        .create_sample_keypair(true)
-        .trust_server_certs(true)
+        // None 策略: 兼容旧行为(信任任意服务端证书、自动生成示例密钥);
+        // 非 None 策略: 必须用 PKI 目录里真实的 own 证书/私钥, 并按信任列表校验证书。
+        .create_sample_keypair(!uses_security)
+        .trust_server_certs(cfg.trust_server_certs && !uses_security)
         .session_retry_limit(0) // 重连由网关 supervisor 负责
         .client()
         .ok_or_else(|| "OPC UA 客户端配置无效".to_string())?;
 
     let endpoint_desc: EndpointDescription = (
         cfg.endpoint_url.as_str(),
-        SecurityPolicy::None.to_str(),
-        MessageSecurityMode::None,
+        policy.to_str(),
+        mode,
         user_token_policy,
     )
         .into();
@@ -454,10 +513,11 @@ fn poll_loop(
         if inner.stop_flag.load(Ordering::SeqCst) {
             return;
         }
-        // 读一轮(全量)。
+        // 读一轮(全量), 按服务端 MaxNodesPerRead 分块 —— 旧实现一次 read 全部点,
+        // 超过服务端上限(常见 100/1000)会整批 BadTooManyOperations, 大点表永远读不到(O7)。
         let mut read_err: Option<String> = None;
-        let values = {
-            let nodes: Vec<ReadValueId> = points
+        for chunk in points.chunks(MAX_NODES_PER_READ) {
+            let nodes: Vec<ReadValueId> = chunk
                 .iter()
                 .map(|(_, _, node_id)| ReadValueId {
                     node_id: node_id.clone(),
@@ -466,38 +526,34 @@ fn poll_loop(
                     data_encoding: QualifiedName::null(),
                 })
                 .collect();
-            if nodes.is_empty() {
-                Vec::new()
-            } else {
-                match session.read().read(&nodes, TimestampsToReturn::Both, 0.0) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        read_err = Some(format!("OPC UA 读失败: {e}"));
-                        Vec::new()
+            match session.read().read(&nodes, TimestampsToReturn::Both, 0.0) {
+                Ok(values) => {
+                    if values.len() != chunk.len() {
+                        // 服务端少返回/多返回: 本块丢弃但不静默(2026-12 审计 O2)。
+                        let n = inner.rounds_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n == 1 || n % 100 == 0 {
+                            log::warn!(
+                                "OPC UA 读回条目数 {} 与块内点数 {} 不一致, 本块丢弃(累计 {} 块)",
+                                values.len(), chunk.len(), n
+                            );
+                        }
+                        continue;
+                    }
+                    for ((point_id, category, _), dv) in chunk.iter().zip(values.into_iter()) {
+                        // 通道满时阻塞等桥接线程消费(有界缓冲)。
+                        let _ = value_tx.blocking_send(OpcUaReading {
+                            point_id: *point_id,
+                            category: category.clone(),
+                            value: dv.value,
+                            status: dv.status,
+                            timestamp: dv.source_timestamp,
+                        });
                     }
                 }
-            }
-        };
-        if values.len() != points.len() && !points.is_empty() {
-            // 服务端少返回/多返回时会整轮丢弃:不能静默(2026-12 审计 O2)。
-            let n = inner.rounds_dropped.fetch_add(1, Ordering::Relaxed) + 1;
-            if n == 1 || n % 100 == 0 {
-                log::warn!(
-                    "OPC UA 读回条目数 {} 与点数 {} 不一致,本轮丢弃(累计 {} 轮)",
-                    values.len(), points.len(), n
-                );
-            }
-        }
-        if values.len() == points.len() {
-            for ((point_id, category, _), dv) in points.iter().zip(values.into_iter()) {
-                // 通道满时阻塞等桥接线程消费(有界缓冲)。
-                let _ = value_tx.blocking_send(OpcUaReading {
-                    point_id: *point_id,
-                    category: category.clone(),
-                    value: dv.value,
-                    status: dv.status,
-                    timestamp: dv.source_timestamp,
-                });
+                Err(e) => {
+                    read_err = Some(format!("OPC UA 读失败: {e}"));
+                    break; // 会话级错误(断链/服务端拒绝): 本轮其余块也不必再试
+                }
             }
         }
         if let Some(e) = read_err {
@@ -623,12 +679,23 @@ fn map_reading(r: &OpcUaReading) -> Option<DataPoint> {
         Some(_) => QualityFlags::invalid(),
         None => QualityFlags::good(),
     };
+    // O6: 不少服务端把 source_timestamp 发成 null(OPC UA 空时间 = 1601-01-01),
+    // 旧实现会原样当点时间戳 → 快照/SOE/趋势里出现 1601 的时间。null 或明显不合理的
+    // 年份(< 2000)统一视为"无时标" → 用当前时间。
     let timestamp = r
         .timestamp
         .and_then(|t| {
-            chrono::DateTime::parse_from_rfc3339(&t.to_rfc3339())
+            if t.is_null() {
+                return None;
+            }
+            let dt = chrono::DateTime::parse_from_rfc3339(&t.to_rfc3339())
                 .ok()
-                .map(|d| d.with_timezone(&chrono::Utc))
+                .map(|d| d.with_timezone(&chrono::Utc))?;
+            use chrono::Datelike;
+            if dt.year() < 2000 {
+                return None;
+            }
+            Some(dt)
         })
         .or_else(|| Some(chrono::Utc::now()));
     Some(DataPoint {
@@ -720,6 +787,39 @@ mod tests {
             modbus_data_type: String::new(),
             modbus_byte_order: "big".into(),
         }
+    }
+
+    /// O6 回归: 服务端把 source_timestamp 发成 null(OPC UA 空时间 = 1601-01-01)时,
+    /// 不能把 1601 当点时间戳写入快照, 应回退到当前时间。
+    #[test]
+    fn map_reading_treats_null_timestamp_as_now() {
+        let before = chrono::Utc::now();
+        let dp = map_reading(&OpcUaReading {
+            point_id: 100,
+            category: "YX".into(),
+            value: Some(Variant::Boolean(true)),
+            status: Some(StatusCode::Good),
+            timestamp: Some(DateTime::null()),
+        })
+        .unwrap();
+        let ts = dp.timestamp.expect("应回退为当前时间");
+        assert!(ts >= before - chrono::Duration::seconds(1), "不得是 1601: {ts}");
+        use chrono::Datelike;
+        assert!(ts.year() >= 2000, "时间戳年份应合理, 实际 {}", ts.year());
+
+        // 正常时标应原样采用
+        use chrono::TimeZone;
+        let real = DateTime::from(chrono::Utc.with_ymd_and_hms(2026, 3, 4, 5, 6, 7).unwrap());
+        let dp2 = map_reading(&OpcUaReading {
+            point_id: 101,
+            category: "YX".into(),
+            value: Some(Variant::Boolean(false)),
+            status: Some(StatusCode::Good),
+            timestamp: Some(real),
+        })
+        .unwrap();
+        let ts2 = dp2.timestamp.unwrap();
+        assert_eq!((ts2.year(), ts2.month(), ts2.day()), (2026, 3, 4));
     }
 
     #[test]
@@ -818,6 +918,7 @@ mod tests {
                 test_point(200, "YC"),
                 test_point(300, "KWH"),
             ],
+            ..Default::default()
         });
         master.connect().await.expect("连接内嵌 server 应成功");
         assert_eq!(master.state(), MasterState::Connected);
@@ -896,6 +997,7 @@ mod tests {
             connect_timeout: Duration::from_secs(30),
             ca: 1,
             points: vec![test_point(400, "YX"), test_point(500, "YC")],
+            ..Default::default()
         });
         master.connect().await.expect("连接内嵌 server 应成功");
 

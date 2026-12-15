@@ -1430,6 +1430,25 @@ async fn link_supervisor(link: Arc<LinkRuntime>, station: Weak<StationRuntime>) 
                     Some(st) => st.point_table.read().unwrap().values().cloned().collect(),
                     None => break,
                 };
+                // 安全策略: 沿用链路的 TLS 开关 —— use_tls=true 时用
+                // Basic256Sha256 + SignAndEncrypt(OPC UA 侧唯一常用的加密组合),
+                // PKI 目录取 ca_file 所在目录(留空则报错, 见 establish_session);
+                // use_tls=false 保持 None/None 明文(与历史行为一致)。
+                let (security_policy, security_mode, pki_dir) = if cfg.use_tls {
+                    let dir = std::path::Path::new(cfg.ca_file.trim())
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .filter(|p| !p.is_empty());
+                    ("Basic256Sha256".to_string(), "SignAndEncrypt".to_string(), dir)
+                } else {
+                    ("None".to_string(), "None".to_string(), None)
+                };
+                if cfg.use_tls {
+                    log::info!(
+                        "子站 {} 链路 {}: OPC UA 使用 {}/{} , PKI 目录 {:?}",
+                        cfg.station_id, cfg.link_id, security_policy, security_mode, pki_dir
+                    );
+                }
                 let m = crate::opcua::OpcUaMaster::new(crate::opcua::OpcUaConfig {
                     endpoint_url: format!("opc.tcp://{}:{}/", cfg.ip, cfg.port),
                     username: None,
@@ -1438,6 +1457,10 @@ async fn link_supervisor(link: Arc<LinkRuntime>, station: Weak<StationRuntime>) 
                     connect_timeout: std::time::Duration::from_secs(30),
                     ca: cfg.common_addr,
                     points,
+                    security_policy,
+                    security_mode,
+                    pki_dir,
+                    trust_server_certs: cfg.accept_invalid_certs,
                 });
                 Box::new(m)
             }
