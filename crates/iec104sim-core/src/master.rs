@@ -1081,6 +1081,23 @@ impl MasterConnection {
         self.send_interrogation_with_qoi(ca, None, None).await
     }
 
+    /// 分组召唤(IEC 60870-5-101 §7.2.6.1:QOI 21..36 = 第 1..16 组)。
+    /// `group` 取值 1..=16,越界返回错误。
+    pub async fn send_group_interrogation(&self, ca: u16, group: u8) -> Result<(), MasterError> {
+        if !(1..=16).contains(&group) {
+            return Err(MasterError::SendError(format!("分组召唤组号非法: {group}(应为 1..=16)")));
+        }
+        let qoi = 20 + group; // 21..36
+        let frame = build_gi_command(&self.config.layout, ca, qoi, 6, self.config.gi_with_ioa);
+        self.send_frame(
+            &frame,
+            &format!("分组召唤 QOI={qoi}(第 {group} 组) COT=6"),
+            FrameLabel::GeneralInterrogation,
+            ca,
+        )
+        .await
+    }
+
     /// Same as `send_interrogation` but with an explicit QOI override.
     /// `cot=None` defaults to 6 (activation); pass `Some(8)` to send a
     /// deactivation (stop) GI per IEC 60870-5-101 §7.2.6.1.
@@ -2340,7 +2357,7 @@ fn parse_and_store_asdu(
             }
             9 | 10 | 34 | 21 => {
                 let nva = i16::from_le_bytes([data[obj_offset], data[obj_offset + 1]]);
-                DataPointValue::Normalized { value: nva as f32 / 32767.0 }
+                DataPointValue::Normalized { value: nva as f32 / layout.norm_divisor_f() }
             }
             11 | 12 | 35 => {
                 let sva = i16::from_le_bytes([data[obj_offset], data[obj_offset + 1]]);

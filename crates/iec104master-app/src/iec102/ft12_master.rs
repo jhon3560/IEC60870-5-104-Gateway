@@ -195,7 +195,8 @@ async fn store_asdu(inner: &Arc<Ft12Inner>, asdu: &s102::Asdu) {
                     timestamp: ts,
                     update_seq: 0,
                     test: cause::test(asdu.cause),
-                });
+                group: 0,
+            });
             }
         }
         Body::SinglePoints(pts) => {
@@ -208,7 +209,8 @@ async fn store_asdu(inner: &Arc<Ft12Inner>, asdu: &s102::Asdu) {
                     timestamp: p.time.to_utc().or_else(|| Some(chrono::Utc::now())),
                     update_seq: 0,
                     test: cause::test(asdu.cause),
-                });
+                group: 0,
+            });
             }
         }
         _ => {}

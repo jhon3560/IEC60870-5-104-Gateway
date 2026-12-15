@@ -1251,6 +1251,10 @@ fn build_master_config(l: &Link, p: &StationParams) -> MasterConfig {
         ca_len: p.asdu_addr_len as u8,
         cot_len: p.cot_len as u8,
         ioa_len: p.ioa_len as u8,
+        normalized_divisor: match p.norm_divisor {
+            32767 => 32767,
+            _ => 32768,
+        },
     };
     let layout = if layout.validate().is_ok() {
         layout
@@ -1718,6 +1722,7 @@ impl StationParams {
             gi_interval: 0,
             counter_interval: 0,
             clock_sync_interval: 0,
+            norm_divisor: 32768,
         }
     }
 }
@@ -1968,7 +1973,8 @@ mod tests {
             timestamp: None,
             update_seq: 0,
             test: false,
-        };
+                group: 0,
+            };
         let e = engineer(&dp, &pt, "L1", "iec104");
         assert_eq!(e.value, "60"); // 100*0.5+10
         assert_eq!(e.quality, "OK");
@@ -2000,7 +2006,8 @@ mod tests {
             timestamp: None,
             update_seq: 0,
             test: false,
-        };
+                group: 0,
+            };
         let e = engineer(&dp_yx, &pt_yx, "L1", "iec104");
         assert_eq!(e.value, "0");
         assert_eq!(e.raw, "1");
@@ -2163,7 +2170,8 @@ mod tests {
             timestamp: None,
             update_seq: 0,
             test: false,
-        };
+                group: 0,
+            };
         // L2 的数据(非活跃)→ 丢弃。
         st.dispatch("L2", &[(1, dp.clone())], "iec104");
         assert!(st.snapshot.read().unwrap().is_empty());
@@ -2211,7 +2219,8 @@ mod tests {
             timestamp: None,
             update_seq: 0,
             test: false,
-        };
+                group: 0,
+            };
         // CA=1(与链路一致)→ 进快照。
         st.dispatch("L1", &[(1, dp(true))], "iec104");
         assert_eq!(st.snapshot.read().unwrap().len(), 1);
@@ -2264,7 +2273,8 @@ mod tests {
             timestamp: None,
             update_seq: 0,
             test: false,
-        };
+                group: 0,
+            };
         let dp_yx = mk(AsduTypeId::MSpNa1, DataPointValue::SinglePoint { value: true });
         let dp_yc = mk(AsduTypeId::MMeNc1, DataPointValue::ShortFloat { value: 220.0 });
         st.dispatch("L1", &[(1, dp_yx), (1, dp_yc)], "iec104");

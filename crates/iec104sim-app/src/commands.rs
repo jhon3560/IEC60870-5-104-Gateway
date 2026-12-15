@@ -554,6 +554,9 @@ pub struct AddDataPointRequest {
     pub mapping: Option<ControlTargetRequest>,
     pub command_qualifier: Option<u8>,
     pub select_before_operate: Option<bool>,
+    /// 分组召回组号(1..=16; None/0 = 不分组, 只随站召唤 QOI=20 上送)。
+    #[serde(default)]
+    pub group: Option<u8>,
 }
 
 #[tauri::command]
@@ -583,6 +586,7 @@ pub async fn add_data_point(
         mapping,
         command_qualifier: request.command_qualifier,
         select_before_operate: request.select_before_operate,
+        group: request.group.filter(|g| (1..=16).contains(g)),
     };
 
     let station = stations
@@ -609,6 +613,9 @@ pub struct UpdateDataPointDefinitionRequest {
     /// 引用该点的控制映射(含跨 CA)同步更新。
     #[serde(default)]
     pub new_ioa: Option<u32>,
+    /// 分组召回组号(1..=16;0 = 清空分组)。
+    #[serde(default)]
+    pub group: Option<u8>,
 }
 
 /// Update point metadata and its optional explicit control mapping without
@@ -651,6 +658,14 @@ pub(crate) async fn update_data_point_definition_impl(
         def.mapping = mapping;
         def.command_qualifier = request.command_qualifier;
         def.select_before_operate = request.select_before_operate;
+        // 分组号: Some(0) = 清空分组; Some(1..=16) = 设为该组; None = 不改。
+        if let Some(g) = request.group {
+            def.group = if g == 0 { None } else { Some(g.min(16)) };
+        }
+        // 同步到运行点位(组召唤按 DataPoint.group 过滤)。
+        if let Some(dp) = station.data_points.get_mut(target_ioa, asdu_type) {
+            dp.group = def.group.unwrap_or(0);
+        }
     }
     if target_ioa != request.ioa {
         // 其它控制点若显式映射到本点旧地址(可能跨 CA),跟随改址,避免悬空映射。
@@ -1293,6 +1308,7 @@ fn data_point_to_info(
         mapping_asdu_type: def.and_then(|d| d.mapping.map(|m| m.asdu_type.name().to_string())),
         command_qualifier: def.and_then(|d| d.command_qualifier),
         select_before_operate: def.and_then(|d| d.select_before_operate),
+        group: def.and_then(|d| d.group),
         value: match &p.value {
             DataPointValue::Normalized { value } => normalized_raw_string(*value),
             _ => p.value.display(),
@@ -2002,6 +2018,7 @@ mod tests {
             mapping: None,
             command_qualifier: None,
             select_before_operate: None,
+            group: None,
         }
     }
 
@@ -2055,6 +2072,7 @@ mod tests {
         let state = state_with_server(server, "s1").await;
 
         let request = |new_ioa: Option<u32>| UpdateDataPointDefinitionRequest {
+            group: None,
             server_id: "s1".to_string(),
             common_address: 1,
             ioa: 2,
@@ -2113,6 +2131,7 @@ mod tests {
         let state = state_with_server(server, "s1").await;
 
         update_data_point_definition_impl(&state, UpdateDataPointDefinitionRequest {
+            group: None,
             server_id: "s1".to_string(),
             common_address: 1,
             ioa: 5,

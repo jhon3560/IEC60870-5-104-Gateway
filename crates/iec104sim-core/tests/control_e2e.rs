@@ -281,7 +281,8 @@ async fn test_all_control_types_map_to_monitor_points() {
     assert_eq!(
         points.get(1, AsduTypeId::MMeNa1).unwrap().value,
         DataPointValue::Normalized {
-            value: 16384_f32 / 32767.0,
+            // 16384 / 32768 = 0.5(标准分母 32768;旧实现用 32767 → 0.500015)
+            value: 0.5,
         }
     );
     assert_eq!(

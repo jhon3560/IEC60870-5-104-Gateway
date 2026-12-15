@@ -535,6 +535,7 @@ async fn poll_once(inner: &Arc<ModbusInner>) -> Result<(), String> {
                 timestamp: Some(chrono::Utc::now()),
                 update_seq: 0,
                 test: false,
+                group: 0,
             };
             rd.insert(cfg.ca, dp);
         }

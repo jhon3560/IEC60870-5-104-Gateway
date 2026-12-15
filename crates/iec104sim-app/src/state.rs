@@ -72,6 +72,9 @@ pub struct DataPointInfo {
     pub command_qualifier: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub select_before_operate: Option<bool>,
+    /// 分组召回的组号(1..=16;None = 未分组)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<u8>,
     pub value: String,
     pub quality_ov: bool,
     pub quality_bl: bool,

@@ -28,7 +28,8 @@ fn demo_station() -> Station {
             timestamp: Some(chrono::Utc::now()),
             update_seq: 0,
             test: false,
-        });
+                group: 0,
+            });
         st.object_defs.push(iec104sim_core::data_point::InformationObjectDef {
             ioa,
             asdu_type: t,
@@ -38,7 +39,8 @@ fn demo_station() -> Station {
             mapping: None,
             command_qualifier: None,
             select_before_operate: None,
-        });
+                group: None,
+            });
     };
     // 遥信 YX: 1..3
     add(1, AsduTypeId::MSpNa1, DataPointValue::SinglePoint { value: true });

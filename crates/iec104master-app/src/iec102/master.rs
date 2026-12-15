@@ -402,6 +402,7 @@ async fn store_frame(inner: &Arc<Iec102Inner>, frame: &[u8]) -> Result<Iec102Asd
                 timestamp: q.timestamp.or_else(|| Some(chrono::Utc::now())),
                 update_seq: 0,
                 test: false,
+                group: 0,
             };
             rd.insert(ca, dp);
         }

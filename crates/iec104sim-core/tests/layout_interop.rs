@@ -15,7 +15,7 @@ fn free_port() -> u16 {
 
 #[tokio::test]
 async fn gi_roundtrip_with_1_1_2_layout() {
-    let layout = AsduLayout { ca_len: 1, cot_len: 1, ioa_len: 2 };
+    let layout = AsduLayout { ca_len: 1, cot_len: 1, ioa_len: 2, ..Default::default() };
     let port = free_port();
 
     let mut slave = SlaveServer::new(SlaveTransportConfig {

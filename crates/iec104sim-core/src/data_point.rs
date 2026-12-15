@@ -114,6 +114,10 @@ pub struct InformationObjectDef {
     /// None 保持旧配置的宽松行为，不校验收到的限定词。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_qualifier: Option<u8>,
+    /// 分组召回组号: 0/None = 未分组(仅站召唤 QOI=20 带出); 1..=16 = 第 N 组
+    /// (组召唤 QOI=20+N 时带出)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u8>,
     /// 控制点的 S/E 模式：Some(false)=仅直接执行，Some(true)=必须先选择，
     /// None=兼容旧配置，宽松接受两种模式。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -135,6 +139,10 @@ pub struct DataPoint {
     /// COT test 位(bit7)置位: 测试模式数据,不得进入生产库/联动。
     #[serde(default)]
     pub test: bool,
+    /// IEC 104 分组召回的组号: 0 = 不属于任何组(仅站召唤 QOI=20 会带出),
+    /// 1..=16 = 第 N 组(组召唤 QOI=20+N 时带出)。
+    #[serde(default)]
+    pub group: u8,
 }
 
 impl DataPoint {
@@ -147,6 +155,7 @@ impl DataPoint {
             timestamp: Some(Utc::now()),
             update_seq: 0,
             test: false,
+            group: 0,
         }
     }
 
@@ -159,6 +168,7 @@ impl DataPoint {
             timestamp: Some(Utc::now()),
             update_seq: 0,
             test: false,
+            group: 0,
         }
     }
 }
@@ -378,18 +388,15 @@ mod tests {
         st.add_point(InformationObjectDef {
             ioa: 10, asdu_type: AsduTypeId::MSpNa1,
             category: DataCategory::SinglePoint, name: String::new(), comment: String::new(), mapping: None,
-            command_qualifier: None, select_before_operate: None
-        }).unwrap();
+            command_qualifier: None, select_before_operate: None, group: None }).unwrap();
         st.add_point(InformationObjectDef {
             ioa: 11, asdu_type: AsduTypeId::MSpNa1,
             category: DataCategory::SinglePoint, name: String::new(), comment: String::new(), mapping: None,
-            command_qualifier: None, select_before_operate: None
-        }).unwrap();
+            command_qualifier: None, select_before_operate: None, group: None }).unwrap();
         st.add_point(InformationObjectDef {
             ioa: 12, asdu_type: AsduTypeId::MMeNc1,
             category: DataCategory::FloatMeasured, name: String::new(), comment: String::new(), mapping: None,
-            command_qualifier: None, select_before_operate: None
-        }).unwrap();
+            command_qualifier: None, select_before_operate: None, group: None }).unwrap();
         assert_eq!(st.data_points.len(), 3);
 
         // 删除 10 + 12, 外加一个不存在的 (99) -> 跳过, 仅删 2 个

@@ -30,8 +30,7 @@ async fn add_explicit_point(pair: &Pair, ioa: u32, asdu: AsduTypeId, cat: DataCa
         category: cat,
         name: String::new(),
         comment: String::new(), mapping: None,
-        command_qualifier: None, select_before_operate: None
-    })
+        command_qualifier: None, select_before_operate: None, group: None })
     .unwrap();
 }
 

@@ -348,8 +348,7 @@ impl Station {
                     category: *category,
                     name: String::new(),
                     comment: String::new(), mapping: None,
-                    command_qualifier: None, select_before_operate: None
-                });
+                    command_qualifier: None, select_before_operate: None, group: None });
             }
         }
         station
@@ -376,6 +375,12 @@ impl Station {
     pub fn add_point(&mut self, def: InformationObjectDef) -> Result<(), SlaveError> {
         if !self.data_points.contains(def.ioa, def.asdu_type) {
             self.data_points.insert(DataPoint::new(def.ioa, def.asdu_type));
+        }
+        // 定义里的分组号同步到运行点位(组召唤 QOI=21..36 按它过滤)。
+        if let Some(g) = def.group {
+            if let Some(dp) = self.data_points.get_mut(def.ioa, def.asdu_type) {
+                dp.group = g.clamp(1, 16);
+            }
         }
         // Update or add metadata
         if let Some(existing_def) = self.object_defs.iter_mut().find(|d| d.ioa == def.ioa && d.asdu_type == def.asdu_type) {
@@ -436,8 +441,7 @@ impl Station {
             if !existing.contains(&(ioa, asdu_type)) {
                 self.object_defs.push(InformationObjectDef {
                     ioa, asdu_type, category, name, comment: String::new(), mapping: None,
-                    command_qualifier: None, select_before_operate: None
-                });
+                    command_qualifier: None, select_before_operate: None, group: None });
             }
         }
         Ok(count)
@@ -510,7 +514,8 @@ impl Station {
                 self.object_defs.push(InformationObjectDef {
                     ioa, asdu_type, category, name, comment: String::new(), mapping: None,
                     command_qualifier, select_before_operate,
-                });
+                group: None,
+            });
                 created += 1;
             }
         }
@@ -719,7 +724,7 @@ impl CommandValue {
             Self::Double(v) => match v { 1 => "OFF".into(), 2 => "ON".into(), other => format!("{}", other) },
             Self::Step(v) => match v { 1 => "LOWER".into(), 2 => "HIGHER".into(), other => format!("{}", other) },
             Self::Bitstring(v) => format!("0x{:08X}", v),
-            Self::Normalized(v) => format!("{:.4}", *v as f32 / 32767.0),
+            Self::Normalized(v) => format!("{:.4}", *v as f32 / 32768.0),
             Self::Scaled(v) => format!("{}", v),
             Self::Float(v) => format!("{:.6}", v),
         }
@@ -811,7 +816,7 @@ struct ControlCommandOutcome {
 }
 
 /// 将命令值转换为目标点位的新值。步调节命令对目标步位置做 ±1 增量并夹取。
-fn command_value_for_point(v: &CommandValue, current: &DataPointValue) -> DataPointValue {
+fn command_value_for_point(v: &CommandValue, current: &DataPointValue, divisor: f32) -> DataPointValue {
     match v {
         CommandValue::Single(b) => DataPointValue::SinglePoint { value: *b },
         CommandValue::Double(d) => DataPointValue::DoublePoint { value: *d },
@@ -824,7 +829,7 @@ fn command_value_for_point(v: &CommandValue, current: &DataPointValue) -> DataPo
             }
         }
         CommandValue::Bitstring(b) => DataPointValue::Bitstring { value: *b },
-        CommandValue::Normalized(nva) => DataPointValue::Normalized { value: *nva as f32 / 32767.0 },
+        CommandValue::Normalized(nva) => DataPointValue::Normalized { value: *nva as f32 / divisor },
         CommandValue::Scaled(sva) => DataPointValue::Scaled { value: *sva },
         CommandValue::Float(f) => DataPointValue::ShortFloat { value: *f },
     }
@@ -853,6 +858,7 @@ async fn process_control_command(
     stations: &SharedStations,
     ops: &RemoteOperationConfig,
     select_state: &mut SelectStateMap,
+    layout: &AsduLayout,
 ) -> ControlCommandOutcome {
     let mut out = ControlCommandOutcome { reply_cots: Vec::new(), log_entries: Vec::new(), spontaneous: None };
     let sel_key = (ca, cmd.ioa, cmd.type_id);
@@ -1011,7 +1017,7 @@ async fn process_control_command(
         if declared {
             if let Some(st) = guard.get_mut(&ca) {
                 if let Some(dp) = st.data_points.get_mut(cmd.ioa, cmd.type_id) {
-                    let next = command_value_for_point(&cmd.value, &dp.value);
+                    let next = command_value_for_point(&cmd.value, &dp.value, layout.norm_divisor_f());
                     dp.value = next;
                     dp.timestamp = Some(chrono::Utc::now());
                 }
@@ -1021,7 +1027,7 @@ async fn process_control_command(
         if let Some((tca, tioa, ttype)) = target {
             if let Some(st) = guard.get_mut(&tca) {
                 if let Some(dp) = st.data_points.get_mut(tioa, ttype) {
-                    let next = command_value_for_point(&cmd.value, &dp.value);
+                    let next = command_value_for_point(&cmd.value, &dp.value, layout.norm_divisor_f());
                     dp.value = next;
                     dp.timestamp = Some(chrono::Utc::now());
                 }
@@ -1930,9 +1936,10 @@ async fn handle_client_read_loop(
                                 // 停止激活(COT=8):仅回停止确认(COT=9),不上送数据、不发激活终止。
                                 // 取消该 CA 在途的 GI 扫描任务(若有),使其在下一个 await 点终止,
                                 // 不再继续上送 COT=20 数据帧或 COT=10 激活终止帧。
-                                if let Some(h) = interrogation_tasks.remove(&(ca, 20)) {
-                                    h.abort();
-                                }
+                                // 取消该 CA 下所有在途召唤(站召唤 + 各分组召唤)。
+                                interrogation_tasks.retain(|(task_ca, _), h| {
+                                    if *task_ca == ca { h.abort(); false } else { true }
+                                });
                                 enqueue_i_frames(&seq, &queue, |s| {
                                     build_response_frame(&data[..n], ops_snapshot.cancel_ack_cot.as_u8(), s)
                                 }).await;
@@ -1951,18 +1958,20 @@ async fn handle_client_read_loop(
                                 ));
                             }
                         } else {
-                            // QOI 解析:20=站召唤,21-36=组召唤。本从站无分组模型,
-                            // 组召唤回否定确认(COT=7 | P/N)。
+                            // QOI 解析(IEC 60870-5-101 §7.2.6.1):20 = 站召唤(全站),
+                            // 21..=36 = 第 1..=16 组(只上送 group 等于该组号的点, 数据 COT = QOI)。
+                            // 其余 QOI 不认识 → 否定确认(COT=7 | P/N)。
                             let qoi_off = 8 + layout.cot_len as usize + layout.ca_len as usize + layout.ioa_len as usize;
                             let qoi = data.get(qoi_off).copied().unwrap_or(20);
-                            if qoi != 20 {
+                            let gi_group: Option<u8> = if (21..=36).contains(&qoi) { Some(qoi - 20) } else { None };
+                            if qoi != 20 && gi_group.is_none() {
                                 enqueue_i_frames(&seq, &queue, |s| {
                                     build_response_frame(&data[..n], 7 | 0x40, s)
                                 }).await;
                                 if let Some(ref lc) = log_collector {
                                     lc.try_add(LogEntry::new(
                                         Direction::Tx, FrameLabel::GeneralInterrogation,
-                                        format!("GI 组召唤不支持(QOI={})→ 否定确认 CA={}", qoi, ca),
+                                        format!("GI 未知 QOI={} → 否定确认 CA={}", qoi, ca),
                                     ));
                                 }
                             } else {
@@ -1973,7 +1982,10 @@ async fn handle_client_read_loop(
                             if let Some(ref lc) = log_collector {
                                 lc.try_add(LogEntry::new(
                                     Direction::Tx, FrameLabel::GeneralInterrogation,
-                                    format!("GI 激活确认 CA={}", ca),
+                                    match gi_group {
+                                        Some(g) => format!("GI 组召唤激活确认 CA={} (第 {} 组)", ca, g),
+                                        None => format!("GI 激活确认 CA={}", ca),
+                                    },
                                 ));
                             }
                             // 拷贝点位快照，释放 stations 读锁后再去独立 task 发送。
@@ -1987,6 +1999,11 @@ async fn handle_client_read_loop(
                                         .into_iter()
                                         .filter(|p| !matches!(p.value, DataPointValue::IntegratedTotal { .. })
                                             && !p.asdu_type.category().is_control())
+                                        // 组召唤只带该组的点(group=0 表示未分组, 只随站召唤 QOI=20 上送)。
+                                        .filter(|p| match gi_group {
+                                            Some(g) => p.group == g,
+                                            None => true,
+                                        })
                                         .cloned().collect()
                                 })
                             };
@@ -1997,21 +2014,22 @@ async fn handle_client_read_loop(
                                 let lc_clone = log_collector.clone();
                                 let recv_template = data[..n].to_vec();
                                 let include_ts = ops_snapshot.gi_include_timestamped;
-                                    // 覆盖同 CA 仍在途的旧 GI 任务(刚完成则 abort 是 no-op)。
-                                    if let Some(h) = interrogation_tasks.remove(&(ca, 20)) {
+                                    // 覆盖同 CA 同 QOI 仍在途的旧扫描(刚完成则 abort 是 no-op)。
+                                    if let Some(h) = interrogation_tasks.remove(&(ca, qoi)) {
                                         h.abort();
                                     }
                                     let started_task = started.clone();
+                                    // 组召唤的数据帧 COT = QOI(21..36), 站召唤 COT=20。
                                     let handle = tokio::spawn(async move {
                                     run_interrogation(
-                                        points_snapshot, layout, ca, 20,
+                                        points_snapshot, layout, ca, qoi,
                                         recv_template, include_ts,
                                         queue_clone, seq_clone, k, lc_clone,
                                         FrameLabel::GeneralInterrogation, ca,
                                         started_task,
                                     ).await;
                                 });
-                                    interrogation_tasks.insert((ca, 20), handle);
+                                    interrogation_tasks.insert((ca, qoi), handle);
                                 }
                             }
                         }
@@ -2211,7 +2229,7 @@ async fn handle_client_read_loop(
                             Some(cmd) => {
                                 let outcome = process_control_command(
                                     &data[..n], cause, ca, cmd,
-                                    &stations, &ops_snapshot, &mut select_state,
+                                    &stations, &ops_snapshot, &mut select_state, &layout,
                                 ).await;
                                 for cot in outcome.reply_cots.clone() {
                                     enqueue_i_frames(&seq, &queue, |s| {
@@ -2321,7 +2339,7 @@ fn build_i_frame(
 /// - 测量类(Normalized/Scaled/ShortFloat):完整 QDS(含 OV)
 /// - Step/Bitstring:QDS 高 4 位(标准 OV 仅对测量类生效,此处不写 OV)
 /// - 累计量:BCR 描述字节的 IV 位(0x80),与进位/序号共存
-fn encode_na_value(value: &DataPointValue, q: &QualityFlags) -> (u8, Vec<u8>) {
+fn encode_na_value(value: &DataPointValue, q: &QualityFlags, divisor: f32) -> (u8, Vec<u8>) {
     match value {
         DataPointValue::SinglePoint { value } => {
             let siq = (if *value { 0x01 } else { 0x00 }) | q.upper_bits();
@@ -2340,8 +2358,9 @@ fn encode_na_value(value: &DataPointValue, q: &QualityFlags) -> (u8, Vec<u8>) {
             (7, vec![b[0], b[1], b[2], b[3], q.upper_bits()])
         }
         DataPointValue::Normalized { value } => {
-            // round(非截断)与解码 `nva / 32767` 对称,保证整数原样往返 (off-by-one 修正)。
-            let nva = (*value * 32767.0).round() as i16;
+            // round(非截断)与解码 `nva / 分母` 对称,保证整数原样往返;越界夹到 i16 范围
+            // (value=1.0 且分母 32768 时 32768 → 32767)。
+            let nva = (*value * divisor).round().clamp(-32768.0, 32767.0) as i16;
             let b = nva.to_le_bytes();
             (9, vec![b[0], b[1], q.qds_byte()])
         }
@@ -2370,7 +2389,7 @@ fn encode_point_frame(
     value: &DataPointValue, cot: u8, layout: &AsduLayout, ca: u16, ioa: u32,
     seq: &mut SeqState,
 ) -> Vec<u8> {
-    let (type_id, value_bytes) = encode_na_value(value, &QualityFlags::good());
+    let (type_id, value_bytes) = encode_na_value(value, &QualityFlags::good(), layout.norm_divisor_f());
     build_i_frame(type_id, cot, layout, ca, ioa, &value_bytes, seq)
 }
 
@@ -2390,7 +2409,9 @@ fn encode_point_frame_ex(
     // force_timestamped 对其无意义。
     if point.asdu_type == AsduTypeId::MMeNd1 {
         let nva = match point.value {
-            DataPointValue::Normalized { value } => (value * 32767.0).round() as i16,
+            DataPointValue::Normalized { value } => {
+                (value * layout.norm_divisor_f()).round().clamp(-32768.0, 32767.0) as i16
+            }
             _ => 0,
         };
         let b = nva.to_le_bytes();
@@ -2428,7 +2449,7 @@ fn encode_point_frame_ex(
         elem.push(point.quality.qds_byte());
         return build_i_frame(20, cot, layout, ca, point.ioa, &elem, seq);
     }
-    let (na_type, mut value_bytes) = encode_na_value(&point.value, &point.quality);
+    let (na_type, mut value_bytes) = encode_na_value(&point.value, &point.quality, layout.norm_divisor_f());
     // CP24Time2a (TA) 监视类型:按自身 TypeID 输出 3 字节短时标。
     // 不参与 NA→TB 派生;force_timestamped=Some(false)(如 GI 不含时标)时
     // 落到下方 NA 分支,以 NA 基类型上送。
@@ -2473,10 +2494,10 @@ fn encode_points_grouped(
         return None;
     }
     // 品质不影响类型判定,此处仅取 type_id;逐点品质在下方值段循环中各自写入。
-    let (first_type, _) = encode_na_value(&points[0].value, &points[0].quality);
+    let (first_type, _) = encode_na_value(&points[0].value, &points[0].quality, layout.norm_divisor_f());
     for w in points.windows(2) {
         if w[1].ioa != w[0].ioa + 1 { return None; }
-        let (t, _) = encode_na_value(&w[1].value, &w[1].quality);
+        let (t, _) = encode_na_value(&w[1].value, &w[1].quality, layout.norm_divisor_f());
         if t != first_type { return None; }
     }
     // CP24 (TA) 段:按存储类型自身的 TypeID 打包,时标用 3 字节 CP24Time2a。
@@ -2497,7 +2518,7 @@ fn encode_points_grouped(
     if n > 0x7F { return None; }
     let mut value_section: Vec<u8> = Vec::new();
     for p in points {
-        let (_, bytes) = encode_na_value(&p.value, &p.quality);
+        let (_, bytes) = encode_na_value(&p.value, &p.quality, layout.norm_divisor_f());
         value_section.extend_from_slice(&bytes);
         if cp24 {
             let ts = p.timestamp.unwrap_or_else(chrono::Utc::now);
@@ -3185,6 +3206,7 @@ mod tests {
                 }),
                 command_qualifier: None,
                 select_before_operate: None,
+                group: None,
             })
             .unwrap();
         source
@@ -3201,6 +3223,7 @@ mod tests {
                 }),
                 command_qualifier: None,
                 select_before_operate: None,
+                group: None,
             })
             .unwrap();
 
@@ -3216,7 +3239,8 @@ mod tests {
                     mapping: None,
                     command_qualifier: None,
                     select_before_operate: None,
-                })
+                group: None,
+            })
                 .unwrap();
         }
 
@@ -3232,6 +3256,7 @@ mod tests {
             &stations,
             &ops,
             &mut selections,
+            &AsduLayout::default(),
         )
         .await;
         assert_eq!(first.spontaneous, Some((2, (20, AsduTypeId::MSpNa1))));
@@ -3255,6 +3280,7 @@ mod tests {
             &stations,
             &ops,
             &mut selections,
+            &AsduLayout::default(),
         )
         .await;
         assert_eq!(second.spontaneous, Some((2, (21, AsduTypeId::MSpTb1))));
@@ -3278,6 +3304,7 @@ mod tests {
                 mapping: None,
                 command_qualifier: None,
                 select_before_operate: None,
+                group: None,
             })
             .unwrap();
         let stations = Arc::new(RwLock::new(HashMap::from([(1, station)])));
@@ -3292,6 +3319,7 @@ mod tests {
             &stations,
             &ops,
             &mut selections,
+            &AsduLayout::default(),
         )
         .await;
         assert_eq!(accepted.reply_cots.len(), 2);
@@ -3310,6 +3338,7 @@ mod tests {
             &stations,
             &ops,
             &mut selections,
+            &AsduLayout::default(),
         )
         .await;
         assert_eq!(rejected.reply_cots.len(), 1);
@@ -3331,7 +3360,8 @@ mod tests {
                     mapping: None,
                     command_qualifier: None,
                     select_before_operate: None,
-                })
+                group: None,
+            })
                 .unwrap();
         }
         let stations = Arc::new(RwLock::new(HashMap::from([(1, station)])));
@@ -3346,6 +3376,7 @@ mod tests {
             &stations,
             &ops,
             &mut selections,
+            &AsduLayout::default(),
         )
         .await;
         assert_eq!(direct.reply_cots.len(), 1);
@@ -3361,6 +3392,7 @@ mod tests {
             &stations,
             &ops,
             &mut selections,
+            &AsduLayout::default(),
         )
         .await;
         assert_eq!(selected.reply_cots.len(), 1);
@@ -3374,6 +3406,7 @@ mod tests {
             &stations,
             &ops,
             &mut selections,
+            &AsduLayout::default(),
         )
         .await;
         assert_eq!(wrong_type.reply_cots.len(), 1);
@@ -3387,6 +3420,7 @@ mod tests {
             &stations,
             &ops,
             &mut selections,
+            &AsduLayout::default(),
         )
         .await;
         assert_eq!(executed.reply_cots.len(), 2);
@@ -3409,6 +3443,7 @@ mod tests {
                 mapping: None,
                 command_qualifier: Some(2),
                 select_before_operate: Some(true),
+                group: None,
             })
             .unwrap();
         let stations = Arc::new(RwLock::new(HashMap::from([(1, station)])));
@@ -3421,6 +3456,7 @@ mod tests {
             1,
             control_command(AsduTypeId::CScNa1, 10, CommandValue::Single(true)),
             &stations, &ops, &mut selections,
+            &AsduLayout::default(),
         ).await;
         assert_eq!(wrong_q.reply_cots.len(), 1);
         assert_ne!(wrong_q.reply_cots[0] & 0x40, 0);
@@ -3431,6 +3467,7 @@ mod tests {
         let selected = process_control_command(
             &control_frame(AsduTypeId::CScNa1, 1, 10),
             6, 1, select, &stations, &ops, &mut selections,
+            &AsduLayout::default(),
         ).await;
         assert_eq!(selected.reply_cots.len(), 1);
 
@@ -3439,6 +3476,7 @@ mod tests {
         let executed = process_control_command(
             &control_frame(AsduTypeId::CScNa1, 1, 10),
             6, 1, execute, &stations, &ops, &mut selections,
+            &AsduLayout::default(),
         ).await;
         assert_eq!(executed.reply_cots.len(), 2);
         assert_eq!(
@@ -3498,8 +3536,7 @@ mod tests {
             category: DataCategory::SinglePoint,
             name: "SP".to_string(),
             comment: String::new(), mapping: None,
-            command_qualifier: None, select_before_operate: None
-        };
+            command_qualifier: None, select_before_operate: None, group: None };
         station.add_point(def_sp).unwrap();
         assert_eq!(station.data_points.len(), 1);
         assert_eq!(station.data_points.get(100, AsduTypeId::MSpNa1).unwrap().asdu_type, AsduTypeId::MSpNa1);
@@ -3511,8 +3548,7 @@ mod tests {
             category: DataCategory::FloatMeasured,
             name: "Float".to_string(),
             comment: String::new(), mapping: None,
-            command_qualifier: None, select_before_operate: None
-        };
+            command_qualifier: None, select_before_operate: None, group: None };
         station.add_point(def_float).unwrap();
         assert_eq!(station.data_points.len(), 2); // both coexist
         assert!(station.data_points.get(100, AsduTypeId::MSpNa1).is_some());
@@ -3600,8 +3636,7 @@ mod tests {
             category: DataCategory::SinglePoint,
             name: "SP".to_string(),
             comment: String::new(), mapping: None,
-            command_qualifier: None, select_before_operate: None
-        }).unwrap();
+            command_qualifier: None, select_before_operate: None, group: None }).unwrap();
         station.data_points.get_mut(100, AsduTypeId::MSpNa1).unwrap().value =
             DataPointValue::SinglePoint { value: true };
 
@@ -3623,8 +3658,7 @@ mod tests {
                 category: DataCategory::SinglePoint,
                 name: String::new(),
                 comment: String::new(), mapping: None,
-                command_qualifier: None, select_before_operate: None
-            }).unwrap();
+                command_qualifier: None, select_before_operate: None, group: None }).unwrap();
         }
         assert!(station.move_point_ioa(100, AsduTypeId::MSpNa1, 200).is_err(), "目标已存在");
         assert!(station.move_point_ioa(999, AsduTypeId::MSpNa1, 300).is_err(), "源不存在");
@@ -3635,8 +3669,7 @@ mod tests {
             category: DataCategory::FloatMeasured,
             name: String::new(),
             comment: String::new(), mapping: None,
-            command_qualifier: None, select_before_operate: None
-        }).unwrap();
+            command_qualifier: None, select_before_operate: None, group: None }).unwrap();
         station.move_point_ioa(100, AsduTypeId::MMeNc1, 200).expect("跨类型不冲突");
         assert!(station.data_points.get(200, AsduTypeId::MMeNc1).is_some());
     }

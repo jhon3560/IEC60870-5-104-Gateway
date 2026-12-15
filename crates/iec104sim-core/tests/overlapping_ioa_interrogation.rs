@@ -30,8 +30,7 @@ fn build_station_with_overlap() -> Station {
             category: DataCategory::FloatMeasured,
             name: String::new(),
             comment: String::new(), mapping: None,
-            command_qualifier: None, select_before_operate: None
-        });
+            command_qualifier: None, select_before_operate: None, group: None });
         st.data_points.insert(DataPoint::with_value(
             ioa,
             AsduTypeId::MMeNc1,
@@ -44,8 +43,7 @@ fn build_station_with_overlap() -> Station {
             category: DataCategory::IntegratedTotals,
             name: String::new(),
             comment: String::new(), mapping: None,
-            command_qualifier: None, select_before_operate: None
-        });
+            command_qualifier: None, select_before_operate: None, group: None });
         st.data_points.insert(DataPoint::with_value(
             ioa,
             AsduTypeId::MItNa1,

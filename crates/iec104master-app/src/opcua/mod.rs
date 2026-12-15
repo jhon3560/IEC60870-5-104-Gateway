@@ -639,7 +639,8 @@ fn map_reading(r: &OpcUaReading) -> Option<DataPoint> {
         timestamp,
         update_seq: 0,
         test: false,
-    })
+                group: 0,
+            })
 }
 
 #[cfg(test)]

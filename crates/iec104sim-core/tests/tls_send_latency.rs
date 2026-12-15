@@ -60,8 +60,7 @@ async fn tls_send_counter_read_returns_under_100ms_when_peer_is_silent() {
         category: DataCategory::IntegratedTotals,
         name: String::new(),
         comment: String::new(), mapping: None,
-        command_qualifier: None, select_before_operate: None
-    });
+        command_qualifier: None, select_before_operate: None, group: None });
     station.data_points.insert(DataPoint::with_value(
         100,
         AsduTypeId::MItNa1,

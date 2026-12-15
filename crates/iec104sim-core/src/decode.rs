@@ -242,6 +242,7 @@ fn hex_of(buf: &[u8]) -> String {
 fn decode_element(
     asdu_type: u8,
     elem: &[u8],
+    norm_divisor: f32,
 ) -> (Option<DataPointValue>, Option<QualityFlags>, Option<Cp56Time2a>) {
     match asdu_type {
         // ---- Monitor: SIQ / DIQ (quality embedded in value byte) ----
@@ -349,7 +350,7 @@ fn decode_element(
         // ---- Monitor: NVA(2) + QDS ----
         9 | 10 | 34 => {
             let nva = i16::from_le_bytes([elem[0], elem[1]]);
-            let value = DataPointValue::Normalized { value: nva as f32 / 32767.0 };
+            let value = DataPointValue::Normalized { value: nva as f32 / norm_divisor };
             let q = quality_from_qds(elem[2]);
             let ts = match asdu_type {
                 34 => decode_cp56time2a(&elem[3..]),
@@ -361,7 +362,7 @@ fn decode_element(
         // ---- Monitor: NVA(2) only, no QDS, no timestamp (M_ME_ND_1) ----
         21 => {
             let nva = i16::from_le_bytes([elem[0], elem[1]]);
-            let value = DataPointValue::Normalized { value: nva as f32 / 32767.0 };
+            let value = DataPointValue::Normalized { value: nva as f32 / norm_divisor };
             (Some(value), Some(QualityFlags::good()), None)
         }
         // ---- Monitor: SVA(2) + QDS ----
@@ -424,7 +425,7 @@ fn decode_element(
         // ---- Control set-points: NVA / SVA / float + QOS ----
         48 | 61 => {
             let nva = i16::from_le_bytes([elem[0], elem[1]]);
-            let value = DataPointValue::Normalized { value: nva as f32 / 32767.0 };
+            let value = DataPointValue::Normalized { value: nva as f32 / norm_divisor };
             let ts = if asdu_type == 61 { decode_cp56time2a(&elem[3..]) } else { None };
             (Some(value), None, ts)
         }
@@ -665,7 +666,7 @@ fn decode_objects(
             break;
         }
         let elem = &body[offset..offset + elem_size];
-        let (value, quality, timestamp) = decode_element(type_id, elem);
+        let (value, quality, timestamp) = decode_element(type_id, elem, layout.norm_divisor_f());
         out.push(ParsedObject {
             ioa,
             value,
@@ -834,6 +835,44 @@ mod tests {
         assert_eq!(asdu.objects[2].ioa, 12);
         assert!(matches!(asdu.objects[0].value, Some(DataPointValue::SinglePoint { value: true })));
         assert!(matches!(asdu.objects[1].value, Some(DataPointValue::SinglePoint { value: false })));
+    }
+
+    /// 归一化值换算分母可配: 默认 32768(标准, 0x7FFF→0.99997); 部分厂商口径 32767(0x7FFF→1.0)。
+    #[test]
+    fn normalized_value_divisor_is_configurable() {
+        // M_ME_NA_1 (type 9): NVA + QDS
+        let mut bytes = vec![0x68, 0x0C, 0x00, 0x00, 0x00, 0x00];
+        bytes.extend_from_slice(&[0x09, 0x01, 0x14, 0x00, 0x01, 0x00]); // M_ME_NA_1, VSQ=1, COT=20, CA=1
+        bytes.extend_from_slice(&[0x01, 0x00, 0x00]); // IOA=1
+        bytes.extend_from_slice(&0x7FFFi16.to_le_bytes());
+        bytes.push(0x00); // QDS
+
+        let dflt = parse_frame_full(&bytes).unwrap();
+        let v = match dflt.asdu.unwrap().objects[0].value.clone().unwrap() {
+            DataPointValue::Normalized { value } => value,
+            other => panic!("应为 Normalized, 实际 {other:?}"),
+        };
+        assert!((v - 0.99996948).abs() < 1e-6, "默认(32768) 0x7FFF 应为 0.99997, 实际 {v}");
+
+        let mut layout = crate::layout::AsduLayout::default();
+        layout.normalized_divisor = 32767;
+        let alt = parse_frame_full_with_layout(&bytes, layout).unwrap();
+        let v2 = match alt.asdu.unwrap().objects[0].value.clone().unwrap() {
+            DataPointValue::Normalized { value } => value,
+            other => panic!("应为 Normalized, 实际 {other:?}"),
+        };
+        assert!((v2 - 1.0).abs() < 1e-6, "配 32767 时 0x7FFF 应为 1.0, 实际 {v2}");
+
+        // 负数端点: -32768 / 32768 = -1.0
+        let mut bytes2 = bytes.clone();
+        let n = bytes2.len();
+        bytes2[n - 3..n - 1].copy_from_slice(&(-32768i16).to_le_bytes());
+        let neg = parse_frame_full(&bytes2).unwrap();
+        let v3 = match neg.asdu.unwrap().objects[0].value.clone().unwrap() {
+            DataPointValue::Normalized { value } => value,
+            other => panic!("应为 Normalized, 实际 {other:?}"),
+        };
+        assert!((v3 + 1.0).abs() < 1e-6, "-32768/32768 应为 -1.0, 实际 {v3}");
     }
 
     #[test]

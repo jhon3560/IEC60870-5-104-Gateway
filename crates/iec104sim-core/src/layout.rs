@@ -21,15 +21,21 @@ pub struct AsduLayout {
     /// 信息体地址(IOA)长度: 1/2/3 字节
     #[serde(default = "default_ioa_len")]
     pub ioa_len: u8,
+    /// 归一化值(NVA)换算分母。标准 IEC 60870-5-101 §7.2.6.6 是 **32768**
+    /// (NVA := F16[1..16] <-1 .. +1-2^-15>,lib60870 也是 /32768);
+    /// 部分厂商/栈把它当 [-32767, +32767] 用(32767 表示 +1.0),那种对端配 32767。
+    #[serde(default = "default_norm_divisor")]
+    pub normalized_divisor: u32,
 }
 
 fn default_ca_len() -> u8 { 2 }
 fn default_cot_len() -> u8 { 2 }
 fn default_ioa_len() -> u8 { 3 }
+fn default_norm_divisor() -> u32 { 32768 }
 
 impl Default for AsduLayout {
     fn default() -> Self {
-        Self { ca_len: 2, cot_len: 2, ioa_len: 3 }
+        Self { ca_len: 2, cot_len: 2, ioa_len: 3, normalized_divisor: 32768 }
     }
 }
 
@@ -45,7 +51,18 @@ impl AsduLayout {
         if !(1..=3).contains(&self.ioa_len) {
             return Err("信息体地址长度必须为 1/2/3 字节".into());
         }
+        if self.normalized_divisor != 32768 && self.normalized_divisor != 32767 {
+            return Err(format!(
+                "归一化值换算分母只能是 32768(标准)或 32767(部分厂商), 实际 {}",
+                self.normalized_divisor
+            ));
+        }
         Ok(())
+    }
+
+    /// 归一化值换算分母(f32 形式,便于直接乘除)。
+    pub fn norm_divisor_f(&self) -> f32 {
+        self.normalized_divisor as f32
     }
 
     /// ASDU 头长度: 类型标识(1) + VSQ(1) + COT + CA。
@@ -147,13 +164,13 @@ mod tests {
         assert!(AsduLayout { ca_len: 3, ..Default::default() }.validate().is_err());
         assert!(AsduLayout { cot_len: 3, ..Default::default() }.validate().is_err());
         assert!(AsduLayout { ioa_len: 4, ..Default::default() }.validate().is_err());
-        assert!(AsduLayout { ca_len: 1, cot_len: 1, ioa_len: 1 }.validate().is_ok());
+        assert!(AsduLayout { ca_len: 1, cot_len: 1, ioa_len: 1, ..Default::default() }.validate().is_ok());
     }
 
     #[test]
     fn read_write_roundtrip_all_lengths() {
         for (ca_len, cot_len, ioa_len) in [(1, 1, 1), (1, 2, 2), (2, 1, 3), (2, 2, 3)] {
-            let l = AsduLayout { ca_len, cot_len, ioa_len };
+            let l = AsduLayout { ca_len, cot_len, ioa_len, ..Default::default() };
             // COT
             let mut buf = Vec::new();
             l.write_cot(&mut buf, 3, true, false, 0xAB);
