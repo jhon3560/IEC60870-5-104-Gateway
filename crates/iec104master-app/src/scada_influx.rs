@@ -353,10 +353,16 @@ pub struct InfluxStats {
 // Sink
 // ---------------------------------------------------------------------------
 
+/// 配置 + 存储后端(按 storage_type 选择)。两者必须在**同一把锁**里:
+/// 旧实现分两个 RwLock,update_config 先写 cfg 再写 backend,中间窗口里
+/// 冲批线程会拿"新 cfg + 旧 backend"发写请求(2026-12 审计 A3/G2)。
+struct SinkConf {
+    cfg: InfluxConfig,
+    backend: Box<dyn StorageBackend>,
+}
+
 pub struct InfluxSink {
-    cfg: Arc<RwLock<InfluxConfig>>,
-    /// 当前存储后端(按 storage_type 选择,热切换时重建)。
-    backend: Arc<RwLock<Box<dyn StorageBackend>>>,
+    conf: Arc<RwLock<SinkConf>>,
     tx: SyncSender<InfluxItem>,
     stats: Arc<RwLock<InfluxStats>>,
 }
@@ -368,31 +374,29 @@ impl InfluxSink {
     }
 
     fn new_with_backend(cfg: InfluxConfig, backend: Box<dyn StorageBackend>) -> Arc<Self> {
-        let cfg = Arc::new(RwLock::new(cfg));
-        let backend = Arc::new(RwLock::new(backend));
+        let conf = Arc::new(RwLock::new(SinkConf { cfg, backend }));
         let stats = Arc::new(RwLock::new(InfluxStats::default()));
         let (tx, rx) = sync_channel::<InfluxItem>(CHANNEL_CAP);
-        let sink = Arc::new(Self { cfg: cfg.clone(), backend: backend.clone(), tx, stats: stats.clone() });
+        let sink = Arc::new(Self { conf: conf.clone(), tx, stats: stats.clone() });
 
-        let cfg_t = cfg.clone();
-        let backend_t = backend.clone();
+        let conf_t = conf.clone();
         let stats_t = stats.clone();
         std::thread::Builder::new()
             .name("scada-influx-sink".into())
-            .spawn(move || sink_loop(rx, cfg_t, backend_t, stats_t))
+            .spawn(move || sink_loop(rx, conf_t, stats_t))
             .expect("failed to spawn influx sink thread");
         sink
     }
 
     /// 热更新配置;storage_type 变化时重建后端对象(运行时热切换)。
+    /// 后端在锁外构造, 然后一次写锁内原子替换 cfg+backend。
     pub fn update_config(&self, cfg: InfluxConfig) {
         let backend = make_backend(&cfg);
-        *self.cfg.write().unwrap() = cfg;
-        *self.backend.write().unwrap() = backend;
+        *self.conf.write().unwrap() = SinkConf { cfg, backend };
     }
 
     pub fn config(&self) -> InfluxConfig {
-        self.cfg.read().unwrap().clone()
+        self.conf.read().unwrap().cfg.clone()
     }
 
     pub fn stats(&self) -> InfluxStats {
@@ -400,14 +404,14 @@ impl InfluxSink {
     }
 
     pub fn push_point(&self, station_id: &str, p: EngineeredPoint, ts_ms: i64) {
-        if !self.cfg.read().unwrap().enabled {
+        if !self.conf.read().unwrap().cfg.enabled {
             return;
         }
         self.try_send(InfluxItem::Point { station_id: station_id.to_string(), p, ts_ms });
     }
 
     pub fn push_soe(&self, station_id: &str, rec: SoeRecord, ts_ms: i64) {
-        if !self.cfg.read().unwrap().enabled {
+        if !self.conf.read().unwrap().cfg.enabled {
             return;
         }
         self.try_send(InfluxItem::Soe { station_id: station_id.to_string(), rec, ts_ms });
@@ -434,8 +438,7 @@ impl InfluxSink {
 
 fn sink_loop(
     rx: Receiver<InfluxItem>,
-    cfg: Arc<RwLock<InfluxConfig>>,
-    backend: Arc<RwLock<Box<dyn StorageBackend>>>,
+    conf: Arc<RwLock<SinkConf>>,
     stats: Arc<RwLock<InfluxStats>>,
 ) {
     let agent = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build();
@@ -446,8 +449,8 @@ fn sink_loop(
     let mut last_fail_at: Option<Instant> = None;
 
     loop {
-        let cfg_now = cfg.read().unwrap().clone();
-        if !cfg_now.enabled {
+        let enabled = conf.read().unwrap().cfg.enabled;
+        if !enabled {
             // 停用: 持续清空管道,不写库。
             buf.clear();
             while rx.try_recv().is_ok() {}
@@ -480,28 +483,26 @@ fn sink_loop(
                     buf.drain(..overflow);
                 }
                 if ready(buf.len(), &last_flush, &last_fail_at) {
-                    flush(&agent, &cfg_now, &backend, &stats, &mut buf, &mut last_flush, &mut last_fail_at);
+                    flush(&agent, &conf, &stats, &mut buf, &mut last_flush, &mut last_fail_at);
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if ready(buf.len(), &last_flush, &last_fail_at) {
-                    flush(&agent, &cfg_now, &backend, &stats, &mut buf, &mut last_flush, &mut last_fail_at);
+                    flush(&agent, &conf, &stats, &mut buf, &mut last_flush, &mut last_fail_at);
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     // 退出前最后一冲。
-    let cfg_now = cfg.read().unwrap().clone();
-    if !buf.is_empty() && cfg_now.enabled {
-        flush(&agent, &cfg_now, &backend, &stats, &mut buf, &mut last_flush, &mut last_fail_at);
+    if !buf.is_empty() && conf.read().unwrap().cfg.enabled {
+        flush(&agent, &conf, &stats, &mut buf, &mut last_flush, &mut last_fail_at);
     }
 }
 
 fn flush(
     agent: &ureq::Agent,
-    cfg: &InfluxConfig,
-    backend: &Arc<RwLock<Box<dyn StorageBackend>>>,
+    conf: &Arc<RwLock<SinkConf>>,
     stats: &Arc<RwLock<InfluxStats>>,
     buf: &mut Vec<String>,
     last_flush: &mut Instant,
@@ -511,8 +512,11 @@ fn flush(
         return;
     }
     let body = buf.join("\n");
-    // 取当前后端(热切换后立即生效)。
-    let result = backend.read().unwrap().write(agent, cfg, &body);
+    // 同一把读锁里取 cfg+backend, 保证写请求用的配置与后端是同一代(热切换不会半新半旧)。
+    let result = {
+        let c = conf.read().unwrap();
+        c.backend.write(agent, &c.cfg, &body)
+    };
 
     let n = buf.len();
     *last_flush = Instant::now();

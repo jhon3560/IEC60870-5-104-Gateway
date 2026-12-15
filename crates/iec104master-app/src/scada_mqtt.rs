@@ -29,6 +29,7 @@ const IDLE_POLL: Duration = Duration::from_millis(200);
 fn default_client_id() -> String { "iec104sim-gateway".into() }
 fn default_topic_prefix() -> String { "scada".into() }
 fn default_keep_alive() -> u64 { 60 }
+fn default_qos() -> u8 { 1 }
 fn default_port() -> u16 { 1883 }
 
 // ---------------------------------------------------------------------------
@@ -58,6 +59,10 @@ pub struct MqttConfig {
     /// keep-alive 秒。
     #[serde(default = "default_keep_alive")]
     pub keep_alive_s: u64,
+    /// 发布 QoS: 0 最多一次 / 1 至少一次(默认) / 2 恰好一次。
+    /// 旧实现硬编码 AtMostOnce: 断线/拥塞时消息静默丢, 不保证送达(2026-12 审计 G1)。
+    #[serde(default = "default_qos")]
+    pub qos: u8,
 }
 
 impl Default for MqttConfig {
@@ -71,6 +76,7 @@ impl Default for MqttConfig {
             client_id: default_client_id(),
             topic_prefix: default_topic_prefix(),
             keep_alive_s: default_keep_alive(),
+            qos: default_qos(),
         }
     }
 }
@@ -87,6 +93,9 @@ impl MqttConfig {
         }
         if self.topic_prefix.trim().is_empty() {
             return Err("主题前缀不能为空".into());
+        }
+        if self.qos > 2 {
+            return Err(format!("QoS 只能是 0/1/2, 实际 {}", self.qos));
         }
         Ok(())
     }
@@ -309,8 +318,14 @@ async fn mqtt_loop(mut rx: mpsc::Receiver<MqttMsg>, cfg: Arc<RwLock<MqttConfig>>
                 },
                 _ = tokio::time::sleep(Duration::from_millis(50)) => {
                     let mut failed: Option<String> = None;
+                    // 每次取当前配置的 QoS(热更新即时生效)。
+                    let qos = match cfg.read().unwrap().qos {
+                        0 => QoS::AtMostOnce,
+                        2 => QoS::ExactlyOnce,
+                        _ => QoS::AtLeastOnce,
+                    };
                     while let Ok(msg) = rx.try_recv() {
-                        match client.publish(msg.topic, QoS::AtMostOnce, false, msg.payload).await {
+                        match client.publish(msg.topic, qos, false, msg.payload).await {
                             Ok(()) => {
                                 let mut st = stats.write().unwrap();
                                 st.ok_publishes += 1;
@@ -529,6 +544,7 @@ mod tests {
             client_id: "test-client".into(),
             topic_prefix: "scada".into(),
             keep_alive_s: 5,
+            qos: 1,
         };
         let sink = MqttSink::new(cfg);
         sink.push_point("RTU001", &sample_point());
@@ -577,6 +593,7 @@ mod tests {
             client_id: "down-client".into(),
             topic_prefix: "scada".into(),
             keep_alive_s: 5,
+            qos: 1,
         };
         let sink = MqttSink::new(cfg);
         // 大量 push: 连接失败期间超出有界缓冲即丢。
