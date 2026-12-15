@@ -119,7 +119,7 @@ pub struct EngineeredPoint {
     pub quality_bad: bool,
     pub timestamp: Option<String>,
     pub link_id: String,
-    /// 链路协议(iec104 | iec102 | modbus_tcp | modbus_rtu | modbus_udp)。
+    /// 链路协议(iec104 | iec102 | iec102_ft12 | modbus_tcp | modbus_rtu | modbus_udp | opcua)。
     pub protocol: String,
     // ---- 协议保真度元数据(仅对应类型存在,转发第三方用) ----
     /// 步位置 transient 位(VTI bit7)。
@@ -1207,6 +1207,18 @@ impl LinkRuntime {
 }
 
 /// 从链路配置 + 站参数构建 MasterConfig。
+/// `ip` 字段是否像串口设备路径(Linux /dev/…、Windows COMx)而不是网络地址。
+fn is_serial_device_path(ip: &str) -> bool {
+    let s = ip.trim();
+    if s.is_empty() {
+        return false;
+    }
+    s.starts_with("/dev/")
+        || s.starts_with("\\\\.\\") // Windows \\.\COMx
+        || s.to_ascii_uppercase().starts_with("COM")
+        || s.starts_with("tty")
+}
+
 fn build_master_config(l: &Link, p: &StationParams) -> MasterConfig {
     let layout = AsduLayout {
         ca_len: p.asdu_addr_len as u8,
@@ -1330,8 +1342,54 @@ async fn link_supervisor(link: Arc<LinkRuntime>, station: Weak<StationRuntime>) 
                 );
                 Box::new(m)
             }
+            "iec102_ft12" => {
+                // 标准 IEC 60870-5-102 链路层(FT1.2)。`ip` 形如设备路径(/dev/… 或 COMx)
+                // → 串口(RS-485);否则按 host:port 走 FT1.2 over TCP。
+                // 串口参数复用 links 表的串口列(modbus_baud/data_bits/stop_bits/parity)。
+                let is_serial = is_serial_device_path(&cfg.ip);
+                let target = if is_serial {
+                    crate::iec102::Ft12Target::Serial {
+                        path: cfg.ip.clone(),
+                        baud: cfg.modbus_baud.max(300) as u32,
+                        data_bits: cfg.modbus_data_bits.clamp(5, 8) as u8,
+                        stop_bits: if cfg.modbus_stop_bits == 2 { 2 } else { 1 },
+                        parity: cfg.modbus_parity.clone(),
+                    }
+                } else {
+                    crate::iec102::Ft12Target::Tcp { host: cfg.ip.clone(), port: cfg.port }
+                };
+                // FT1.2 链路地址是 1 字节(0..=254, 255 广播)。现场电表的链路地址
+                // 通常等于表地址,这里取公共地址的低字节并夹到 1..=254。
+                let link_address = match cfg.common_addr {
+                    0 => {
+                        log::warn!("子站 {} 链路 {}: common_addr=0, FT1.2 链路地址回退为 1", cfg.station_id, cfg.link_id);
+                        1
+                    }
+                    a if a <= 254 => a as u8,
+                    a => {
+                        let lo = (a & 0xFF) as u8;
+                        let lo = if lo == 0 || lo == 255 { 1 } else { lo };
+                        log::warn!(
+                            "子站 {} 链路 {}: common_addr={} 超出 FT1.2 链路地址范围(0..=254),取低字节 {}",
+                            cfg.station_id, cfg.link_id, a, lo
+                        );
+                        lo
+                    }
+                };
+                let m = crate::iec102::Iec102Ft12Master::new(crate::iec102::Iec102Ft12Config {
+                    target,
+                    link_address,
+                    common_address: cfg.common_addr,
+                    poll_interval: std::time::Duration::from_secs(1),
+                    timeout: std::time::Duration::from_secs(params.t1.max(1) as u64),
+                    max_retries: 3,
+                    max_class1_frames: 16,
+                });
+                Box::new(m)
+            }
             "iec102" => {
-                // IEC102 复用 IEC104 的 APCI 传输与链路参数(t0/t1/t2/t3/k/w)。
+                // 「102 ASDU 套 104 APCI」历史方言(非标准链路层),保留给既有部署;
+                // 对接真实电表请用 iec102_ft12。
                 let m = crate::iec102::Iec102Master::new(crate::iec102::Iec102Config {
                     target_address: cfg.ip.clone(),
                     port: cfg.port,
@@ -2376,6 +2434,100 @@ mod tests {
         assert_eq!(ep.value, "12345");
 
         st.stop_all_links();
+    }
+
+    /// `ip` 字段识别: 设备路径 → 串口; 网络地址 → TCP。
+    #[test]
+    fn serial_device_path_detection() {
+        for p in ["/dev/ttyUSB0", "/dev/ttyS1", "COM3", "com12", "ttyS0", "\\\\.\\COM5"] {
+            assert!(is_serial_device_path(p), "{p} 应识别为串口设备路径");
+        }
+        for p in ["127.0.0.1", "10.0.0.5", "meter.local", "", "   "] {
+            assert!(!is_serial_device_path(p), "{p} 不应识别为串口设备路径");
+        }
+    }
+
+    /// 端到端(标准 FT1.2 链路层): 起 FT1.2 从站模拟器 → iec102_ft12 链路 →
+    /// 复位链路 + 周期召唤 → KWH 快照出现点 258(值 12345)。
+    #[tokio::test]
+    async fn e2e_iec102_ft12_link_summon_kwh_snapshot() {
+        use iec104sim_core::iec102_ft12_slave::{Iec102Ft12SlaveConfig, Iec102Ft12SlaveServer};
+
+        // 1) FT1.2 从站模拟器(链路地址 5, 默认计费 RRI=258 → 12345)。
+        let mut slave = Iec102Ft12SlaveServer::new(Iec102Ft12SlaveConfig {
+            bind_address: "127.0.0.1".into(),
+            port: 0,
+            common_address: 1,
+            link_address: 5,
+        });
+        slave.start().await.unwrap();
+        let port = slave.addr().await.unwrap().port();
+
+        // 2) DB 建站 + KWH 点(点号 258 = RRI)。
+        let (db, station_id) = test_db();
+        let pt = Point {
+            id: 0,
+            station_id: station_id.clone(),
+            point_id: 258,
+            target_name: "正向电度".into(),
+            category: "KWH".into(),
+            asdu_type_id: 2,
+            unit: "kWh".into(),
+            scale: None,
+            offset: None,
+            invert: false,
+            range_lo: None,
+            range_hi: None,
+            modbus_area: String::new(),
+            modbus_data_type: String::new(),
+            modbus_byte_order: "big".into(),
+        };
+        db.create_point(&pt).unwrap();
+
+        // 3) iec102_ft12 链路(common_addr=5 → 同时当 FT1.2 链路地址)。
+        let mut l = test_link(&station_id, "FT12", port, 100);
+        l.protocol = "iec102_ft12".into();
+        l.ip = "127.0.0.1".into();
+        l.common_addr = 5;
+        db.create_link(&l).unwrap();
+
+        // 4) StationRuntime + 灌点表 + 快速参数(触发周期召唤)。
+        let st = Arc::new(StationRuntime::new(station_id.clone(), db.clone(), Weak::new()));
+        {
+            let mut table = st.point_table.write().unwrap();
+            for p in db.list_points(&station_id).unwrap() {
+                table.insert((p.point_id, family_of_category(&p.category)), p);
+            }
+        }
+        {
+            let mut pr = st.params.write().unwrap();
+            pr.t0 = 1;
+            pr.t3 = 20;
+            pr.gi_interval = 1; // 周期召唤 → C_CI_NA_2
+        }
+
+        // 5) 启动链路(link_supervisor 按 iec102_ft12 构造 Iec102Ft12Master)。
+        st.start_link(l.clone());
+
+        // 6) 等累计量进入 KWH 快照。
+        let mut got = false;
+        for _ in 0..80 {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            if st.snapshot.read().unwrap().contains_key(&(258, "KWH")) {
+                got = true;
+                break;
+            }
+        }
+        assert!(got, "FT1.2 累计量召唤后快照应出现 KWH 点 (258)");
+        {
+            let snap = st.snapshot.read().unwrap();
+            let ep = snap.get(&(258, "KWH")).expect("快照应含点 258/KWH");
+            assert_eq!(ep.category, "KWH");
+            assert_eq!(ep.value, "12345");
+        }
+
+        st.stop_all_links();
+        let _ = slave.stop().await;
     }
 
     /// P0-1 回归: gi_interval=1 时周期总召必须重复触发(≥2 次 C_CI_NA_2/3s)。

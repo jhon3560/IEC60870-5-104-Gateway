@@ -70,7 +70,8 @@ pub struct Link {
     pub role: String,
     pub priority: i32,
     pub enabled: bool,
-    /// 链路协议(iec104 | iec102 | modbus_tcp | modbus_rtu),当前仅 iec104 已实现。
+    /// 链路协议(iec104 | iec102 | iec102_ft12 | modbus_tcp | modbus_rtu | modbus_udp | opcua)。
+    /// `iec102` 是「102 ASDU 套 104 APCI」历史方言;`iec102_ft12` 是标准 FT1.2 链路层。
     pub protocol: String,
     // TLS
     pub use_tls: bool,
@@ -155,7 +156,7 @@ pub struct SoeRecord {
     pub new_value: String,
     pub quality: String,
     pub source_link: String,
-    /// 链路协议(iec104 | iec102 | modbus_tcp | modbus_rtu | modbus_udp)。
+    /// 链路协议(iec104 | iec102 | iec102_ft12 | modbus_tcp | modbus_rtu | modbus_udp | opcua)。
     pub protocol: String,
 }
 

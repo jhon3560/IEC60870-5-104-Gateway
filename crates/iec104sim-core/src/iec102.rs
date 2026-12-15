@@ -215,8 +215,10 @@ impl Iec102TypeId {
     }
 }
 
-/// 编码一条 IEC102 I 帧(APDU)。`ssn`/`rsn` 为发送/接收序号。
-pub fn encode_iec102_frame(ssn: u16, rsn: u16, asdu: &Iec102Asdu) -> Vec<u8> {
+/// 只编码 **ASDU 体**(不含任何链路层封装):102 的 ASDU 与链路层无关,
+/// 既可以套 104 APCI(`encode_iec102_frame`,历史方言),也可以套 FT1.2 可变帧
+/// (`encode_iec102_ft12`,标准 102 链路层)。
+pub fn encode_iec102_asdu(asdu: &Iec102Asdu) -> Vec<u8> {
     let mut a = Vec::with_capacity(16);
     a.push(asdu.type_id.as_u8());
     // VSQ: SQ bit(7)=0(单对象逐个),低 7 位 = 对象数。
@@ -244,6 +246,13 @@ pub fn encode_iec102_frame(ssn: u16, rsn: u16, asdu: &Iec102Asdu) -> Vec<u8> {
             Iec102Object::EndOfInit => {}
         }
     }
+    a
+}
+
+/// 编码一条 IEC102 ASDU 套 **104 APCI** 的帧(历史方言:**不是**标准 102 链路层)。
+/// `ssn`/`rsn` 为发送/接收序号。
+pub fn encode_iec102_frame(ssn: u16, rsn: u16, asdu: &Iec102Asdu) -> Vec<u8> {
+    let a = encode_iec102_asdu(asdu);
     // APDU 封装: 0x68 + LEN + 控制域 + ASDU。
     let mut out = Vec::with_capacity(6 + a.len());
     out.push(0x68);
@@ -266,23 +275,8 @@ fn encode_count_value(value: u32, width: u8) -> Vec<u8> {
     }
 }
 
-/// 解码一条 IEC102 I 帧(APDU)。仅解析 I 帧中的 ASDU;U/S 帧返回 [`Iec102Error::NotIFrame`]。
-pub fn decode_iec102_frame(data: &[u8]) -> Result<Iec102Frame, Iec102Error> {
-    if data.len() < 6 {
-        return Err(Iec102Error::TooShort(data.len()));
-    }
-    if data[0] != 0x68 {
-        return Err(Iec102Error::InvalidStart(data[0]));
-    }
-    // I 帧判定: ctrl1 bit0 = 0。
-    if data[2] & 0x01 != 0 {
-        return Err(Iec102Error::NotIFrame);
-    }
-    // N(S)/N(R) 是 15 位序号(IEC 60870-5-104 §5.2,ctrl 中左移 1 位存放)。
-    // 旧实现掩 0x0FFF(12 位):N(S) 到 4096 就回绕错位 —— 已与 encode 的 15 位不对称。
-    let peer_send_seq = (((data[2] as u16) >> 1) | ((data[3] as u16) << 7)) & 0x7FFF;
-    let peer_recv_seq = (((data[4] as u16) >> 1) | ((data[5] as u16) << 7)) & 0x7FFF;
-    let asdu = &data[6..];
+/// 只解码 **ASDU 体**(不含链路层封装)。
+pub fn decode_iec102_asdu(asdu: &[u8]) -> Result<Iec102Asdu, Iec102Error> {
     if asdu.len() < 6 {
         return Err(Iec102Error::TruncatedAsdu);
     }
@@ -314,7 +308,6 @@ pub fn decode_iec102_frame(data: &[u8]) -> Result<Iec102Frame, Iec102Error> {
             pos += 1;
             // F 字节位布局与 IEC 60870-5-101 BCR 一致(本项目 104 路径 master.rs 同此):
             // bit0-4=序号, bit5=CY(进位), bit6=CA(计数器被调整), bit7=IV(无效)。
-            // 旧实现把 CA/CY/IV 写成 0x80/0x40/0x20(三者互换),与标准及本项目 104 相反。
             const CY_BIT: u8 = 0x20;
             const CA_BIT: u8 = 0x40;
             const IV_BIT: u8 = 0x80;
@@ -355,7 +348,36 @@ pub fn decode_iec102_frame(data: &[u8]) -> Result<Iec102Frame, Iec102Error> {
             return Err(Iec102Error::UnsupportedType(type_id));
         }
     }
-    Ok(Iec102Frame { peer_send_seq, peer_recv_seq, asdu: Iec102Asdu { type_id, cause, common_address, sq, objects } })
+    Ok(Iec102Asdu { type_id, cause, common_address, sq, objects })
+}
+
+/// 用 **FT1.2 可变帧**(标准 IEC 60870-5-102 链路层)封装一条 ASDU。
+/// `ctrl` 见 [`crate::ft12`] 的控制域常量, `link_addr` 为二级站链路地址。
+pub fn encode_iec102_ft12(ctrl: u8, link_addr: u8, asdu: &Iec102Asdu) -> Result<Vec<u8>, Iec102Error> {
+    let body = encode_iec102_asdu(asdu);
+    crate::ft12::encode_variable(ctrl, link_addr, &body)
+        .map_err(|e| Iec102Error::LinkFrame(e.to_string()))
+}
+
+/// 解码一条 IEC102 I 帧(104 APCI 封装的历史方言)。仅解析 I 帧中的 ASDU;
+/// U/S 帧返回 [`Iec102Error::NotIFrame`]。
+pub fn decode_iec102_frame(data: &[u8]) -> Result<Iec102Frame, Iec102Error> {
+    if data.len() < 6 {
+        return Err(Iec102Error::TooShort(data.len()));
+    }
+    if data[0] != 0x68 {
+        return Err(Iec102Error::InvalidStart(data[0]));
+    }
+    // I 帧判定: ctrl1 bit0 = 0。
+    if data[2] & 0x01 != 0 {
+        return Err(Iec102Error::NotIFrame);
+    }
+    // N(S)/N(R) 是 15 位序号(IEC 60870-5-104 §5.2,ctrl 中左移 1 位存放)。
+    // 旧实现掩 0x0FFF(12 位):N(S) 到 4096 就回绕错位 —— 已与 encode 的 15 位不对称。
+    let peer_send_seq = (((data[2] as u16) >> 1) | ((data[3] as u16) << 7)) & 0x7FFF;
+    let peer_recv_seq = (((data[4] as u16) >> 1) | ((data[5] as u16) << 7)) & 0x7FFF;
+    let asdu = decode_iec102_asdu(&data[6..])?;
+    Ok(Iec102Frame { peer_send_seq, peer_recv_seq, asdu })
 }
 
 /// 判断是否为召唤命令(C_CI_*_2)。
@@ -401,6 +423,8 @@ pub enum Iec102Error {
     UnknownType(u8),
     #[error("暂不支持的类型: {0}")]
     UnsupportedType(Iec102TypeId),
+    #[error("链路层封装失败: {0}")]
+    LinkFrame(String),
 }
 
 impl fmt::Display for Iec102TypeId {

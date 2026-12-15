@@ -37,7 +37,7 @@
 | 能力 | 为何自己写 |
 |---|---|
 | IEC104 | 已自写且比 mzaniolo/iec104 更完整(主/从站+多CA+HA+TLS) |
-| IEC102 | Rust 无任何现成库;但 102 与 104 共用 APCI 层,复用自己 104 的 APCI,只写 ASDU 语义 |
+| IEC102 | Rust 无任何现成库;102 的链路层是 **FT1.2**(IEC 60870-5-2),与 104 APCI **不共用**(2026-12-15 更正:原写「102 与 104 共用 APCI」有误,详见 `docs/IEC102_FT12.md`)。ASDU 语义可复用自家编解码,链路层需另写 |
 | 统一 Point Model | 已是事实(EngineeredPoint/category/Point),核心差异化 |
 | 数据质量引擎 | 业务规则,无通用库;可借鉴 Rapid SCADA/Ignition 规则模型 |
 | 告警/事件引擎 | 业务逻辑,无通用库 |
