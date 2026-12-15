@@ -28,6 +28,39 @@ const MAX_RETRY_LINES: usize = 20_000;
 const RETRY_BACKOFF: Duration = Duration::from_secs(5);
 /// 行缓冲上限: Influx 宕机时超出即丢,避免内存膨胀。
 const CHANNEL_CAP: usize = 20_000;
+/// 落盘缓冲: 单段 8MB 滚动, 总量上限 128MB(超限丢最旧段并计数)。
+const SPOOL_SEG_BYTES: u64 = 8 * 1024 * 1024;
+const SPOOL_MAX_BYTES: u64 = 128 * 1024 * 1024;
+
+/// 落盘目录: 环境变量 `SCADA_INFLUX_SPOOL_DIR` 优先;否则平台数据目录下的
+/// `iec104sim/influx_spool`(Linux $XDG_DATA_HOME 或 ~/.local/share,
+/// macOS ~/Library/Application Support, Windows %LOCALAPPDATA%)。
+fn default_spool_dir() -> std::path::PathBuf {
+    if let Ok(d) = std::env::var("SCADA_INFLUX_SPOOL_DIR") {
+        if !d.trim().is_empty() {
+            return std::path::PathBuf::from(d);
+        }
+    }
+    let base = if cfg!(target_os = "windows") {
+        std::env::var("LOCALAPPDATA")
+            .or_else(|_| std::env::var("APPDATA"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+    } else if cfg!(target_os = "macos") {
+        std::env::var("HOME")
+            .map(|h| std::path::PathBuf::from(h).join("Library/Application Support"))
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+    } else {
+        std::env::var("XDG_DATA_HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::env::var("HOME")
+                    .map(|h| std::path::PathBuf::from(h).join(".local/share"))
+                    .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            })
+    };
+    base.join("iec104sim").join("influx_spool")
+}
 
 // ---------------------------------------------------------------------------
 // 配置
@@ -347,6 +380,14 @@ pub struct InfluxStats {
     pub last_error: String,
     /// 最后一次成功写入时间(Unix 秒)。
     pub last_ok_at: Option<u64>,
+    /// 发送失败后落盘的行数(累计)。
+    pub spooled_lines: u64,
+    /// 从磁盘补发成功的行数(累计)。
+    pub replayed_lines: u64,
+    /// 超过落盘容量上限被淘汰的行数(累计)。
+    pub spool_dropped_lines: u64,
+    /// 当前磁盘上待发送的行数。
+    pub spool_pending_lines: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -374,8 +415,18 @@ impl InfluxSink {
     }
 
     fn new_with_backend(cfg: InfluxConfig, backend: Box<dyn StorageBackend>) -> Arc<Self> {
+        Self::new_with_backend_in(cfg, backend, default_spool_dir())
+    }
+
+    /// 指定落盘目录(单测/运维用)。
+    pub fn new_with_backend_in(
+        cfg: InfluxConfig,
+        backend: Box<dyn StorageBackend>,
+        spool_dir: std::path::PathBuf,
+    ) -> Arc<Self> {
         let conf = Arc::new(RwLock::new(SinkConf { cfg, backend }));
         let stats = Arc::new(RwLock::new(InfluxStats::default()));
+        let spool = crate::influx_spool::InfluxSpool::new(spool_dir, SPOOL_SEG_BYTES, SPOOL_MAX_BYTES);
         let (tx, rx) = sync_channel::<InfluxItem>(CHANNEL_CAP);
         let sink = Arc::new(Self { conf: conf.clone(), tx, stats: stats.clone() });
 
@@ -383,7 +434,7 @@ impl InfluxSink {
         let stats_t = stats.clone();
         std::thread::Builder::new()
             .name("scada-influx-sink".into())
-            .spawn(move || sink_loop(rx, conf_t, stats_t))
+            .spawn(move || sink_loop(rx, conf_t, stats_t, spool))
             .expect("failed to spawn influx sink thread");
         sink
     }
@@ -440,70 +491,179 @@ fn sink_loop(
     rx: Receiver<InfluxItem>,
     conf: Arc<RwLock<SinkConf>>,
     stats: Arc<RwLock<InfluxStats>>,
+    spool: crate::influx_spool::InfluxSpool,
 ) {
     let agent = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build();
     let mut buf: Vec<String> = Vec::with_capacity(BATCH_LINES);
     let mut last_flush = Instant::now();
-    // P1-12: 上次失败时刻。失败后保留 buf 重试,但距上次失败不足 RETRY_BACKOFF
-    // 不再尝试,防止紧循环轰击宕机后端。
+    // P1-12: 上次失败时刻。距上次失败不足 RETRY_BACKOFF 不再尝试,防止轰击宕机后端。
     let mut last_fail_at: Option<Instant> = None;
+
+    // 启动时把磁盘上未补发的行数刷进统计(进程重启后能看出有积压)。
+    refresh_pending(&spool, &stats);
 
     loop {
         let enabled = conf.read().unwrap().cfg.enabled;
         if !enabled {
-            // 停用: 持续清空管道,不写库。
+            // 停用: 清空入口通道与内存批, 不写库(盘上积压保留, 重新启用后继续补发)。
             buf.clear();
             while rx.try_recv().is_ok() {}
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
         }
-        // P1-12: 是否可触发一次冲批(时间/积压触发 + 失败退避)。
-        let ready = |buf_len: usize, last_flush: &Instant, last_fail_at: &Option<Instant>| -> bool {
-            if buf_len == 0 { return false; }
-            if last_flush.elapsed() < FLUSH_INTERVAL && buf_len < BATCH_LINES { return false; }
-            if let Some(t) = last_fail_at {
-                if t.elapsed() < RETRY_BACKOFF { return false; }
+        let in_backoff = last_fail_at.map(|t| t.elapsed() < RETRY_BACKOFF).unwrap_or(false);
+
+        // (1) 磁盘积压优先补发(保证顺序: 旧的先发)。每轮最多一批。
+        if !in_backoff && !spool.is_empty() {
+            match replay_batch(&agent, &conf, &stats, &spool, &mut last_fail_at) {
+                Replay::Sent | Replay::Failed => {
+                    refresh_pending(&spool, &stats);
+                    continue;
+                }
+                Replay::Nothing => {}
             }
-            true
-        };
+        }
+
+        // (2) 收新数据。
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(item) => {
                 let line = match &item {
-                    InfluxItem::Point { station_id, p, ts_ms } =>
-                        point_line(station_id, p, *ts_ms),
-                    InfluxItem::Soe { station_id, rec, ts_ms } =>
-                        soe_line(station_id, rec, *ts_ms),
+                    InfluxItem::Point { station_id, p, ts_ms } => point_line(station_id, p, *ts_ms),
+                    InfluxItem::Soe { station_id, rec, ts_ms } => soe_line(station_id, rec, *ts_ms),
                 };
                 if let Some(l) = line {
                     buf.push(l);
                 }
-                // P1-12: 严格上限——失败回退期内持续流入也超不过 MAX_RETRY_LINES,
-                // 超限丢最旧行并计数(下次 flush 前的内存有界保证)。
-                if buf.len() > MAX_RETRY_LINES {
-                    let overflow = buf.len() - MAX_RETRY_LINES;
-                    stats.write().unwrap().dropped_lines += overflow as u64;
-                    buf.drain(..overflow);
-                }
-                if ready(buf.len(), &last_flush, &last_fail_at) {
-                    flush(&agent, &conf, &stats, &mut buf, &mut last_flush, &mut last_fail_at);
-                }
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if ready(buf.len(), &last_flush, &last_fail_at) {
-                    flush(&agent, &conf, &stats, &mut buf, &mut last_flush, &mut last_fail_at);
-                }
-            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
+
+        // (3) 内存护栏: 退避期(后端不可用)攒到一批就落盘, 而不是继续堆内存/丢弃。
+        if in_backoff && buf.len() >= BATCH_LINES {
+            spill_to_spool(&spool, &stats, &mut buf);
+        }
+        // 硬上限: 落盘也失败(磁盘满/只读)时退回"丢最旧", 保内存有界。
+        if buf.len() > MAX_RETRY_LINES {
+            spill_to_spool(&spool, &stats, &mut buf);
+            if buf.len() > MAX_RETRY_LINES {
+                let overflow = buf.len() - MAX_RETRY_LINES;
+                stats.write().unwrap().dropped_lines += overflow as u64;
+                buf.drain(..overflow);
+            }
+        }
+
+        // (4) 冲批(时间/积压触发 + 失败退避)。
+        let ready = buf.len() >= BATCH_LINES
+            || (last_flush.elapsed() >= FLUSH_INTERVAL && !buf.is_empty());
+        if ready && !last_fail_at.map(|t| t.elapsed() < RETRY_BACKOFF).unwrap_or(false) {
+            flush_or_spool(&agent, &conf, &stats, &spool, &mut buf, &mut last_flush, &mut last_fail_at);
+        }
     }
-    // 退出前最后一冲。
+    // 退出前最后一冲(失败则落盘, 下次启动补发)。
     if !buf.is_empty() && conf.read().unwrap().cfg.enabled {
-        flush(&agent, &conf, &stats, &mut buf, &mut last_flush, &mut last_fail_at);
+        flush_or_spool(&agent, &conf, &stats, &spool, &mut buf, &mut last_flush, &mut last_fail_at);
     }
+    refresh_pending(&spool, &stats);
 }
 
-fn flush(
+enum Replay {
+    Sent,
+    Failed,
+    Nothing,
+}
+
+/// 从磁盘读一小批补发。
+fn replay_batch(
     agent: &ureq::Agent,
     conf: &Arc<RwLock<SinkConf>>,
     stats: &Arc<RwLock<InfluxStats>>,
+    spool: &crate::influx_spool::InfluxSpool,
+    last_fail_at: &mut Option<Instant>,
+) -> Replay {
+    let (lines, cursor) = match spool.peek_batch(BATCH_LINES) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("Influx 落盘缓冲读取失败: {e}");
+            return Replay::Nothing;
+        }
+    };
+    let Some(cursor) = cursor else {
+        return Replay::Nothing;
+    };
+    if lines.is_empty() {
+        return Replay::Nothing;
+    }
+    let body = lines.join("\n");
+    let n = lines.len();
+    match send_body(agent, conf, &body) {
+        Ok(()) => {
+            if let Err(e) = spool.ack(cursor) {
+                log::warn!("Influx 落盘游标推进失败: {e}");
+            }
+            let mut st = stats.write().unwrap();
+            st.ok_batches += 1;
+            st.ok_lines += n as u64;
+            st.replayed_lines += n as u64;
+            st.last_ok_at = Some(chrono::Utc::now().timestamp() as u64);
+            st.last_error.clear();
+            *last_fail_at = None;
+            Replay::Sent
+        }
+        Err(e) => {
+            let mut st = stats.write().unwrap();
+            st.err_batches += 1;
+            st.last_error = e;
+            *last_fail_at = Some(Instant::now());
+            Replay::Failed
+        }
+    }
+}
+
+/// 把内存批写到磁盘(失败时调用)。成功则清空 buf 并计数;失败则保持 buf(调用方兜底)。
+fn spill_to_spool(
+    spool: &crate::influx_spool::InfluxSpool,
+    stats: &Arc<RwLock<InfluxStats>>,
+    buf: &mut Vec<String>,
+) {
+    if buf.is_empty() {
+        return;
+    }
+    match spool.append(buf) {
+        Ok(()) => {
+            let mut st = stats.write().unwrap();
+            st.spooled_lines += buf.len() as u64;
+            st.spool_dropped_lines = spool.dropped_lines();
+            buf.clear();
+        }
+        Err(e) => {
+            log::warn!("Influx 落盘失败({}): {e}", spool.dir().display());
+        }
+    }
+}
+
+fn send_body(
+    agent: &ureq::Agent,
+    conf: &Arc<RwLock<SinkConf>>,
+    body: &str,
+) -> Result<(), String> {
+    // 同一把读锁里取 cfg+backend, 保证写请求用的配置与后端是同一代(热切换不会半新半旧)。
+    let c = conf.read().unwrap();
+    c.backend.write(agent, &c.cfg, body)
+}
+
+fn refresh_pending(spool: &crate::influx_spool::InfluxSpool, stats: &Arc<RwLock<InfluxStats>>) {
+    let (lines, _bytes) = spool.pending().unwrap_or((0, 0));
+    let mut st = stats.write().unwrap();
+    st.spool_pending_lines = lines as u64;
+    st.spool_dropped_lines = spool.dropped_lines();
+}
+
+fn flush_or_spool(
+    agent: &ureq::Agent,
+    conf: &Arc<RwLock<SinkConf>>,
+    stats: &Arc<RwLock<InfluxStats>>,
+    spool: &crate::influx_spool::InfluxSpool,
     buf: &mut Vec<String>,
     last_flush: &mut Instant,
     last_fail_at: &mut Option<Instant>,
@@ -512,43 +672,42 @@ fn flush(
         return;
     }
     let body = buf.join("\n");
-    // 同一把读锁里取 cfg+backend, 保证写请求用的配置与后端是同一代(热切换不会半新半旧)。
-    let result = {
-        let c = conf.read().unwrap();
-        c.backend.write(agent, &c.cfg, &body)
-    };
-
+    let result = send_body(agent, conf, &body);
     let n = buf.len();
     *last_flush = Instant::now();
-    let mut st = stats.write().unwrap();
     match result {
         Ok(()) => {
-            buf.clear();
+            let mut st = stats.write().unwrap();
             st.ok_batches += 1;
             st.ok_lines += n as u64;
             st.last_ok_at = Some(chrono::Utc::now().timestamp() as u64);
             st.last_error.clear();
+            drop(st);
+            *last_fail_at = None;
+            buf.clear();
         }
         Err(e) => {
-            st.err_batches += 1;
-            st.last_error = e;
+            {
+                let mut st = stats.write().unwrap();
+                st.err_batches += 1;
+                st.last_error = e;
+            }
             *last_fail_at = Some(Instant::now());
-            // P1-12: 失败保留 buf 下次重试,不整批丢弃;超上限丢最旧行并计数。
-            if buf.len() > MAX_RETRY_LINES {
-                let overflow = buf.len() - MAX_RETRY_LINES;
-                st.dropped_lines += overflow as u64;
-                buf.drain(..overflow);
+            // 失败即落盘(内存有界;后端恢复后按序补发)。
+            spill_to_spool(spool, stats, buf);
+            refresh_pending(spool, stats);
+            if !buf.is_empty() {
+                // 磁盘也写不进(满/只读): 退回旧行为, 丢最旧保内存有界。
+                if buf.len() > MAX_RETRY_LINES {
+                    let overflow = buf.len() - MAX_RETRY_LINES;
+                    stats.write().unwrap().dropped_lines += overflow as u64;
+                    buf.drain(..overflow);
+                }
             }
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// 行协议编码
-// ---------------------------------------------------------------------------
-
-/// 转义 measurement/tag key 与 tag value: 逗号、等号、空格、换行、回车。
-/// P2-20: 换行/回车不转义会截断行协议并伪造后续数据行(注入);与 escape_field_str 对齐。
 fn escape_tag(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace(',', "\\,")
@@ -632,6 +791,14 @@ pub fn rfc3339_to_ms(ts: &str) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 单测专用落盘目录(每个用例独立, 结束即删)。
+    fn tmp_spool(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("scada_influx_spool_{}_{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
 
     fn sample_point() -> EngineeredPoint {
         EngineeredPoint {
@@ -903,7 +1070,7 @@ mod tests {
             password: "secret".into(),
             snapshot_interval_s: 0,
         };
-        let sink = InfluxSink::new(cfg);
+        let sink = InfluxSink::new_with_backend_in(cfg.clone(), make_backend(&cfg), tmp_spool("auth"));
         sink.push_point("RTU001", sample_point(), 1752300000000);
         // 等 sink 线程 1s 冲一批。
         std::thread::sleep(Duration::from_millis(1500));
@@ -1002,7 +1169,7 @@ mod tests {
             password: String::new(),
             snapshot_interval_s: 0,
         };
-        let sink = InfluxSink::new_with_backend(cfg, backend);
+        let sink = InfluxSink::new_with_backend_in(cfg, backend, tmp_spool("retry"));
         sink.push_point("RTU001", sample_point(), 1752300000000);
         sink.push_point("RTU001", sample_point(), 1752300001000);
         // 等首冲(1s 间隔)+ 两次失败重试退避(5s)+ 成功冲批。
@@ -1014,6 +1181,110 @@ mod tests {
         assert_eq!(stats.dropped_lines, 0, "无积压超限时不应丢行");
         let bodies = seen_bodies.lock().unwrap();
         assert_eq!(bodies.len(), 1, "两次失败后应恰好成功写入一次");
+    }
+
+    /// 落盘缓冲: 后端不可用时失败批落盘(dropped_lines 不再增长),
+    /// 后端恢复后按序补发, spooled_lines/replayed_lines/spool_pending_lines 对得上。
+    #[test]
+    fn sink_spools_on_failure_and_replays_after_recovery() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct ToggleBackend {
+            down: Arc<AtomicBool>,
+            ok_lines: Arc<AtomicUsize>,
+            seen: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        impl StorageBackend for ToggleBackend {
+            fn kind(&self) -> &'static str { "toggle" }
+            fn write(&self, _a: &ureq::Agent, _c: &InfluxConfig, body: &str) -> Result<(), String> {
+                if self.down.load(Ordering::SeqCst) {
+                    return Err("backend down".into());
+                }
+                self.ok_lines.fetch_add(body.lines().count(), Ordering::SeqCst);
+                self.seen.lock().unwrap().push(body.to_string());
+                Ok(())
+            }
+            fn test(&self, _a: &ureq::Agent, _c: &InfluxConfig) -> Result<String, String> {
+                Ok("toggle (OK)".into())
+            }
+        }
+
+        let cfg = InfluxConfig {
+            storage_type: "influx".into(),
+            enabled: true,
+            url: "http://127.0.0.1:8086".into(),
+            query_url: None,
+            vm_cluster: false,
+            sync_storage: false,
+            database: "scada".into(),
+            username: String::new(),
+            password: String::new(),
+            snapshot_interval_s: 0,
+        };
+        let down = Arc::new(AtomicBool::new(true));
+        let ok_lines = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = Box::new(ToggleBackend {
+            down: down.clone(),
+            ok_lines: ok_lines.clone(),
+            seen: seen.clone(),
+        });
+        let dir = tmp_spool("spool_cycle");
+        let sink = InfluxSink::new_with_backend_in(cfg, backend, dir.clone());
+        sink.push_point("RTU001", sample_point(), 1752300000000);
+        sink.push_point("RTU001", sample_point(), 1752300001000);
+
+        // 等首冲失败(1s) → 应落到磁盘, dropped_lines 必须为 0
+        std::thread::sleep(Duration::from_millis(1600));
+        {
+            let st = sink.stats();
+            assert_eq!(st.spooled_lines, 2, "失败批应落盘 2 行: {st:?}");
+            assert_eq!(st.dropped_lines, 0, "落盘后不应再丢行: {st:?}");
+            assert_eq!(st.spool_pending_lines, 2, "磁盘上应待发 2 行: {st:?}");
+            assert!(st.err_batches >= 1, "应记录一次失败: {st:?}");
+        }
+        // 后端恢复 → 退避(5s)后补发
+        down.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(6500));
+        let st = sink.stats();
+        assert_eq!(st.replayed_lines, 2, "恢复后应补发 2 行: {st:?}");
+        assert_eq!(st.spool_pending_lines, 0, "补发完磁盘应清空: {st:?}");
+        assert_eq!(ok_lines.load(Ordering::SeqCst), 2, "后端应收到 2 行");
+        assert_eq!(seen.lock().unwrap().len(), 1, "两行应在同一批补发");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 进程重启: 盘上已有积压 → 新建 sink 启动后自动补发。
+    #[test]
+    fn sink_replays_existing_spool_on_startup() {
+        let cfg = InfluxConfig {
+            storage_type: "influx".into(),
+            enabled: true,
+            url: "http://127.0.0.1:8086".into(),
+            query_url: None,
+            vm_cluster: false,
+            sync_storage: false,
+            database: "scada".into(),
+            username: String::new(),
+            password: String::new(),
+            snapshot_interval_s: 0,
+        };
+        let dir = tmp_spool("startup_replay");
+        // 预置盘上积压(模拟上次进程失败后留下的)
+        {
+            let sp = crate::influx_spool::InfluxSpool::new(dir.clone(), SPOOL_SEG_BYTES, SPOOL_MAX_BYTES);
+            sp.append(&[
+                "scada_yc,station_id=A,point_id=1 value=1 1".to_string(),
+                "scada_yc,station_id=A,point_id=2 value=2 2".to_string(),
+            ])
+            .unwrap();
+        }
+        let sink = InfluxSink::new_with_backend_in(cfg.clone(), make_backend(&cfg), dir.clone());
+        std::thread::sleep(Duration::from_millis(1200));
+        let st = sink.stats();
+        assert_eq!(st.replayed_lines, 2, "启动后应补发盘上 2 行: {st:?}");
+        assert_eq!(st.spool_pending_lines, 0, "补发完应清空: {st:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 注入 mock 后端验证 sink 循环把行协议 body 交给 trait.write(不再内联 HTTP)。
@@ -1052,7 +1323,7 @@ mod tests {
             password: String::new(),
             snapshot_interval_s: 0,
         };
-        let sink = InfluxSink::new_with_backend(cfg, backend);
+        let sink = InfluxSink::new_with_backend_in(cfg, backend, tmp_spool("mock"));
         sink.push_point("RTU001", sample_point(), 1752300000000);
         // 等 sink 线程按 1s 间隔冲一批。
         std::thread::sleep(Duration::from_millis(1500));

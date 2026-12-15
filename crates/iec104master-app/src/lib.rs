@@ -8,6 +8,7 @@ pub mod modbus;
 pub mod iec102;
 pub mod opcua;
 pub mod scada_influx;
+pub mod influx_spool;
 pub mod scada_mqtt;
 pub mod scada_service;
 pub mod scada_auth;
