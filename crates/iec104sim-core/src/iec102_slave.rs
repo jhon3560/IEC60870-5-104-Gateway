@@ -234,7 +234,7 @@ async fn handle_frame(
     }
     // S 帧:仅更新我方 N(R)。
     if ctrl1 & 0x01 == 0x01 {
-        let peer_nr = (u16::from_le_bytes([frame[4], frame[5]]) >> 1) & 0x0FFF;
+        let peer_nr = (u16::from_le_bytes([frame[4], frame[5]]) >> 1) & 0x7FFF;
         let _ = peer_nr; // 步骤2 不做 K-W 窗口硬化,仅作占位。
         return false;
     }
@@ -245,7 +245,7 @@ async fn handle_frame(
         }
         match decode_iec102_frame(frame) {
             Ok(parsed) => {
-                *rsn = (parsed.peer_send_seq + 1) & 0x0FFF;
+                *rsn = (parsed.peer_send_seq + 1) & 0x7FFF;
                 let (resp_type, counters) = match parsed.asdu.type_id {
                     Iec102TypeId::CCiNa2 => (Iec102TypeId::MItTa2, billing), // 计费
                     Iec102TypeId::CCiNi2 => (Iec102TypeId::MItTg2, runtime), // 运行
@@ -264,7 +264,7 @@ async fn handle_frame(
                     objects,
                 };
                 let bytes = encode_iec102_frame(*ssn, *rsn, &resp);
-                *ssn = (*ssn + 1) & 0x0FFF;
+                *ssn = (*ssn + 1) & 0x7FFF;
                 let _ = stream.write_all(&bytes).await;
             }
             Err(_) => {}

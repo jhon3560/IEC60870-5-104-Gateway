@@ -38,6 +38,7 @@ pub struct Iec102Config {
 }
 
 const STARTDT_ACT: [u8; 6] = [0x68, 0x04, 0x07, 0x00, 0x00, 0x00];
+const TESTFR_ACT: [u8; 6] = [0x68, 0x04, 0x43, 0x00, 0x00, 0x00];
 const STARTDT_CON: [u8; 6] = [0x68, 0x04, 0x0B, 0x00, 0x00, 0x00];
 const STOPDT_ACT: [u8; 6] = [0x68, 0x04, 0x13, 0x00, 0x00, 0x00];
 const TESTFR_CON: [u8; 6] = [0x68, 0x04, 0x83, 0x00, 0x00, 0x00];
@@ -147,6 +148,9 @@ impl ProtocolMaster for Iec102Master {
             let mut buf = [0u8; 1024];
             let deadline = tokio::time::Instant::now() + timeout;
             let mut acked = false;
+            // 残留字节:STARTDT CON 之后的同段数据(如 M_EI_NA_2 / 首个 I 帧)必须
+            // 原样交给收包循环 —— 旧实现只做 windows(6) 匹配后整段丢弃。
+            let mut pending: Vec<u8> = Vec::new();
             while !acked {
                 if tokio::time::Instant::now() >= deadline {
                     return Err(MasterError::ConnectionError("等待 STARTDT CON 超时".into()));
@@ -161,7 +165,26 @@ impl ProtocolMaster for Iec102Master {
                 if n == 0 {
                     return Err(MasterError::ConnectionError("连接被对端关闭".into()));
                 }
-                if buf[..n].windows(6).any(|w| w == &STARTDT_CON) {
+                pending.extend_from_slice(&buf[..n]);
+                let mut pos = 0usize;
+                let mut con_end: Option<usize> = None;
+                while pos + 2 <= pending.len() {
+                    if pending[pos] != 0x68 {
+                        pos += 1;
+                        continue;
+                    }
+                    let flen = pending[pos + 1] as usize + 2;
+                    if pending.len() < pos + flen {
+                        break;
+                    }
+                    if &pending[pos..pos + flen] == &STARTDT_CON {
+                        con_end = Some(pos + flen);
+                        break;
+                    }
+                    pos += flen;
+                }
+                if let Some(end) = con_end {
+                    pending.drain(..end);
                     acked = true;
                 }
             }
@@ -171,7 +194,7 @@ impl ProtocolMaster for Iec102Master {
 
             // 后台收包循环。
             let recv_shared = inner.clone();
-            let handle = tokio::spawn(async move { receive_loop(recv_shared, r).await });
+            let handle = tokio::spawn(async move { receive_loop(recv_shared, r, pending).await });
             *inner.recv_handle.lock().unwrap() = Some(handle);
             Ok(())
         })
@@ -237,8 +260,9 @@ impl ProtocolMaster for Iec102Master {
 }
 
 /// 后台收包循环: 0x68 粘包拆包 → STARTDT CON / TESTFR / I 帧(累计量)。
-async fn receive_loop(inner: Arc<Iec102Inner>, mut r: OwnedReadHalf) {
+async fn receive_loop(inner: Arc<Iec102Inner>, mut r: OwnedReadHalf, initial: Vec<u8>) {
     let mut reasm = Vec::with_capacity(65536);
+    reasm.extend_from_slice(&initial);
     let mut buf = [0u8; 8192];
     loop {
         if inner.stop_flag.load(Ordering::SeqCst) {
@@ -250,7 +274,13 @@ async fn receive_loop(inner: Arc<Iec102Inner>, mut r: OwnedReadHalf) {
                 inner.state_tx.send_replace(MasterState::Disconnected);
                 break;
             }
-            Err(_) => continue, // 读超时: 空闲,继续轮询停止标志
+            Err(_) => {
+                // 空闲: 驱动 t2 延迟确认 / t3 心跳 / t1 断链判定。
+                if !tick_idle(&inner).await {
+                    break;
+                }
+                continue;
+            }
         };
         if n == 0 {
             inner.state_tx.send_replace(MasterState::Disconnected);
@@ -312,16 +342,50 @@ async fn process_frame(inner: &Arc<Iec102Inner>, frame: &[u8]) {
 /// 解码一条 IEC102 I 帧并把累计量对象写入 received_data(KWH 类)。
 async fn store_frame(inner: &Arc<Iec102Inner>, frame: &[u8]) -> Result<Iec102Asdu, Iec102Error> {
     let parsed = decode_iec102_frame(frame)?;
-    if parsed.asdu.type_id == Iec102TypeId::MEiNa2 {
-        if let Ok(mut p) = inner.protocol.lock() {
+    let now = std::time::Instant::now();
+    // 序号与确认(2026-12 审计 E2):旧实现从不回 S 帧、也不做 t2 延迟确认,
+    // 真实电表/ERTU 发满 k 帧后就会停发。这里做 V(R) 前进 + w/t2 确认 + 出队 ack。
+    let mut ack_now: Option<u16> = None;
+    if let Ok(mut p) = inner.protocol.lock() {
+        p.last_rx = now;
+        p.test_pending_deadline = None;
+        if parsed.asdu.type_id == Iec102TypeId::MEiNa2 {
             p.initialized = true;
         }
+        // 对端 N(R) → 释放我方 pending_acks(N(R) 超前于已发 N(S) 的忽略)。
+        let peer_nr = parsed.peer_recv_seq;
+        while let Some(&front) = p.pending_acks.front() {
+            if front != peer_nr && (peer_nr.wrapping_sub(front) & 0x7FFF) < 0x4000 {
+                p.pending_acks.pop_front();
+            } else {
+                break;
+            }
+        }
+        // V(R) 只前进(重复帧不回退,同 104 主站 M1)。
+        let is_new = parsed.peer_send_seq == p.rsn
+            || (parsed.peer_send_seq.wrapping_sub(p.rsn) & 0x7FFF) < 0x4000;
+        if is_new {
+            p.rsn = (parsed.peer_send_seq + 1) & 0x7FFF;
+            p.unacked_received = p.unacked_received.saturating_add(1);
+            if p.unacked_received >= p.w.max(1) {
+                ack_now = Some(p.rsn);
+                p.unacked_received = 0;
+                p.pending_ack_deadline = None;
+            } else if p.pending_ack_deadline.is_none() {
+                p.pending_ack_deadline = Some(now + p.t2);
+            }
+        } else if p.pending_ack_deadline.is_none() {
+            // 对端重传 = 它没收到确认:让 t2 兜底补一帧 S。
+            p.pending_ack_deadline = Some(now + p.t2);
+        }
+    }
+    if let Some(rsn) = ack_now {
+        let _ = send_sframe(inner, rsn).await;
+    }
+    if parsed.asdu.type_id == Iec102TypeId::MEiNa2 {
         return Ok(parsed.asdu);
     }
     let ca = parsed.asdu.common_address;
-    if let Ok(mut p) = inner.protocol.lock() {
-        p.rsn = (parsed.peer_send_seq + 1) & 0x7FFF;
-    }
     let mut rd = inner.received_data.write().await;
     for obj in &parsed.asdu.objects {
         if let Iec102Object::Accumulated(q) = obj {
@@ -363,10 +427,22 @@ async fn wait_startdt_con(inner: &Arc<Iec102Inner>) -> Result<(), MasterError> {
 /// 下发一条召唤命令(C_CI_*_2)。
 async fn send_command(inner: &Arc<Iec102Inner>, command: Iec102TypeId, ca: u16) -> Result<(), MasterError> {
     wait_startdt_con(inner).await?;
+    // 先拿写锁再分配序号:两个并发召唤命令不会各自取号后乱序上发
+    // (2026-12 审计 E4)。I 帧顺带捎上最新 N(R) 并清掉待确认记号。
+    let mut w = inner.write.lock().await;
+    let w = w.as_mut().ok_or(MasterError::NotConnected)?;
     let (ssn, rsn) = {
         let mut p = inner.protocol.lock().unwrap();
+        if p.pending_acks.len() >= p.k.max(1) as usize {
+            return Err(MasterError::SendError(format!(
+                "k 窗口已满({} 帧未确认)", p.pending_acks.len()
+            )));
+        }
         let ssn = p.ssn;
         p.ssn = (p.ssn + 1) & 0x7FFF;
+        p.pending_acks.push_back(ssn);
+        p.unacked_received = 0;
+        p.pending_ack_deadline = None;
         (ssn, p.rsn)
     };
     let asdu = Iec102Asdu {
@@ -377,8 +453,59 @@ async fn send_command(inner: &Arc<Iec102Inner>, command: Iec102TypeId, ca: u16) 
         objects: vec![Iec102Object::Command { rri: 0 }],
     };
     let frame = encode_iec102_frame(ssn, rsn, &asdu);
-    let mut w = inner.write.lock().await;
-    let w = w.as_mut().ok_or(MasterError::NotConnected)?;
     w.write_all(&frame).await.map_err(|e| MasterError::SendError(e.to_string()))?;
     Ok(())
+}
+
+/// 发送一帧 S(仅承载我方 N(R) 确认)。
+async fn send_sframe(inner: &Arc<Iec102Inner>, rsn: u16) -> bool {
+    let nr = (rsn << 1).to_le_bytes();
+    let frame = [0x68u8, 0x04, 0x01, 0x00, nr[0], nr[1]];
+    let mut w = inner.write.lock().await;
+    match w.as_mut() {
+        Some(w) => w.write_all(&frame).await.is_ok(),
+        None => false,
+    }
+}
+
+/// 空闲时的协议定时器:t2 延迟确认 / t3 TESTFR 心跳 / t1 断链判定。
+/// 返回 false = 链路已死(应退出收包循环)。
+async fn tick_idle(inner: &Arc<Iec102Inner>) -> bool {
+    let now = std::time::Instant::now();
+    let (ack, test, dead) = {
+        let Ok(mut p) = inner.protocol.lock() else { return false };
+        if p.test_pending_deadline.map(|d| now >= d).unwrap_or(false) {
+            (None, false, true)
+        } else if let Some(d) = p.pending_ack_deadline {
+            if now >= d {
+                p.unacked_received = 0;
+                p.pending_ack_deadline = None;
+                (Some(p.rsn), false, false)
+            } else {
+                (None, false, false)
+            }
+        } else if p.test_pending_deadline.is_none()
+            && now.saturating_duration_since(p.last_rx) >= p.t3
+        {
+            p.test_pending_deadline = Some(now + p.t1);
+            (None, true, false)
+        } else {
+            (None, false, false)
+        }
+    };
+    if dead {
+        inner.state_tx.send_replace(MasterState::Disconnected);
+        log::warn!("IEC102 链路 t1 超时:TESTFR ACT 后对端无响应,判定断链");
+        return false;
+    }
+    if let Some(rsn) = ack {
+        let _ = send_sframe(inner, rsn).await;
+    }
+    if test {
+        let mut w = inner.write.lock().await;
+        if let Some(w) = w.as_mut() {
+            let _ = w.write_all(&TESTFR_ACT).await;
+        }
+    }
+    true
 }

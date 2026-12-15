@@ -229,9 +229,10 @@ pub fn encode_iec102_frame(ssn: u16, rsn: u16, asdu: &Iec102Asdu) -> Vec<u8> {
                 a.extend_from_slice(&q.rri.to_le_bytes());
                 a.extend_from_slice(&encode_count_value(q.value, q.value_bytes));
                 // F 标志: bit7=CA, bit6=CY, bit5=IV, bit4..0=序号。
-                let flag = ((q.ca_adj as u8) << 7)
-                    | ((q.cy as u8) << 6)
-                    | ((q.iv as u8) << 5)
+                // F 字节:bit0-4 序号, bit5 CY, bit6 CA, bit7 IV(与 101 BCR 一致)。
+                let flag = ((q.iv as u8) << 7)
+                    | ((q.ca_adj as u8) << 6)
+                    | ((q.cy as u8) << 5)
                     | (q.sequence & 0x1F);
                 a.push(flag);
                 let ts = q.timestamp.unwrap_or_else(Utc::now);
@@ -277,8 +278,10 @@ pub fn decode_iec102_frame(data: &[u8]) -> Result<Iec102Frame, Iec102Error> {
     if data[2] & 0x01 != 0 {
         return Err(Iec102Error::NotIFrame);
     }
-    let peer_send_seq = (((data[2] as u16) >> 1) | ((data[3] as u16) << 7)) & 0x0FFF;
-    let peer_recv_seq = (((data[4] as u16) >> 1) | ((data[5] as u16) << 7)) & 0x0FFF;
+    // N(S)/N(R) 是 15 位序号(IEC 60870-5-104 §5.2,ctrl 中左移 1 位存放)。
+    // 旧实现掩 0x0FFF(12 位):N(S) 到 4096 就回绕错位 —— 已与 encode 的 15 位不对称。
+    let peer_send_seq = (((data[2] as u16) >> 1) | ((data[3] as u16) << 7)) & 0x7FFF;
+    let peer_recv_seq = (((data[4] as u16) >> 1) | ((data[5] as u16) << 7)) & 0x7FFF;
     let asdu = &data[6..];
     if asdu.len() < 6 {
         return Err(Iec102Error::TruncatedAsdu);
@@ -309,9 +312,12 @@ pub fn decode_iec102_frame(data: &[u8]) -> Result<Iec102Frame, Iec102Error> {
             }
             let flag = asdu[pos];
             pos += 1;
-            const CA_BIT: u8 = 0x80;
-            const CY_BIT: u8 = 0x40;
-            const IV_BIT: u8 = 0x20;
+            // F 字节位布局与 IEC 60870-5-101 BCR 一致(本项目 104 路径 master.rs 同此):
+            // bit0-4=序号, bit5=CY(进位), bit6=CA(计数器被调整), bit7=IV(无效)。
+            // 旧实现把 CA/CY/IV 写成 0x80/0x40/0x20(三者互换),与标准及本项目 104 相反。
+            const CY_BIT: u8 = 0x20;
+            const CA_BIT: u8 = 0x40;
+            const IV_BIT: u8 = 0x80;
             let ca_adj = flag & CA_BIT != 0;
             let cy = flag & CY_BIT != 0;
             let iv = flag & IV_BIT != 0;
