@@ -24,6 +24,10 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// 通用按行落盘缓冲(与协议无关): Influx 行协议用它, MQTT 的 `{"t":..,"p":..}` JSON 行
+/// 也复用同一实现(见 scada_mqtt.rs)。
+pub type LineSpool = InfluxSpool;
+
 /// 已确认位置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpoolCursor {
