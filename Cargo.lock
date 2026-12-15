@@ -2344,12 +2344,15 @@ dependencies = [
  "rand 0.8.7",
  "rcgen",
  "rsa",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.19",
  "tokio",
  "tokio-native-tls",
+ "tokio-rustls",
  "uuid",
 ]
 
