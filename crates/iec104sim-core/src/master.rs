@@ -1281,9 +1281,10 @@ impl MasterConnection {
         });
 
         // Step 2: Wait for Select confirmation (COT=7)
+        let cmd_type = select_frame.get(6).copied().unwrap_or(0);
         let select_confirmed = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            Self::wait_for_response(&mut rx, ioa, 7),
+            Self::wait_for_response(&mut rx, ioa, 7, cmd_type),
         ).await;
 
         match select_confirmed {
@@ -1308,9 +1309,10 @@ impl MasterConnection {
         });
 
         // Step 4: Wait for Execute confirmation (COT=7)
+        let exec_type = execute_frame.get(6).copied().unwrap_or(0);
         let exec_confirmed = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            Self::wait_for_response(&mut rx, ioa, 7),
+            Self::wait_for_response(&mut rx, ioa, 7, exec_type),
         ).await;
 
         match exec_confirmed {
@@ -1332,14 +1334,25 @@ impl MasterConnection {
     }
 
     /// Wait for a ControlResponse matching the given IOA and COT.
+    /// 等同一条控制命令的应答:按 (IOA, 类型标识, COT) 三元组匹配。
+    /// 类型标识一并匹配是必要的 —— 否则同一 IOA 的不同命令族(如单点 / 双点,或
+    /// 带时标变体)的确认会互相"顶包"(2026-12 审计 M4 部分修复;
+    /// IEC 104 本身没有事务序号,同 IOA 同类型的并发命令仍无法区分,调用方需自行串行化)。
     async fn wait_for_response(
         rx: &mut tokio::sync::broadcast::Receiver<ControlResponse>,
         ioa: u32,
         expected_cot: u8,
+        expected_type: u8,
     ) -> Result<ControlResponse, String> {
         loop {
             match rx.recv().await {
-                Ok(resp) if resp.ioa == ioa && resp.cot == expected_cot => return Ok(resp),
+                Ok(resp)
+                    if resp.ioa == ioa
+                        && resp.cot == expected_cot
+                        && resp.asdu_type == expected_type =>
+                {
+                    return Ok(resp)
+                }
                 Ok(_) => continue, // Not our response, keep waiting
                 Err(e) => return Err(format!("broadcast recv error: {}", e)),
             }
@@ -1406,6 +1419,7 @@ async fn send_async_frame(
     let ctrl1 = frame[2];
     let is_iframe = ctrl1 & 0x01 == 0;
     let is_sframe = ctrl1 & 0x03 == 0x01;
+    let mut prev_unacked: Option<(u16, Option<std::time::Instant>)> = None;
 
     if is_iframe {
         // Wait for STARTDT CON before allowing any I-frame on the wire.
@@ -1455,6 +1469,7 @@ async fn send_async_frame(
         }
 
         let mut s = protocol.lock().unwrap();
+        prev_unacked = Some((s.unacked_received, s.pending_ack_deadline));
         let ssn = s.ssn;
         let rsn = s.rsn;
         s.pending_acks.push_back(ssn);
@@ -1473,6 +1488,7 @@ async fn send_async_frame(
         let rsn_bytes = (s.rsn << 1).to_le_bytes();
         frame[4] = rsn_bytes[0];
         frame[5] = rsn_bytes[1];
+        prev_unacked = Some((s.unacked_received, s.pending_ack_deadline));
         s.unacked_received = 0;
         s.pending_ack_deadline = None;
     }
@@ -1481,11 +1497,19 @@ async fn send_async_frame(
     // P0-3: I-frame 序号在写前已提交(ssn 推进 + pending_acks 入队);
     // 任一写失败路径若不回滚会留下 N(S) 空洞与 k 窗口槽位泄漏。
     // 回滚只在写成功前执行;写成功后序号不可回收(对端可能已收到该帧)。
+    // 写失败回滚:序号/待确认队列回滚,并恢复被本条帧清掉的对端确认记号
+    // (否则"已置 pending_ack_deadline=None 但帧没发出去"会让对端 I 帧再没人确认)。
     let rollback_ssn = || {
-        if is_iframe {
+        if is_iframe || is_sframe {
             if let Ok(mut s) = protocol.lock() {
-                s.ssn = seq_dec(s.ssn);
-                s.pending_acks.pop_back();
+                if is_iframe {
+                    s.ssn = seq_dec(s.ssn);
+                    s.pending_acks.pop_back();
+                }
+                if let Some((u, d)) = prev_unacked {
+                    s.unacked_received = u;
+                    s.pending_ack_deadline = d;
+                }
             }
         }
     };
@@ -1646,10 +1670,13 @@ fn receive_loop(
                 break;
             }
             let frame_data: Vec<u8> = reassembly_buf.drain(..frame_len).collect();
-            {
+            let pending_points = {
                 let _g = plain_write_lock.lock().unwrap();
-                process_received_frame(&frame_data, &received_data, &log_collector, &mut stream, &protocol, &ack_notify, &control_tx, &ca_inbox, &configured_cas, broadcast_address, layout);
-            }
+                process_received_frame(&frame_data, &log_collector, &mut stream, &protocol, &ack_notify, &control_tx, &ca_inbox, &configured_cas, broadcast_address, layout)
+            };
+            // 入库放在 plain_write_lock 之外:持有写锁去等 received_data 写锁会与
+            // 发送路径构成潜在死锁(2026-12 审计 M3)。
+            store_received_points(&received_data, pending_points);
         }
     }
 }
@@ -1742,7 +1769,8 @@ fn receive_loop_mutex(
                     }
                     let frame_data: Vec<u8> = reassembly_buf.drain(..frame_len).collect();
                     let mut writer = TlsWriter(&stream);
-                    process_received_frame(&frame_data, &received_data, &log_collector, &mut writer, &protocol, &ack_notify, &control_tx, &ca_inbox, &configured_cas, broadcast_address, layout);
+                    let pending_points = process_received_frame(&frame_data, &log_collector, &mut writer, &protocol, &ack_notify, &control_tx, &ca_inbox, &configured_cas, broadcast_address, layout);
+                    store_received_points(&received_data, pending_points);
                 }
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
@@ -1882,7 +1910,6 @@ fn decide_tick(s: &mut ProtocolState, now: std::time::Instant) -> TickAction {
 /// emitting S-frame ACKs when w is reached, and handling U-frames.
 fn process_received_frame<W: RawWrite>(
     data: &[u8],
-    received_data: &SharedReceivedData,
     log_collector: &Option<Arc<LogCollector>>,
     writer: &mut W,
     protocol: &Arc<std::sync::Mutex<ProtocolState>>,
@@ -1892,8 +1919,8 @@ fn process_received_frame<W: RawWrite>(
     configured_cas: &Arc<std::sync::RwLock<Vec<u16>>>,
     broadcast_address: u16,
     layout: crate::layout::AsduLayout,
-) {
-    if data.len() < 6 { return; }
+) -> Vec<(u16, DataPoint)> {
+    if data.len() < 6 { return Vec::new(); }
     let ctrl1 = data[2];
     let now = std::time::Instant::now();
 
@@ -1903,6 +1930,7 @@ fn process_received_frame<W: RawWrite>(
     let mut freed_acks = 0usize;
     let mut force_ack: Option<u16> = None;
     let mut startdt_just_acked = false;
+    let mut is_new_iframe = false;
     {
         let mut s = protocol.lock().unwrap();
         s.last_rx = now;
@@ -1917,45 +1945,57 @@ fn process_received_frame<W: RawWrite>(
         } else if ctrl1 & 0x01 == 0x01 {
             // S-frame piggybacks an RSN.
             let peer_rsn = u16::from_le_bytes([data[4], data[5]]) >> 1;
-            freed_acks = drain_acked(&mut s.pending_acks, peer_rsn);
+            let cur_ssn = s.ssn;
+            freed_acks = drain_acked(&mut s.pending_acks, peer_rsn, cur_ssn);
         } else if data.len() >= layout.min_frame_len() {
             // I-frame.
             let peer_ssn = u16::from_le_bytes([data[2], data[3]]) >> 1;
             let peer_rsn = u16::from_le_bytes([data[4], data[5]]) >> 1;
-            freed_acks = drain_acked(&mut s.pending_acks, peer_rsn);
-            // V(R) ← N(S)+1. Non-conformant slaves sometimes skip — accept anyway.
-            // P2-12: N(S) 跳号(丢帧)不再静默接受 —— 前向跳号递增 dropped_frames 并
-            // log::warn,仍保留接受以兼容跳号从站,但丢失可见、可上报。
-            if peer_ssn != s.rsn {
-                if seq_lt(s.rsn, peer_ssn) {
-                    // 前向跳号: 期望 V(R) 与收到 N(S) 之间确有帧被丢。
-                    let gap = peer_ssn.wrapping_sub(s.rsn) & 0x7FFF;
-                    s.dropped_frames = s.dropped_frames.saturating_add(gap as u64);
-                    log::warn!(
-                        "IEC104 N(S) 不连续: 期望 {} 收到 {} (跳过 {} 帧),累计 dropped_frames={}",
-                        s.rsn, peer_ssn, gap, s.dropped_frames
-                    );
-                } else {
-                    // 早于期望的 N(S)(重连后从站重发/复位序号): 不计数,仅提示。
-                    log::warn!(
-                        "IEC104 收到早于 V(R) 的 N(S)={}(期望 {}),按重传处理不计丢帧",
-                        peer_ssn, s.rsn
-                    );
-                }
-            }
-            s.rsn = seq_inc(peer_ssn);
+            let cur_ssn = s.ssn;
+            freed_acks = drain_acked(&mut s.pending_acks, peer_rsn, cur_ssn);
+            // V(R) 只能前进:
+            // - N(S) == V(R)  → 正常帧,V(R)<-N(S)+1;
+            // - N(S) 前于 V(R) → 前向跳号(丢帧),容忍接受 + 计数告警(兼容跳号从站);
+            // - N(S) 早于 V(R) → 重复/重传帧:**不得回退 V(R)**,也不重复入库。
+            //   旧实现无条件 seq_inc(peer_ssn):对端重传一次就让我方 N(R) 倒退,
+            //   对端 k 窗口记账随之回退(2026-12 审计 M1,探针实证)。
+            let is_new_frame = if peer_ssn == s.rsn {
+                s.rsn = seq_inc(peer_ssn);
+                true
+            } else if seq_lt(s.rsn, peer_ssn) {
+                let gap = peer_ssn.wrapping_sub(s.rsn) & 0x7FFF;
+                s.dropped_frames = s.dropped_frames.saturating_add(gap as u64);
+                log::warn!(
+                    "IEC104 N(S) 不连续: 期望 {} 收到 {} (跳过 {} 帧),累计 dropped_frames={}",
+                    s.rsn, peer_ssn, gap, s.dropped_frames
+                );
+                s.rsn = seq_inc(peer_ssn);
+                true
+            } else {
+                log::warn!(
+                    "IEC104 收到重复/回退 I 帧 N(S)={}(期望 {}): 保留 V(R),不重复入库",
+                    peer_ssn, s.rsn
+                );
+                false
+            };
             // M_EI_NA_1(类型70,COT=4):从站初始化结束。记录后网关据此发起首次总召。
             if data[6] == 70 {
                 s.initialized = true;
             }
-            s.unacked_received = s.unacked_received.saturating_add(1);
-            if s.unacked_received >= s.w {
-                force_ack = Some(s.rsn);
-                s.unacked_received = 0;
-                s.pending_ack_deadline = None;
+            if is_new_frame {
+                s.unacked_received = s.unacked_received.saturating_add(1);
+                if s.unacked_received >= s.w {
+                    force_ack = Some(s.rsn);
+                    s.unacked_received = 0;
+                    s.pending_ack_deadline = None;
+                } else if s.pending_ack_deadline.is_none() {
+                    s.pending_ack_deadline = Some(now + s.t2);
+                }
             } else if s.pending_ack_deadline.is_none() {
+                // 对端重传 = 它没收到我们的确认:让 t2 兜底尽快补一帧 S。
                 s.pending_ack_deadline = Some(now + s.t2);
             }
+            is_new_iframe = is_new_frame;
         }
     }
     if freed_acks > 0 || startdt_just_acked {
@@ -1971,17 +2011,37 @@ fn process_received_frame<W: RawWrite>(
     } else if ctrl1 & 0x01 == 0x01 {
         log_frame(data, log_collector);
     } else if data.len() >= layout.min_frame_len() {
-        parse_and_store_asdu(data, received_data, log_collector, control_tx, ca_inbox, configured_cas, broadcast_address, layout);
+        // 重复帧不重复入库(上面的 V(R) 判定已过滤),但控制响应仍需回给调用方,
+        // 因此 is_control 类型的帧照常解析;监视数据只在新帧时入库。
+        let points = if is_new_iframe
+            || AsduTypeId::from_u8(data[6]).is_some_and(|t| t.is_control())
+        {
+            parse_and_store_asdu(data, log_collector, control_tx, ca_inbox, configured_cas, broadcast_address, layout)
+        } else {
+            Vec::new()
+        };
+        // 注意:必须放在上面的解析之后、且不得提前 return ——
+        // w 阈值触发的 S 帧(ACK)就靠这里发出去,提前返回会让对端 k 窗口永久卡死。
         if let Some(rsn) = force_ack {
             let s_frame = build_s_frame(rsn);
             let _ = writer.write_raw(&s_frame);
             log_tx_control_frame(log_collector, FrameLabel::SFrame, &s_frame, || format!("S 帧 (w 阈值触发) RSN={}", rsn));
         }
+        return points;
     }
+    Vec::new()
 }
 
 /// Pop entries with SSN < peer_rsn (mod 2^15). Returns the count freed.
-fn drain_acked(pending_acks: &mut std::collections::VecDeque<u16>, peer_rsn: u16) -> usize {
+///
+/// `ssn` = 我方下一个待发 N(S)。对端 N(R) 必须落在 `[V(A), V(S)]` 内:
+/// 确认了尚未发出的帧(peer_rsn 超前于 ssn)一律忽略 —— 否则 k 窗口槽位被虚假释放,
+/// 后续发送会超过对端缓冲区。
+fn drain_acked(pending_acks: &mut std::collections::VecDeque<u16>, peer_rsn: u16, ssn: u16) -> usize {
+    if seq_lt(ssn, peer_rsn) {
+        log::debug!("忽略超前的 N(R)={} (已发 N(S)={})", peer_rsn, ssn);
+        return 0;
+    }
     let mut count = 0;
     while let Some(&ssn) = pending_acks.front() {
         if seq_lt(ssn, peer_rsn) {
@@ -2084,15 +2144,14 @@ fn filter_unknown_ca(
 /// Parse ASDU from an I-frame and store data points.
 fn parse_and_store_asdu(
     data: &[u8],
-    received_data: &SharedReceivedData,
     log_collector: &Option<Arc<LogCollector>>,
     control_tx: &tokio::sync::broadcast::Sender<ControlResponse>,
     ca_inbox: &Option<crate::ca_debouncer::CaInbox>,
     configured_cas: &Arc<std::sync::RwLock<Vec<u16>>>,
     broadcast_address: u16,
     layout: crate::layout::AsduLayout,
-) {
-    if data.len() < layout.min_frame_len() { return; }
+) -> Vec<(u16, DataPoint)> {
+    if data.len() < layout.min_frame_len() { return Vec::new(); }
 
     let asdu_type = data[6];
     let vsq = data[7];
@@ -2135,7 +2194,7 @@ fn parse_and_store_asdu(
                 positive,
             });
         }
-        return;
+        return Vec::new();
     }
     let ca = layout.read_ca(data, 8 + layout.cot_len as usize).unwrap_or(0);
 
@@ -2164,7 +2223,7 @@ fn parse_and_store_asdu(
     // 与真实点位互相覆盖(P1-3)。
     let Some(asdu_id) = AsduTypeId::from_u8(asdu_type) else {
         log::warn!("收到未知 ASDU 类型 {} 的 I 帧(CA={}, COT={}),跳过(不落点表)", asdu_type, ca, cause);
-        return;
+        return Vec::new();
     };
     let test_mode = cause & 0x80 != 0;
     let mut points = Vec::with_capacity(num_objects * 2);
@@ -2180,7 +2239,7 @@ fn parse_and_store_asdu(
                 format!("M_EI_NA_1 从站初始化结束 COI={} CA={}", coi & 0x7F, ca),
             ));
         }
-        return;
+        return Vec::new();
     }
 
     // M_PS_NA_1 (20): 每对象 SCD(4 字节:低 16 位=16 个单点状态,
@@ -2216,7 +2275,7 @@ fn parse_and_store_asdu(
     } else {
     let elem_size = match asdu_element_size(asdu_type) {
         Some((base, ts_len)) => base + ts_len,
-        None => return, // Unknown type, skip
+        None => return Vec::new(), // Unknown type, skip
     };
 
     let mut obj_offset = obj_base;
@@ -2369,20 +2428,37 @@ fn parse_and_store_asdu(
     }
     } // 定长对象分支(非 M_EI / M_PS)
 
-    // Batch insert — single lock acquisition for all points in this frame.
-    // Each point is stored under the CA we extracted from the ASDU header
-    // above, so two stations sharing IOAs over the same TCP connection no
-    // longer overwrite each other.
-    if !points.is_empty() {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+    // 入库交给调用方做(见 store_received_points):收包线程要在**释放**
+    // plain_write_lock 之后再取 received_data 写锁,否则"持写锁等异步锁"会与
+    // 发送路径构成潜在死锁(2026-12 审计 M3)。每个点仍带自己的 CA,
+    // 同一 TCP 连接上的多公共地址互不覆盖。
+    if points.is_empty() {
+        Vec::new()
+    } else {
+        points.into_iter().map(|p| (ca, p)).collect()
+    }
+}
+
+/// 把解析出的点位写入 `received_data`(批量一次写锁)。
+/// 找不到 tokio 运行时上下文时**报错**而不是静默丢数据(旧实现静默丢弃)。
+fn store_received_points(received_data: &SharedReceivedData, points: Vec<(u16, DataPoint)>) {
+    if points.is_empty() {
+        return;
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
             let rd = received_data.clone();
             handle.block_on(async {
                 let mut maps = rd.write().await;
-                for point in points {
-                    maps.insert(ca, point);
+                for (ca, p) in points {
+                    maps.insert(ca, p);
                 }
             });
         }
+        Err(_) => log::error!(
+            "收包线程缺少 tokio 运行时上下文,{} 个点位未入库(数据丢失)",
+            points.len()
+        ),
     }
 }
 
@@ -2681,11 +2757,16 @@ mod tests {
         ];
         let handle = rt.handle().clone();
         let configured_cas = Arc::new(std::sync::RwLock::new(Vec::<u16>::new()));
-        std::thread::scope(|s| {
+        let parsed = std::thread::scope(|s| {
             s.spawn(|| {
                 let _g = handle.enter();
-                parse_and_store_asdu(&frame, &received, &None, &tx, &None, &configured_cas, 0xFFFF, crate::layout::AsduLayout::default());
-            });
+                parse_and_store_asdu(&frame, &None, &tx, &None, &configured_cas, 0xFFFF, crate::layout::AsduLayout::default())
+            }).join().unwrap()
+        });
+        rt.block_on(async {
+            for (ca, p) in parsed {
+                received.write().await.insert(ca, p);
+            }
         });
 
         let guard = received.try_read().unwrap();
@@ -2712,11 +2793,16 @@ mod tests {
         ];
         let handle = rt.handle().clone();
         let configured_cas = Arc::new(std::sync::RwLock::new(Vec::<u16>::new()));
-        std::thread::scope(|s| {
+        let parsed = std::thread::scope(|s| {
             s.spawn(|| {
                 let _g = handle.enter();
-                parse_and_store_asdu(&frame, &received, &None, &tx, &None, &configured_cas, 0xFFFF, crate::layout::AsduLayout::default());
-            });
+                parse_and_store_asdu(&frame, &None, &tx, &None, &configured_cas, 0xFFFF, crate::layout::AsduLayout::default())
+            }).join().unwrap()
+        });
+        rt.block_on(async {
+            for (ca, p) in parsed {
+                received.write().await.insert(ca, p);
+            }
         });
 
         let guard = received.try_read().unwrap();
@@ -2752,8 +2838,9 @@ mod tests {
         let configured_cas = Arc::new(std::sync::RwLock::new(Vec::<u16>::new()));
 
         let testfr_act = [0x68u8, 0x04, 0x43, 0x00, 0x00, 0x00];
+        let _ = received;
         process_received_frame(
-            &testfr_act, &received, &log, &mut writer, &protocol,
+            &testfr_act, &log, &mut writer, &protocol,
             &ack_notify, &control_tx, &None, &configured_cas, 0xFFFF,
             crate::layout::AsduLayout::default(),
         );
@@ -2786,7 +2873,9 @@ mod tests {
         }
         // 构造完整 M_SP_NA_1 I 帧,控制字携带指定 N(S)(15 位,bit0=1 表 I 帧)。
         let iframe_with_ssn = |ssn: u16| -> Vec<u8> {
-            let ctrl = ((ssn << 1) & 0x7FFE) as u16;
+            // N(S) 是 15 位,移位后占 ctrl 的 bit1..15 → 掩码 0xFFFE
+            // (旧掩码 0x7FFE 把 bit15 砍掉,>16383 的序号会被静默截断)。
+            let ctrl = ((ssn << 1) & 0xFFFE) as u16;
             let c = ctrl.to_le_bytes();
             let mut f = vec![
                 0x68, 0x00, c[0], c[1], 0x00, 0x00, // APCI: N(S) | RSN=0
@@ -2797,7 +2886,6 @@ mod tests {
             f
         };
 
-        let received: SharedReceivedData = Arc::new(RwLock::new(MasterReceivedData::new()));
         let mut writer = VecWriter(Vec::new());
         let protocol = Arc::new(std::sync::Mutex::new(ProtocolState::new(
             std::time::Duration::from_secs(15),
@@ -2810,11 +2898,12 @@ mod tests {
         let (control_tx, _rx) = tokio::sync::broadcast::channel(8);
         let configured_cas = Arc::new(std::sync::RwLock::new(Vec::<u16>::new()));
         let layout = crate::layout::AsduLayout::default();
+        // 本用例只验证协议状态机(丢帧计数),入库结果直接丢弃。
         let mut recv = |f: &[u8]| {
-            process_received_frame(
-                f, &received, &None, &mut writer, &protocol,
+            let _ = process_received_frame(
+                f, &None, &mut writer, &protocol,
                 &ack_notify, &control_tx, &None, &configured_cas, 0xFFFF, layout,
-            )
+            );
         };
         let dropped = || protocol.lock().unwrap().dropped_frames;
 
@@ -2830,10 +2919,10 @@ mod tests {
         // 重传旧帧 N(S)=4(早于 V(R)=7): 不计丢帧,仅提示。
         recv(&iframe_with_ssn(4));
         assert_eq!(dropped(), 4, "重传/乱序帧不得计为丢帧");
-        // 序号回绕: V(R) 推进到 32766 附近后 32767→0 连续不误报。
+        // 序号回绕: V(R)(=下一个期望的 N(S))设为 32767,32767→0 连续不误报。
         {
             let mut s = protocol.lock().unwrap();
-            s.rsn = 32766;
+            s.rsn = 32767;
         }
         recv(&iframe_with_ssn(32767));
         assert_eq!(dropped(), 4, "回绕前最后帧连续");
@@ -3094,7 +3183,6 @@ mod tests {
             ];
             parse_and_store_asdu(
                 &frame,
-                &received,
                 &None,
                 &tx,
                 &None,
@@ -3291,18 +3379,20 @@ mod tests {
         let (tx, _rx) = tokio::sync::broadcast::channel(8);
         let configured_cas = Arc::new(std::sync::RwLock::new(Vec::<u16>::new()));
         let handle = rt.handle().clone();
-        let rd = received.clone();
         let f2 = frame.to_vec();
-        std::thread::scope(|s| {
+        let pts = std::thread::scope(|s| {
             s.spawn(move || {
                 let _g = handle.enter();
                 parse_and_store_asdu(
-                    &f2, &rd, &None, &tx, &None, &configured_cas, 0xFFFF,
+                    &f2, &None, &tx, &None, &configured_cas, 0xFFFF,
                     crate::layout::AsduLayout::default(),
-                );
-            });
+                )
+            }).join().unwrap()
         });
         rt.block_on(async move {
+            for (ca, p) in pts {
+                received.write().await.insert(ca, p);
+            }
             let g = received.read().await;
             MasterReceivedData {
                 by_ca: g.by_ca.clone(),
