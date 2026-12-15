@@ -375,6 +375,11 @@ fn encode_words(data_type: &str, value: f64, byte_order: &str) -> Result<Vec<u16
     })
 }
 
+/// Modbus 单请求数量上限(协议规定,超限从站回异常码 3 非法数据值):
+/// 0x03/0x04 读寄存器最多 125 个,0x01/0x02 读位最多 2000 个。
+const MODBUS_MAX_REGS_READ: u16 = 125;
+const MODBUS_MAX_BITS_READ: u16 = 2000;
+
 /// 读线圈/离散输入区(位打包,连续地址合并批量读),映射 SinglePoint。
 async fn read_bits_area(
     transport: &mut (dyn ModbusTransport + Send),
@@ -384,10 +389,20 @@ async fn read_bits_area(
     let mut out = Vec::new();
     let mut i = 0;
     while i < pts.len() {
-        let start = pts[i].point_id as u16;
+        let start_u32 = pts[i].point_id;
+        if !(0..=u16::MAX as i32).contains(&start_u32) {
+            return Err(format!("点位 {} 不是合法的 Modbus 地址(0..65535)", start_u32));
+        }
+        let start = start_u32 as u16;
         let mut cnt = 1u16;
         let mut j = i + 1;
-        while j < pts.len() && pts[j].point_id as u16 == start + cnt {
+        // 连续地址合并,但单请求不得超过 2000 位(超限另起一个请求),
+        // 且地址比较用 u32 防止 start+cnt 在 u16 上溢出。
+        while j < pts.len()
+            && cnt < MODBUS_MAX_BITS_READ
+            && pts[j].point_id >= 0
+            && pts[j].point_id as u32 == start as u32 + cnt as u32
+        {
             cnt += 1;
             j += 1;
         }
@@ -418,27 +433,41 @@ async fn read_regs_area(
     let mut out = Vec::new();
     let mut i = 0;
     while i < pts.len() {
-        let start = pts[i].point_id as u16;
-        let mut end = start + reg_width(&pts[i].modbus_data_type) as u16 - 1;
+        if !(0..=u16::MAX as i32).contains(&pts[i].point_id) {
+            return Err(format!("点位 {} 不是合法的 Modbus 地址(0..65535)", pts[i].point_id));
+        }
+        let start = pts[i].point_id as u32;
+        let mut end = start + reg_width(&pts[i].modbus_data_type) as u32 - 1;
+        if end > u16::MAX as u32 {
+            return Err(format!(
+                "点位 {} 的数据宽度超出 Modbus 寄存器地址范围", pts[i].point_id
+            ));
+        }
         let mut j = i + 1;
         while j < pts.len() {
-            let addr = pts[j].point_id as u16;
+            if pts[j].point_id < 0 { break; }
+            let addr = pts[j].point_id as u32;
             if addr <= end + 1 {
-                end = end.max(addr + reg_width(&pts[j].modbus_data_type) as u16 - 1);
+                let cand_end = addr + reg_width(&pts[j].modbus_data_type) as u32 - 1;
+                if cand_end > u16::MAX as u32 { break; }
+                // 单请求寄存器数上限 125(0x03/0x04):超限必须切块,否则从站回异常 3。
+                if cand_end - start + 1 > MODBUS_MAX_REGS_READ as u32 { break; }
+                end = end.max(cand_end);
                 j += 1;
             } else {
                 break;
             }
         }
-        let cnt = end - start + 1;
+        let cnt = (end - start + 1) as u16;
+        let start_addr = start as u16;
         let regs = if input {
-            transport.read_input_registers(start, cnt).await?
+            transport.read_input_registers(start_addr, cnt).await?
         } else {
-            transport.read_holding_registers(start, cnt).await?
+            transport.read_holding_registers(start_addr, cnt).await?
         };
         for k in i..j {
             let p = pts[k].clone();
-            let offset = (p.point_id as u16 - start) as usize;
+            let offset = (p.point_id as u32 - start) as usize;
             let width = reg_width(&p.modbus_data_type);
             // P0-6: 设备短响应(寄存器不足)时返回 Err,不得切片越界 panic。
             let regs_slice = regs.get(offset..offset + width).ok_or_else(|| {
@@ -1096,6 +1125,84 @@ mod step3_tests {
         assert!(r.is_err(), "位短响应应返回 Err,实际 {r:?}");
     }
 
+
+    /// 记录每次批量读请求的 (起始地址, 数量), 用于校验单请求上限切块。
+    struct RecordingTransport {
+        calls: Arc<StdMutex<Vec<(u16, u16)>>>,
+    }
+    impl ModbusTransport for RecordingTransport {
+        fn read_coils(&mut self, addr: u16, cnt: u16) -> Pin<Box<dyn Future<Output = Result<Vec<bool>, String>> + Send + '_>> {
+            self.calls.lock().unwrap().push((addr, cnt));
+            Box::pin(async move { Ok(vec![false; cnt as usize]) })
+        }
+        fn read_discrete_inputs(&mut self, addr: u16, cnt: u16) -> Pin<Box<dyn Future<Output = Result<Vec<bool>, String>> + Send + '_>> {
+            self.calls.lock().unwrap().push((addr, cnt));
+            Box::pin(async move { Ok(vec![false; cnt as usize]) })
+        }
+        fn read_input_registers(&mut self, addr: u16, cnt: u16) -> Pin<Box<dyn Future<Output = Result<Vec<u16>, String>> + Send + '_>> {
+            self.calls.lock().unwrap().push((addr, cnt));
+            Box::pin(async move { Ok(vec![0u16; cnt as usize]) })
+        }
+        fn read_holding_registers(&mut self, addr: u16, cnt: u16) -> Pin<Box<dyn Future<Output = Result<Vec<u16>, String>> + Send + '_>> {
+            self.calls.lock().unwrap().push((addr, cnt));
+            Box::pin(async move { Ok(vec![0u16; cnt as usize]) })
+        }
+        fn write_single_coil(&mut self, _a: u16, _v: bool) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+            Box::pin(async { Err("not implemented".into()) })
+        }
+        fn write_single_register(&mut self, _a: u16, _v: u16) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+            Box::pin(async { Err("not implemented".into()) })
+        }
+        fn write_multiple_registers(&mut self, _a: u16, _v: &[u16]) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+            Box::pin(async { Err("not implemented".into()) })
+        }
+    }
+
+    /// B1 回归: 连续 300 个保持寄存器必须按 125 上限切块(否则从站回异常码 3)。
+    #[tokio::test]
+    async fn reg_read_splits_at_125_and_covers_all_points() {
+        let pts: Vec<Point> = (0..300).map(|i| mk_point(i, "YC", "holding_reg", "u16")).collect();
+        let refs: Vec<&Point> = pts.iter().collect();
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        let mut t = RecordingTransport { calls: calls.clone() };
+        let got = read_regs_area(&mut t, &refs, false).await.unwrap();
+        assert_eq!(got.len(), 300, "300 个点都要读到");
+        let calls = calls.lock().unwrap().clone();
+        assert!(calls.len() >= 3, "300 个寄存器至少 3 个请求, 实际 {:?}", calls);
+        for (addr, cnt) in &calls {
+            assert!(*cnt <= 125, "单请求寄存器数不得超 125, 实际 addr={addr} cnt={cnt}");
+        }
+        // 覆盖连续性: 首尾地址与实际请求量之和一致。
+        let total: u32 = calls.iter().map(|(_, c)| *c as u32).sum();
+        assert_eq!(total, 300, "切块后总量应等于点数, 实际 {calls:?}");
+    }
+
+    /// 地址越界(u16 溢出)返回 Err, 不再在 debug 下 panic / release 下回绕。
+    #[tokio::test]
+    async fn reg_read_rejects_out_of_range_address() {
+        let p = mk_point(65535, "YC", "holding_reg", "u32"); // 2 个寄存器 → 超出 65535
+        let refs = vec![&p];
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        let mut t = RecordingTransport { calls };
+        let r = read_regs_area(&mut t, &refs, false).await;
+        assert!(r.is_err(), "65535+2 个寄存器越界应返回 Err, 实际 {r:?}");
+    }
+
+    /// B1 回归: 连续 2500 个线圈必须按 2000 上限切块。
+    #[tokio::test]
+    async fn bit_read_splits_at_2000() {
+        let pts: Vec<Point> = (0..2500).map(|i| mk_point(i, "YX", "coil", "u16")).collect();
+        let refs: Vec<&Point> = pts.iter().collect();
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        let mut t = RecordingTransport { calls: calls.clone() };
+        let got = read_bits_area(&mut t, &refs, false).await.unwrap();
+        assert_eq!(got.len(), 2500);
+        let calls = calls.lock().unwrap().clone();
+        for (addr, cnt) in &calls {
+            assert!(*cnt <= 2000, "单请求位数不得超 2000, 实际 addr={addr} cnt={cnt}");
+        }
+        assert_eq!(calls.iter().map(|(_, c)| *c as u32).sum::<u32>(), 2500);
+    }
 
     /// 四区 + category 映射断言。
     #[test]

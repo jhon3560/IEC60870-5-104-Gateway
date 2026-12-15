@@ -68,6 +68,12 @@ impl UdpTransport {
             if resp.len() < 8 {
                 continue;
             }
+            // MBAP 长度字段 = 单元号(1) + PDU,必须与报文实际长度一致,
+            // 否则是截断/错拼的报文,按无效丢弃(不能拿它当正常响应解)。
+            let mbap_len = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+            if mbap_len != n - 6 {
+                continue;
+            }
             let tx = u16::from_be_bytes([resp[0], resp[1]]);
             if tx != self.tx_id || resp[2] != 0 || resp[3] != 0 {
                 continue; // 事务/协议不匹配
@@ -200,6 +206,13 @@ impl ModbusTransport for UdpTransport {
         addr: u16,
         values: &[u16],
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        // 0x10 单请求最多 123 个寄存器(byte count 1 字节存 cnt*2,且协议规定上限 123)。
+        if values.is_empty() || values.len() > 123 {
+            let n = values.len();
+            return Box::pin(async move {
+                Err(format!("写多寄存器数量非法: {n}"))
+            });
+        }
         let cnt = values.len() as u16;
         let mut pdu = vec![
             0x10,
