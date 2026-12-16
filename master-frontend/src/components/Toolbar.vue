@@ -7,6 +7,7 @@ import { dialogKey } from '@shared/composables/useDialog'
 import type { showAlert as ShowAlert, showConfirm as ShowConfirm } from '@shared/composables/useDialog'
 import AboutDialog from '@shared/components/AboutDialog.vue'
 import ControlDialog from './ControlDialog.vue'
+import RawSendDialog from './RawSendDialog.vue'
 import NewConnectionModal from './NewConnectionModal.vue'
 import LangSwitch from '@shared/components/LangSwitch.vue'
 import VersionBadge from '@shared/components/VersionBadge.vue'
@@ -19,6 +20,7 @@ const { showAlert, showConfirm } = inject<{
   showConfirm: typeof ShowConfirm
 }>(dialogKey)!
 const openParseFrame = inject<(prefill?: string) => void>('openParseFrame')!
+const rawSendVisible = ref(false)
 const selectedConnectionId = inject<Ref<string | null>>('selectedConnectionId')!
 const selectedConnectionState = inject<Ref<string>>('selectedConnectionState')!
 const refreshTree = inject<() => void>('refreshTree')!
@@ -56,6 +58,8 @@ const broadcastAddrLabel = ref('FFFF')
 // 单 CA 连接直接发。connCAs 缓存当前连接的 CA 列表,用于按钮 ▾ 提示。
 const giMenuOpen = ref(false)
 const giCAs = ref<number[]>([])
+const groupMenuOpen = ref(false)
+const groupMenuPos = ref({ top: 0, left: 0 })
 // 计量召唤(C_CI)沿用与总召相同的"选 CA"交互:多 CA 弹菜单,单 CA 直发。
 const ccMenuOpen = ref(false)
 const ccCAs = ref<number[]>([])
@@ -102,7 +106,7 @@ watch(selectedConnectionId, () => { loadBroadcastAddr(); loadConnCAs() }, { imme
 function closeBroadcastMenu(e: MouseEvent) {
   const el = e.target as HTMLElement
   if (!el.closest('.split-btn')) broadcastMenuOpen.value = false
-  if (!el.closest('.gi-btn-wrap')) giMenuOpen.value = false
+  if (!el.closest('.gi-btn-wrap')) { giMenuOpen.value = false; groupMenuOpen.value = false }
   if (!el.closest('.cc-btn-wrap')) ccMenuOpen.value = false
   if (!el.closest('.gi-deact-wrap')) giDeactMenuOpen.value = false
   if (!el.closest('.cc-deact-wrap')) ccDeactMenuOpen.value = false
@@ -250,6 +254,28 @@ async function doGI(ca: number | null) {
     } else {
       await invoke('send_interrogation', { id: selectedConnectionId.value, commonAddress: ca })
     }
+    refreshData()
+    setTimeout(() => refreshTree(), 3000)
+  } catch (e) {
+    await showAlert(String(e))
+  }
+}
+
+// 分组召唤（QOI 21..36）：弹出 1..16 组菜单；对当前连接的各 CA 并发发送。
+function openGroupMenu(e: MouseEvent) {
+  if (!selectedConnectionId.value) return
+  groupMenuPos.value = anchorPos(e.currentTarget as HTMLElement)
+  groupMenuOpen.value = !groupMenuOpen.value
+}
+async function doGroupGI(group: number) {
+  groupMenuOpen.value = false
+  if (!selectedConnectionId.value) return
+  try {
+    const cas = await getConnCAs()
+    const targets = cas.length > 0 ? cas : [1]
+    await Promise.all(
+      targets.map((ca) => invoke('send_group_interrogation', { id: selectedConnectionId.value, commonAddress: ca, group })),
+    )
     refreshData()
     setTimeout(() => refreshTree(), 3000)
   } catch (e) {
@@ -468,6 +494,21 @@ async function sendBroadcastCounterReadDeactivation() {
 
     <div class="toolbar-group">
       <div class="gi-btn-wrap">
+        <button class="toolbar-btn" :disabled="!hasConnection() || !isConnected()" @click="openGroupMenu">
+          {{ t('toolbar.groupGI') }}<span class="gi-caret">&#9662;</span>
+        </button>
+        <Teleport to="body">
+          <ul
+            v-if="groupMenuOpen"
+            class="split-menu floating"
+            :style="{ top: groupMenuPos.top + 'px', left: groupMenuPos.left + 'px' }"
+            @click.stop
+          >
+            <li v-for="g in 16" :key="g" @click="doGroupGI(g)">{{ t('toolbar.groupN', { n: g }) }}</li>
+          </ul>
+        </Teleport>
+      </div>
+      <div class="gi-btn-wrap">
         <button class="toolbar-btn" :disabled="!hasConnection() || !isConnected()" @click="sendGI">
           {{ t('toolbar.sendGI') }}<span v-if="connCAs.length > 1" class="gi-caret">&#9662;</span>
         </button>
@@ -583,6 +624,10 @@ async function sendBroadcastCounterReadDeactivation() {
       <button class="toolbar-btn" @click="openParseFrame()">
         {{ t('toolbar.parseFrame') }}
       </button>
+      <button class="toolbar-btn" :disabled="!selectedConnectionId" :title="selectedConnectionId ? '' : t('toolbar.rawSendNoConn')"
+        @click="rawSendVisible = true">
+        {{ t('toolbar.rawSend') }}
+      </button>
     </div>
 
     <div class="toolbar-divider"></div>
@@ -610,6 +655,7 @@ async function sendBroadcastCounterReadDeactivation() {
   </div>
 
   <AboutDialog :visible="showAbout" @close="showAbout = false" />
+  <RawSendDialog :visible="rawSendVisible" :connection-id="selectedConnectionId" @close="rawSendVisible = false" />
 
   <!-- Free-form control dialog. The user can pick a CA, type any IOA,
        choose a command type, and send — independent of any selected

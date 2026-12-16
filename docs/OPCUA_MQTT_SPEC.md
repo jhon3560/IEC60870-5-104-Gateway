@@ -58,3 +58,11 @@
 
 - `opcua` 单测 5 例：内嵌 OPC UA server 端到端（读 YX/YC/KWH、写控制）、类型适配（`coerce_numeric_variant`）、空时标回退（`map_reading_treats_null_timestamp_as_now`）。
 - `scada_mqtt` 6 例：mock broker 发布端到端、broker 不可用→落盘不丢、落盘后 broker 上线自动补发、QoS 参数、配置校验。
+
+## 五、2026-12 全盘复审计修复与兼容边界
+
+- **OPC UA**：读请求节点数按服务器 **MaxNodesPerRead 自适应减半**（遇到 BadTooManyOperations 不再整轮 Error 死循环）；Bad 状态且无值时不再把 YX 伪造成 false（避免误发 SOE），YC/KWH 失败保留旧值并标 IV；已有 setpoint 类型转换/空时标/分块/安全策略保持。
+- **MQTT**：每轮发布有界预算 + `try_publish`，避免排空 >512 条时 requests channel 满永久死锁；QoS1/2 落盘游标改为收到 PUBACK/PUBCOMP 后推进（断线可重放）；落盘缓冲加锁（跨线程安全）；热改 host/停用生效；严格旧→新顺序；非法主题不毒丸。
+- **Influx**：队列满时从队首切最旧批（2000 行）落盘、恢复按序补发；停用时落盘重放；pending 增量维护（不再 O(N²)）。
+- **已知边界**：OPC UA 运行时仍匿名认证（UA-3）、Basic256Sha256/PKI 无真实证书动态验证（UA-4）；MQTT 内存路径 QoS1 未写前落盘（崩溃窗口）；溢出落盘仍在采集线程同步 I/O（IF-6）；Influx 配置读锁跨 HTTP、URL 未编码/重定向（IF-5）；无 MQTT TLS/订阅。
+- 测试：`audit_legacy_opcua.rs`（asyncua 2.1.0 真实服务器：MaxNodesPerRead=2、bad status）、`audit_legacy_northbound.rs` 与既有 lib 测试。

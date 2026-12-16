@@ -421,12 +421,14 @@ impl Session {
             }
             let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remain.is_zero() {
-                self.stream.mark_idle();
+                // 超时仍残留半帧:丢弃残字节,否则下一次应答会被拼在残帧后面
+                // (整帧校验失败被丢弃 → 连下一个好帧一起吞掉)。
+                self.stream.reset();
                 return None;
             }
             match tokio::time::timeout(remain, self.io.read(&mut tmp)).await {
                 Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
-                    self.stream.mark_idle();
+                    self.stream.reset();
                     return None;
                 }
                 Ok(Ok(n)) => self.stream.push(&tmp[..n]),
@@ -447,22 +449,28 @@ impl Session {
     }
 
     /// 发送用户数据(可变帧 FC=3, FCV+FCB),等确认。
-    async fn send_user_data(&mut self, body: &[u8], timeout: Duration, retries: u8) -> bool {
+    ///
+    /// 2026-12 审计修复:重试同一报文时 FCB **必须保持不变**(标准:对端据此识别
+    /// 重复帧并重发上次应答,只执行一次);旧实现在重试循环里每次再翻转 FCB,
+    /// 标准从站会把重试当新报文重复执行(重复召唤/重复入队)。
+    /// 另外不再把"可变数据帧"简单当 ACK 丢弃 —— 部分表计直接用数据帧应答
+    /// SEND_CONFIRM(不回 E5),旧实现会把该帧吞掉导致数据丢失。
+    async fn send_user_data(&mut self, body: &[u8], timeout: Duration, retries: u8) -> SendOutcome {
+        let ctrl = self.next_fcb_ctrl(fc::SEND_CONFIRM);
+        let Ok(frame) = ft12::encode_variable_p(ctrl, self.addr, body, self.lp) else {
+            return SendOutcome::EncodeFailed;
+        };
         for _ in 0..retries.max(1) {
-            // 重试同一个报文时 FCB 不变(对端按重复帧处理, 重发上次应答)。
-            let ctrl = self.next_fcb_ctrl(fc::SEND_CONFIRM);
-            let Ok(frame) = ft12::encode_variable_p(ctrl, self.addr, body, self.lp) else {
-                return true;
-            };
-            if self.io.write(frame).await.is_err() {
+            if self.io.write(frame.clone()).await.is_err() {
                 continue;
             }
             match self.next_frame(timeout).await {
-                Some(f) if is_ack(&f) => return true,
+                Some(f) if is_ack(&f) => return SendOutcome::Ack,
+                Some(f) if is_secondary_user_data(&f) => return SendOutcome::Data(f),
                 Some(_) | None => continue,
             }
         }
-        true
+        SendOutcome::NoAck
     }
 
     /// 取一个带 FCV+FCB 的控制域并翻转 FCB。
@@ -475,16 +483,39 @@ impl Session {
     }
 }
 
+/// 发送用户数据的结果。
+enum SendOutcome {
+    /// 收到 E5 或固定帧肯定确认(ACK/LINK_STATUS)。
+    Ack,
+    /// 非标表计直接以可变数据帧应答(含数据/终止),需要交给 ASDU 处理而不能丢。
+    Data(Ft12Frame),
+    /// 重试用尽仍无肯定确认(兼容:仍继续尝试拉取 2 级应答,不立即判死链)。
+    NoAck,
+    /// 请求 ASDU 无法编码(超长等),无需再轮询。
+    EncodeFailed,
+}
+
 /// 判断一帧能否算作对主站请求的"肯定确认"。
 fn is_ack(frame: &Ft12Frame) -> bool {
     match frame {
         Ft12Frame::SingleAck => true,
-        Ft12Frame::Fixed { ctrl, .. } => ctrl & ft12::CTRL_PRM == 0 && ctrl & 0x0F == fc::ACK,
-        // 部分表计直接回链路状态或用户数据,也说明收到了。
-        Ft12Frame::Variable { ctrl, .. } => {
-            ctrl & ft12::CTRL_PRM == 0 && ctrl & 0x0F == fc::USER_DATA
+        // 肯定确认(FC=0);部分表计以链路状态(FC=11)代替 E5,也视为收到。
+        Ft12Frame::Fixed { ctrl, .. } => {
+            ctrl & ft12::CTRL_PRM == 0
+                && matches!(ctrl & 0x0F, fc::ACK | fc::LINK_STATUS)
         }
+        // 可变数据帧不算 ACK:它承载真实应答,由 is_secondary_user_data 单独处理。
+        Ft12Frame::Variable { .. } => false,
     }
+}
+
+/// 从动站发来的用户数据帧(PRM=0, FC=8)。
+fn is_secondary_user_data(frame: &Ft12Frame) -> bool {
+    matches!(
+        frame,
+        Ft12Frame::Variable { ctrl, .. }
+            if ctrl & ft12::CTRL_PRM == 0 && ctrl & 0x0F == fc::USER_DATA
+    )
 }
 
 fn mark_down(inner: &Arc<Ft12Inner>, why: &str) {
@@ -679,10 +710,27 @@ async fn run_request(inner: &Arc<Ft12Inner>, s: &mut Session, req: &s102::Asdu) 
             return true;
         }
     };
-    if !s.send_user_data(&body, cfg.timeout, cfg.max_retries).await {
-        return false;
-    }
     let mut pending = Some(req.clone());
+    match s.send_user_data(&body, cfg.timeout, cfg.max_retries).await {
+        SendOutcome::Ack => {}
+        SendOutcome::Data(frame) => {
+            // 非标表计直接以可变数据帧应答 SEND_CONFIRM:先消费该帧(入库/终止判定),
+            // 再按需继续拉取后续 2 级数据(有的表计数据帧后仍会回终止帧)。
+            if let Ft12Frame::Variable { user, .. } = &frame {
+                let outcome = handle_asdu(inner, s.ap, user, &mut pending).await;
+                if matches!(outcome, HandleOutcome::Ended) {
+                    return true;
+                }
+            }
+        }
+        SendOutcome::NoAck => {
+            log::warn!(
+                "IEC102-FT12 读命令未获链路确认(重试 {} 次),仍尝试拉取 2 级应答",
+                cfg.max_retries.max(1)
+            );
+        }
+        SendOutcome::EncodeFailed => return true,
+    }
     for _ in 0..cfg.max_frames.max(1) {
         if inner.stop_flag.load(Ordering::SeqCst) {
             return true;

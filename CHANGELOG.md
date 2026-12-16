@@ -1,5 +1,19 @@
 # Changelog
 
+## [未发布 / Unreleased] - 2026-12-17
+
+### 修复 — 全盘复审计（静态 / codegraph / 动态 / 竞态 / 协议标准与不标准对端兼容）
+
+> 报告：[docs/AUDIT_2026-12-17.md](docs/AUDIT_2026-12-17.md) 与 [docs/audit-2026-12-17/](docs/audit-2026-12-17/) 四份子报告（IEC104、IEC102/Modbus/OPC UA/北向、并发/竞态、静态+codegraph）。iot-gateway 独立审计见其仓库 docs/AUDIT_2026-12-16.md。全部发现、证据、复现命令与残余见报告。
+
+- **IEC104 标准/非标兼容**：从站未 STARTDT/STOPDT 后不再执行 I 帧（仅回 S 确认）；未知 CA 的 GI/CI/对时/测试统一 COT=46N；GI QOI/CI QCC 兼容省略 IOA 方言；C_TS_TA_1(107) 响应；主站遥控确认加入 CA 匹配；明文 t2/t3/STOPDT 统一 plain_write_lock；短长度字段帧重同步；**默认总召帧改为标准（携带 IOA=0）**，非标省略 IOA 通过站点参数 `giIoa=0`；新增 **STARTDT 兼容**开关（站点参数 `startdtCompat`，默认标准）；参考实现 lib60870 双向互通通过。
+- **IEC102/FT1.2、Modbus、OPC UA、北向**：102 主站 TESTFR/S 帧/t1/初始化状态修复；FT1.2 重试 FCB 保持、数据帧应答消费、从站 FCB 重复帧/广播保护；Modbus TCP 自实现 MBAP（2s 超时、非标 tx/UnitID/分片容忍、写回显/异常码/短响应严格）、RTU 迟到帧排空、部分区失败容错；OPC UA MaxNodesPerRead 自适应与 Bad 状态不伪造；MQTT 死锁/QoS1 游标/热更新/落盘锁/顺序与 Influx 溢出顺序/停用落盘修复。
+- **竞态/并发**：登录限速锁内预占 + Argon2 spawn_blocking/信号量 + 默认密码缓存；集群配置 `import_config_if_newer` + revision 单调 + evaluate 互斥；删除子站墓碑防幽灵站/孤儿链路；主站连接异步 TCP + TLS 握手 spawn_blocking + 连接阶段响应 stop；从站 TLS 握手移出 accept 循环；从站 stop 快速退出；活跃切换/首召不再双发 GI。
+- **codegraph/静态/安全**：注册 `send_raw_apdu` 并挂载“原始报文”对话框；暴露“分组召唤”1..16 组菜单；移除 `path_is_allowed` 残留命令属性；新增“所有 `#[tauri::command]` 必须注册”测试；Cargo.lock 升级 serde_json 1.0.157、rustls 0.23.49、rustls-webpki 0.103.17、webpki-roots/webpki-root-certs 1.0.12、tokio 1.54.2；修复测试 3.14 触发 clippy approx_constant 与新增测试 never_loop；`cargo clippy --workspace --all-targets` 恢复 0 error（仅 warning）。
+- **DB/升级**：`SCHEMA_VERSION` 14→**15**（v14→v15 幂等迁移：`startdt_compat` 列、旧默认 `gi_ioa=0`→1）；升级前备份 DB；旧二进制不能打开 v15。
+- **验证**：SCADA 基线 493 → **564 passed / 0 failed / 7 ignored（54 个测试目标）**；前端 81+93 通过；参考实现互通/怪异矩阵/fuzz/并发探针全部按修复后行为断言；iot-gateway 275→279、真实栈 77/77 保持通过。
+- **未修/边界**：主站 GI 可观测性、wait_window、连接代际 C6、TLS 发送阻塞、累计量 i64（X-1）、FT1.2 串口共享总线、OPC UA 认证/PKI、MQTT/Influx 残余、C9–C13、zip/npm/CI 加固项等，见 [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md) §八与报告 §8。
+
 ## [未发布 / Unreleased] - 2026-12-15
 
 ### 概览

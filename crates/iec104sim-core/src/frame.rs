@@ -113,6 +113,42 @@ pub fn parse_apci(data: &[u8]) -> Result<FrameType, FrameError> {
     }
 }
 
+/// 最小合法 APDU 总长(起始字节 + 长度字节 + 4 字节控制域 = U/S 帧)。
+pub const MIN_APDU_LEN: usize = 6;
+
+/// 从 TCP 字节流重组缓冲区中提取完整 APDU 帧(0x68 起始,长度按字节 1),丢弃垃圾字节。
+///
+/// - 长度字段 < 4(总长 < 6)不是任何合法 APDU(U/S 帧长度字段恒为 4,I 帧更长)。
+///   旧实现直接把 长度+2 当帧长,例如 68 03 XX YY 会吞掉紧随其后的合法帧的
+///   起始字节 0x68,导致下一帧整帧丢失;此处只跳过这个假起始字节重新同步。
+/// - 其余垃圾前缀一次性 drain(避免 O(n²) CPU DoS)。
+/// - 帧长字段最大 255 → 单帧最多 257 字节,重组缓冲有界。
+pub fn extract_apdu_frames(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    while buf.len() >= 2 {
+        if buf[0] != 0x68 {
+            if let Some(idx) = buf.iter().position(|b| *b == 0x68) {
+                buf.drain(..idx);
+                continue;
+            }
+            buf.clear();
+            break;
+        }
+        let len_field = buf[1] as usize;
+        if len_field < 4 {
+            // 非法长度: 不能把后续字节当作本帧帧体吞掉;只跳过 0x68 重新找下一帧头。
+            buf.drain(..1);
+            continue;
+        }
+        let frame_len = len_field + 2;
+        if buf.len() < frame_len {
+            break;
+        }
+        out.push(buf.drain(..frame_len).collect());
+    }
+    out
+}
+
 /// Format a frame summary for display.
 pub fn format_frame_summary(frame: &FrameType) -> String {
     match frame {
@@ -184,6 +220,41 @@ mod tests {
     fn test_parse_too_short() {
         let data = [0x68, 0x04, 0x07];
         assert!(parse_apci(&data).is_err());
+    }
+
+    #[test]
+    fn extract_resyncs_after_bogus_short_length_byte() {
+        // 68 03 AA BB 不是合法 APDU(长度字段 < 4);紧随其后的合法 I 帧不得被吞掉。
+        let valid = [0x68u8, 0x0E, 0x02, 0x00, 0x02, 0x00, 1, 1, 20, 0, 1, 0, 77, 0, 0, 1];
+        let mut buf = vec![0x00, 0x68, 0x03, 0xAA, 0xBB];
+        buf.extend_from_slice(&valid);
+        let frames = extract_apdu_frames(&mut buf);
+        assert_eq!(frames.len(), 1, "bogus short length must not swallow the next valid frame");
+        assert_eq!(frames[0], valid);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn extract_handles_split_coalesced_and_garbage() {
+        let f1 = [0x68u8, 0x04, 0x0B, 0, 0, 0];
+        let f2 = [0x68u8, 0x04, 0x43, 0, 0, 0];
+        let mut buf = b"\xff\x00".to_vec();
+        // 半帧: 不产出
+        buf.extend_from_slice(&f1[..3]);
+        assert!(extract_apdu_frames(&mut buf).is_empty());
+        // 补齐 + 粘包第二帧
+        buf.extend_from_slice(&f1[3..]);
+        buf.extend_from_slice(&f2);
+        let frames = extract_apdu_frames(&mut buf);
+        assert_eq!(frames, vec![f1.to_vec(), f2.to_vec()]);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn extract_keeps_incomplete_frame_buffered() {
+        let mut buf = vec![0x68, 0x04, 0x0B];
+        assert!(extract_apdu_frames(&mut buf).is_empty());
+        assert_eq!(buf, vec![0x68, 0x04, 0x0B]);
     }
 
     #[test]

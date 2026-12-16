@@ -14,8 +14,8 @@
 use crate::scada_db::SoeRecord;
 use crate::scada_runtime::EngineeredPoint;
 use serde::{Deserialize, Serialize};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, RwLock};
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 const BATCH_LINES: usize = 2000;
@@ -28,6 +28,8 @@ const MAX_RETRY_LINES: usize = 20_000;
 const RETRY_BACKOFF: Duration = Duration::from_secs(5);
 /// 行缓冲上限: Influx 宕机时超出即丢,避免内存膨胀。
 const CHANNEL_CAP: usize = 20_000;
+/// 队列溢出时一次切到落盘缓冲的最旧条数(批量落盘, 减少采集线程 I/O 次数并保持顺序)。
+const SPILL_BATCH: usize = 2000;
 /// 落盘缓冲: 单段 8MB 滚动, 总量上限 128MB(超限丢最旧段并计数)。
 const SPOOL_SEG_BYTES: u64 = 8 * 1024 * 1024;
 const SPOOL_MAX_BYTES: u64 = 128 * 1024 * 1024;
@@ -404,8 +406,15 @@ struct SinkConf {
 
 pub struct InfluxSink {
     conf: Arc<RwLock<SinkConf>>,
-    tx: SyncSender<InfluxItem>,
+    /// 待写队列(Mutex<VecDeque> + Condvar 代替有界 channel):
+    /// 旧实现 `try_send` 满即丢弃;2026-12 并发审计 R2 还指出"满时落盘最新一条、
+    /// 通道里仍是更旧数据 → 恢复后顺序反转"。现在溢出时在锁内从**队首**切出最旧
+    /// 一批(SPILL_BATCH)到落盘缓冲尾部: spool(更旧)→切出批→队列(更新) 顺序正确,
+    /// 且只在溢出时做一次批量落盘(不是每条都同步写盘)。
+    queue: Arc<(Mutex<VecDeque<InfluxItem>>, Condvar)>,
     stats: Arc<RwLock<InfluxStats>>,
+    /// 落盘缓冲由采集线程(队列溢出)与 sink 线程共享 → 必须加锁。
+    spool: Arc<Mutex<crate::influx_spool::InfluxSpool>>,
 }
 
 impl InfluxSink {
@@ -426,15 +435,34 @@ impl InfluxSink {
     ) -> Arc<Self> {
         let conf = Arc::new(RwLock::new(SinkConf { cfg, backend }));
         let stats = Arc::new(RwLock::new(InfluxStats::default()));
-        let spool = crate::influx_spool::InfluxSpool::new(spool_dir, SPOOL_SEG_BYTES, SPOOL_MAX_BYTES);
-        let (tx, rx) = sync_channel::<InfluxItem>(CHANNEL_CAP);
-        let sink = Arc::new(Self { conf: conf.clone(), tx, stats: stats.clone() });
+        let spool = Arc::new(Mutex::new(crate::influx_spool::InfluxSpool::new(
+            spool_dir,
+            SPOOL_SEG_BYTES,
+            SPOOL_MAX_BYTES,
+        )));
+        // 启动时把盘上积压/淘汰计数刷进统计(先于采集线程可用,避免竞态覆盖)。
+        {
+            let s = spool.lock().unwrap();
+            let pending = s.pending().map(|(n, _)| n as u64).unwrap_or(0);
+            let mut st = stats.write().unwrap();
+            st.spool_pending_lines = pending;
+            st.spool_dropped_lines = s.dropped_lines();
+        }
+        let queue: Arc<(Mutex<VecDeque<InfluxItem>>, Condvar)> =
+            Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+        let sink = Arc::new(Self {
+            conf: conf.clone(),
+            queue: queue.clone(),
+            stats: stats.clone(),
+            spool: spool.clone(),
+        });
 
         let conf_t = conf.clone();
         let stats_t = stats.clone();
+        let queue_t = queue.clone();
         std::thread::Builder::new()
             .name("scada-influx-sink".into())
-            .spawn(move || sink_loop(rx, conf_t, stats_t, spool))
+            .spawn(move || sink_loop(queue_t, conf_t, stats_t, spool))
             .expect("failed to spawn influx sink thread");
         sink
     }
@@ -469,12 +497,38 @@ impl InfluxSink {
     }
 
     fn try_send(&self, item: InfluxItem) {
-        match self.tx.try_send(item) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                self.stats.write().unwrap().dropped_lines += 1;
+        let (lock, cv) = &*self.queue;
+        let mut q = lock.lock().unwrap();
+        q.push_back(item);
+        cv.notify_one();
+        if q.len() <= CHANNEL_CAP {
+            return;
+        }
+        // 队列溢出(后端阻塞/积压): 从队首切出最旧一批 → 落盘(spool 尾部),保序且内存有界。
+        let mut spill: Vec<InfluxItem> = Vec::with_capacity(SPILL_BATCH);
+        while spill.len() < SPILL_BATCH {
+            match q.pop_front() {
+                Some(it) => spill.push(it),
+                None => break,
             }
-            Err(TrySendError::Disconnected(_)) => {}
+        }
+        drop(q);
+        let spill_len = spill.len();
+        let mut lines: Vec<String> = spill.iter().filter_map(item_to_line).collect();
+        let skipped = spill_len - lines.len();
+        if skipped > 0 {
+            // NaN/Inf 等不可写入行: 丢弃并计数。
+            self.stats.write().unwrap().dropped_lines += skipped as u64;
+        }
+        if lines.is_empty() {
+            return;
+        }
+        spill_to_spool(&self.spool, &self.stats, &mut lines);
+        if !lines.is_empty() {
+            // 落盘失败(磁盘满/只读): 退回丢弃(队首最旧批), 计数保内存有界。
+            let n = lines.len() as u64;
+            log::warn!("Influx 队列溢出且落盘失败, 丢弃最旧 {n} 行");
+            self.stats.write().unwrap().dropped_lines += n;
         }
     }
 
@@ -487,11 +541,33 @@ impl InfluxSink {
     }
 }
 
+/// 待写条目 → 行协议(点/ SOE)。NaN/Inf 等返回 None。
+fn item_to_line(item: &InfluxItem) -> Option<String> {
+    match item {
+        InfluxItem::Point { station_id, p, ts_ms } => point_line(station_id, p, *ts_ms),
+        InfluxItem::Soe { station_id, rec, ts_ms } => soe_line(station_id, rec, *ts_ms),
+    }
+}
+
+/// 从待写队列取一条;空则最多等 `timeout`。
+fn pop_item(
+    queue: &(Mutex<VecDeque<InfluxItem>>, Condvar),
+    timeout: Duration,
+) -> Option<InfluxItem> {
+    let (lock, cv) = queue;
+    let mut q = lock.lock().unwrap();
+    if q.is_empty() {
+        let (g, _) = cv.wait_timeout(q, timeout).unwrap();
+        q = g;
+    }
+    q.pop_front()
+}
+
 fn sink_loop(
-    rx: Receiver<InfluxItem>,
+    queue: Arc<(Mutex<VecDeque<InfluxItem>>, Condvar)>,
     conf: Arc<RwLock<SinkConf>>,
     stats: Arc<RwLock<InfluxStats>>,
-    spool: crate::influx_spool::InfluxSpool,
+    spool: Arc<Mutex<crate::influx_spool::InfluxSpool>>,
 ) {
     let agent = ureq::AgentBuilder::new().timeout(HTTP_TIMEOUT).build();
     let mut buf: Vec<String> = Vec::with_capacity(BATCH_LINES);
@@ -499,24 +575,42 @@ fn sink_loop(
     // P1-12: 上次失败时刻。距上次失败不足 RETRY_BACKOFF 不再尝试,防止轰击宕机后端。
     let mut last_fail_at: Option<Instant> = None;
 
-    // 启动时把磁盘上未补发的行数刷进统计(进程重启后能看出有积压)。
+    // 启动时盘上积压/淘汰计数已在 new_with_backend_in 初始化;这里再对账一次。
     refresh_pending(&spool, &stats);
 
     loop {
         let enabled = conf.read().unwrap().cfg.enabled;
         if !enabled {
-            // 停用: 清空入口通道与内存批, 不写库(盘上积压保留, 重新启用后继续补发)。
-            buf.clear();
-            while rx.try_recv().is_ok() {}
+            // 停用: 已采到的行不静默丢 —— 内存批 + 管道里剩余项落盘(重新启用后补发);
+            // 盘上旧积压保留。旧实现 buf.clear()+排空通道直接扔且不计数(2026-12 审计 N-6)。
+            let mut lines = std::mem::take(&mut buf);
+            {
+                let mut q = queue.0.lock().unwrap();
+                while let Some(item) = q.pop_front() {
+                    if let Some(l) = item_to_line(&item) {
+                        lines.push(l);
+                    }
+                }
+            }
+            if !lines.is_empty() {
+                spill_to_spool(&spool, &stats, &mut lines);
+                if !lines.is_empty() {
+                    let n = lines.len() as u64;
+                    log::warn!("Influx 停用且落盘失败, 丢弃 {n} 行");
+                    stats.write().unwrap().dropped_lines += n;
+                }
+            }
             std::thread::sleep(Duration::from_millis(100));
             continue;
         }
         let in_backoff = last_fail_at.map(|t| t.elapsed() < RETRY_BACKOFF).unwrap_or(false);
 
         // (1) 磁盘积压优先补发(保证顺序: 旧的先发)。每轮最多一批。
-        if !in_backoff && !spool.is_empty() {
+        let has_spool = { !spool.lock().unwrap().is_empty() };
+        if !in_backoff && has_spool {
             match replay_batch(&agent, &conf, &stats, &spool, &mut last_fail_at) {
-                Replay::Sent | Replay::Failed => {
+                Replay::Sent => continue,
+                Replay::Failed => {
                     refresh_pending(&spool, &stats);
                     continue;
                 }
@@ -525,18 +619,10 @@ fn sink_loop(
         }
 
         // (2) 收新数据。
-        match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(item) => {
-                let line = match &item {
-                    InfluxItem::Point { station_id, p, ts_ms } => point_line(station_id, p, *ts_ms),
-                    InfluxItem::Soe { station_id, rec, ts_ms } => soe_line(station_id, rec, *ts_ms),
-                };
-                if let Some(l) = line {
-                    buf.push(l);
-                }
+        if let Some(item) = pop_item(queue.as_ref(), Duration::from_millis(200)) {
+            if let Some(l) = item_to_line(&item) {
+                buf.push(l);
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
         // (3) 内存护栏: 退避期(后端不可用)攒到一批就落盘, 而不是继续堆内存/丢弃。
@@ -578,14 +664,17 @@ fn replay_batch(
     agent: &ureq::Agent,
     conf: &Arc<RwLock<SinkConf>>,
     stats: &Arc<RwLock<InfluxStats>>,
-    spool: &crate::influx_spool::InfluxSpool,
+    spool: &Arc<Mutex<crate::influx_spool::InfluxSpool>>,
     last_fail_at: &mut Option<Instant>,
 ) -> Replay {
-    let (lines, cursor) = match spool.peek_batch(BATCH_LINES) {
-        Ok(v) => v,
-        Err(e) => {
-            log::warn!("Influx 落盘缓冲读取失败: {e}");
-            return Replay::Nothing;
+    let (lines, cursor) = {
+        let s = spool.lock().unwrap();
+        match s.peek_batch(BATCH_LINES) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("Influx 落盘缓冲读取失败: {e}");
+                return Replay::Nothing;
+            }
         }
     };
     let Some(cursor) = cursor else {
@@ -598,13 +687,20 @@ fn replay_batch(
     let n = lines.len();
     match send_body(agent, conf, &body) {
         Ok(()) => {
-            if let Err(e) = spool.ack(cursor) {
+            let (ack_res, dropped_total) = {
+                let s = spool.lock().unwrap();
+                (s.ack(cursor), s.dropped_lines())
+            };
+            if let Err(e) = ack_res {
                 log::warn!("Influx 落盘游标推进失败: {e}");
             }
             let mut st = stats.write().unwrap();
             st.ok_batches += 1;
             st.ok_lines += n as u64;
             st.replayed_lines += n as u64;
+            // 增量维护待发条数(不再每批全盘扫描 → 旧实现大积压补发时 O(N^2) 读盘)。
+            st.spool_pending_lines = st.spool_pending_lines.saturating_sub(n as u64);
+            st.spool_dropped_lines = dropped_total;
             st.last_ok_at = Some(chrono::Utc::now().timestamp() as u64);
             st.last_error.clear();
             *last_fail_at = None;
@@ -622,22 +718,29 @@ fn replay_batch(
 
 /// 把内存批写到磁盘(失败时调用)。成功则清空 buf 并计数;失败则保持 buf(调用方兜底)。
 fn spill_to_spool(
-    spool: &crate::influx_spool::InfluxSpool,
+    spool: &Arc<Mutex<crate::influx_spool::InfluxSpool>>,
     stats: &Arc<RwLock<InfluxStats>>,
     buf: &mut Vec<String>,
 ) {
     if buf.is_empty() {
         return;
     }
-    match spool.append(buf) {
+    let n = buf.len() as u64;
+    let (res, dropped_total, dir_display) = {
+        let s = spool.lock().unwrap();
+        (s.append(buf), s.dropped_lines(), s.dir().display().to_string())
+    };
+    match res {
         Ok(()) => {
             let mut st = stats.write().unwrap();
-            st.spooled_lines += buf.len() as u64;
-            st.spool_dropped_lines = spool.dropped_lines();
+            st.spooled_lines += n;
+            st.spool_pending_lines = st.spool_pending_lines.saturating_add(n);
+            st.spool_dropped_lines = dropped_total;
+            drop(st);
             buf.clear();
         }
         Err(e) => {
-            log::warn!("Influx 落盘失败({}): {e}", spool.dir().display());
+            log::warn!("Influx 落盘失败({dir_display}): {e}");
         }
     }
 }
@@ -652,18 +755,24 @@ fn send_body(
     c.backend.write(agent, &c.cfg, body)
 }
 
-fn refresh_pending(spool: &crate::influx_spool::InfluxSpool, stats: &Arc<RwLock<InfluxStats>>) {
-    let (lines, _bytes) = spool.pending().unwrap_or((0, 0));
+fn refresh_pending(
+    spool: &Arc<Mutex<crate::influx_spool::InfluxSpool>>,
+    stats: &Arc<RwLock<InfluxStats>>,
+) {
+    let (lines, dropped_total) = {
+        let s = spool.lock().unwrap();
+        (s.pending().map(|(n, _)| n as u64).unwrap_or(0), s.dropped_lines())
+    };
     let mut st = stats.write().unwrap();
-    st.spool_pending_lines = lines as u64;
-    st.spool_dropped_lines = spool.dropped_lines();
+    st.spool_pending_lines = lines;
+    st.spool_dropped_lines = dropped_total;
 }
 
 fn flush_or_spool(
     agent: &ureq::Agent,
     conf: &Arc<RwLock<SinkConf>>,
     stats: &Arc<RwLock<InfluxStats>>,
-    spool: &crate::influx_spool::InfluxSpool,
+    spool: &Arc<Mutex<crate::influx_spool::InfluxSpool>>,
     buf: &mut Vec<String>,
     last_flush: &mut Instant,
     last_fail_at: &mut Option<Instant>,

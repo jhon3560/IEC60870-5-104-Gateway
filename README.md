@@ -41,19 +41,21 @@
 - **IEC 60870-5-104**：全标准 ASDU（遥信/遥测/累计量/SOE，CP24/CP56 时标，打包 SQ=1）；
   总召 / **分组召唤**（QOI 21..36）/ 电度召唤 / 对时 / 遥控（SbO 可选）；
   地址布局参数化（CA 1/2、COT 1/2、IOA 1/2/3）；**归一化值分母可配（默认 32768 标准）**；k/w 流控 + t2。
+  **标准/非标兼容**（2026-12 审计）：默认标准总召（携带 IOA=0）；不响应 STARTDT 的 RTU 可按站点参数 `startdtCompat=1` 兼容；省略 IOA 方言 `giIoa=0`；从站未 STARTDT/STOPDT 不执行业务、未知 CA 统一 COT=46N；参考实现 lib60870 双向互通。
+  桌面端工具栏新增“原始报文”（RawSendDialog）与“分组召唤”（1..16 组）调试入口。
 - **IEC 60870-5-102 标准 FT1.2**（接电表/ERTU）：FT1.2 链路（FCB 交替、ACD→1 级数据、DFC 退避、`E5`）+ 标准 102 ASDU
   （累计量 2..13、单点、`P_MP_NA_2` 产品规格、`M_TI_TA_2` 表计时间、读命令 100..123）；
   记录地址 / 读命令类型 / 链路地址宽度可配；串口或 FT1.2-over-TCP。
   （旧私有 `iec102` 方言保留兼容，**接真实电表请用 `iec102_ft12`**）
 - **Modbus**：TCP / UDP / RTU；FC 01/02/03/04/05/06/10；读分块（≤125 寄存器 / ≤2000 位）；
-  **RTU 进程级共享串口总线**（多从站共用一条 RS-485 不撕帧）；写回显校验；UDP 校验 MBAP。
-- **OPC UA**：轮询读取（分块 ≤500 节点/请求）；`setpoint` 按节点类型写入；安全策略可配（默认 None；`use_tls` → Basic256Sha256 + SignAndEncrypt）。
+  **RTU 进程级共享串口总线**（多从站共用一条 RS-485 不撕帧）；**TCP 自实现 MBAP + 2s 超时**、非标事务号/Unit ID/分片容忍、写回显/异常码/短响应严格、按区容错；UDP 校验 MBAP。
+- **OPC UA**：轮询读取（分块 ≤500 节点/请求，遇 MaxNodesPerRead 小自适应减半）；`setpoint` 按节点类型写入；Bad 状态不伪造值；安全策略可配（默认 None；`use_tls` → Basic256Sha256 + SignAndEncrypt）。
 
 ### 📤 北向输出
 - **时序库**：InfluxDB 1.x / VictoriaMetrics（单机/集群），行协议直通、热切换；
-  **失败落盘补发**（段 8MB / 总 128MB，重启续传）。
+  **失败/满队列从队首切最旧批落盘补发**（段 8MB / 总 128MB，重启续传、停用落盘）。
 - **MQTT**：`{prefix}/{station}/{point_id}` 发布 JSON，QoS 可配（默认 1）；
-  **队列满/断连落盘补发**（段 4MB / 总 64MB）。
+  **队列满/断连落盘补发**（段 4MB / 总 64MB）；PUBACK/PUBCOMP 后推进游标、严格旧→新、热改配置生效。
 - **REST + WebSocket**：50+ 路由 + 实时事件流。
 
 ### 🛰️ 高可用
@@ -84,10 +86,11 @@
 
 ## 工程化与测试
 
-- **Rust**：`cargo test --workspace --lib` → **123 + 18 + 238 全绿**；集成套件（core 23 套、master-app 6 套）
-  覆盖主从互操作、状态机、分组召唤、TLS/mTLS/重连、布局互操作、102 FT1.2 互通、运行时 e2e 等。
-- **前端**：vitest。
+- **Rust**：`cargo test --workspace` 全绿 → **564 passed / 0 failed / 7 ignored（54 个测试目标）**（2026-12-17 全盘复审计后；基线 493，新增审计回归/探针）；
+  `--lib`：core **248** + master-app **132** + sim-app **18**；协议参考互通（lib60870 双向）、怪异子站矩阵、fuzz/畸形帧、Modbus 半开超时、并发竞态探针均纳入回归。
+- **前端**：vitest **81 + 93 = 174 通过**（master-frontend 15 文件 / frontend 12 文件；`vue-tsc -b` 通过）。
 - 抓包类 TLS 用例需 root（`tls_e2e` 2 例默认 `#[ignore]`，root 下已验证通过）。
+- **2026-12-17 全盘复审计**：协议标准/非标兼容、竞态（C1–C8）、codegraph 调用图、依赖安全与前端/Tauri 已全面复核并修复；报告见 [docs/AUDIT_2026-12-17.md](docs/AUDIT_2026-12-17.md) 与 [docs/audit-2026-12-17/](docs/audit-2026-12-17/)。
 
 ```bash
 cargo test --workspace
@@ -142,7 +145,8 @@ cd master-frontend && npm ci && npm run build
 | [时序存储指南](docs/STORAGE_BACKEND_GUIDE.md) | InfluxDB 1.x / VictoriaMetrics 双后端、行协议、落盘缓冲 |
 | [安全设计](docs/security.md) | 信任边界、鉴权、TLS/mTLS、集群加密、已知缺口 |
 | [已知不足与设计取舍](docs/KNOWN_LIMITATIONS.md) | **所有"没做/刻意不做/打折扣"的地方** |
-| [2026-12 审计与修复纪要](docs/AUDIT_2026-12.md) | 本轮审计的问题编号、证据、修法与提交 |
+| [2026-12 审计与修复纪要](docs/AUDIT_2026-12.md) | 上一轮审计的问题编号、证据、修法与提交 |
+| [全盘复审计报告（2026-12-17）](docs/AUDIT_2026-12-17.md) / [子报告](docs/audit-2026-12-17/) | 协议标准/非标兼容、竞态（C1–C8）、codegraph 调用图、安全依赖、验证与残留（SCADA + iot-gateway） |
 | [部署手册](docs/DEPLOY.md) / [运维手册](docs/OPS.md) / [页面手册](docs/PAGE_MANUAL.md) | 实施与运维 |
 | [CHANGELOG](CHANGELOG.md) | 版本变更流水 |
 | [历史归档](docs/archive/README.md) | 一次性规划/评审/审计（**不再维护，不代表当前实现**） |

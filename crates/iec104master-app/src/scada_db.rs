@@ -133,7 +133,9 @@ pub struct StationParams {
     pub t3: i32,
     pub k: i32,
     pub w: i32,
-    /// 总召 IOA: 0 = 标准(无 IOA), 1 = 使用 IOA 0 的总召帧(部分厂商方言)
+    /// 总召/计数量召唤是否携带 IOA=0（2026-12 审计 IEC104-01）：
+    /// **1 = 标准帧（携带 IOA=0，默认）**；0 = 省略 IOA（仅个别非标方言，
+    /// 标准从站/lib60870 会拒绝无 IOA 的总召帧甚至断链）。
     pub gi_ioa: i32,
     pub gi_interval: i32,
     pub counter_interval: i32,
@@ -152,6 +154,11 @@ pub struct StationParams {
     /// 106=指定过去周期, 120..123=时间范围。
     #[serde(default = "default_iec102_read_type")]
     pub iec102_read_type: i32,
+    /// STARTDT 兼容（2026-12 审计）：0 = 标准（发 STARTDT ACT 后等待 CON，最长 t1；
+    /// 不回应 STARTDT 的从站会在 GI/遥控时报超时）；1 = 兼容不响应 STARTDT 的非标 RTU
+    /// （跳过 STARTDT CON 等待，仍发送 STARTDT ACT；其余流控/序号不变）。默认 0。
+    #[serde(default)]
+    pub startdt_compat: i32,
 }
 
 fn default_norm_divisor() -> i32 { 32768 }
@@ -182,7 +189,7 @@ pub struct SoeRecord {
 // 数据库
 // ---------------------------------------------------------------------------
 
-const SCHEMA_VERSION: i32 = 14;
+const SCHEMA_VERSION: i32 = 15;
 
 /// 探测表是否存在(P1-30: 迁移幂等 —— 表可能因历史崩溃残留缺失,
 /// 相关索引/重建逻辑按存在性跳过,避免 no such table 中断迁移)。
@@ -303,7 +310,8 @@ impl Database {
                     t3 INTEGER NOT NULL DEFAULT 20,
                     k INTEGER NOT NULL DEFAULT 12,
                     w INTEGER NOT NULL DEFAULT 8,
-                    gi_ioa INTEGER NOT NULL DEFAULT 0,
+                    gi_ioa INTEGER NOT NULL DEFAULT 1,
+                    startdt_compat INTEGER NOT NULL DEFAULT 0,
                     gi_interval INTEGER NOT NULL DEFAULT 0,
                     counter_interval INTEGER NOT NULL DEFAULT 0,
                     clock_sync_interval INTEGER NOT NULL DEFAULT 0,
@@ -617,6 +625,29 @@ impl Database {
                 )?;
             }
             tx.execute_batch("PRAGMA user_version = 14;")?;
+            tx.commit()?;
+        }
+        // v14 → v15（2026-12 审计 IEC104-01）：旧默认 gi_ioa=0 实际发送“无 IOA 的非标
+        // 总召帧”，标准从站（lib60870 等）会拒绝/断链；迁移为默认 1（标准 IOA=0）。
+        // 若现场确为省略 IOA 的非标方言，请在参数页把“总召 IOA”改回 0。
+        {
+            let tx = conn.transaction()?;
+            // 幂等：先补 startdt_compat 列（旧库 v14 无此列；新库建表已含）。
+            let mut have_startdt = false;
+            {
+                let mut stmt = tx.prepare("PRAGMA table_info(station_params)")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                for name in rows.flatten() {
+                    if name == "startdt_compat" { have_startdt = true; }
+                }
+            }
+            if !have_startdt {
+                tx.execute_batch(
+                    "ALTER TABLE station_params ADD COLUMN startdt_compat INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+            tx.execute_batch("UPDATE station_params SET gi_ioa = 1 WHERE gi_ioa = 0;")?;
+            tx.execute_batch("PRAGMA user_version = 15;")?;
             tx.commit()?;
         }
         Ok(())
@@ -1062,7 +1093,7 @@ impl Database {
         conn.query_row(
             "SELECT station_id, asdu_addr_len, cot_len, ioa_len, t0, t1, t2, t3, k, w, \
              gi_ioa, gi_interval, counter_interval, clock_sync_interval, norm_divisor, \
-             iec102_record, iec102_link_addr_size, iec102_read_type \
+             iec102_record, iec102_link_addr_size, iec102_read_type, startdt_compat \
              FROM station_params WHERE station_id=?1",
             params![station_id],
             |row| {
@@ -1085,6 +1116,7 @@ impl Database {
                     iec102_record: row.get(15)?,
                     iec102_link_addr_size: row.get(16)?,
                     iec102_read_type: row.get(17)?,
+                    startdt_compat: row.get(18)?,
                 })
             },
         )
@@ -1099,8 +1131,8 @@ impl Database {
         self.conn.lock()?.execute(
             "INSERT INTO station_params (station_id, asdu_addr_len, cot_len, ioa_len, t0, t1, t2, \
              t3, k, w, gi_ioa, gi_interval, counter_interval, clock_sync_interval, norm_divisor, \
-             iec102_record, iec102_link_addr_size, iec102_read_type) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18) \
+             iec102_record, iec102_link_addr_size, iec102_read_type, startdt_compat) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19) \
              ON CONFLICT(station_id) DO UPDATE SET \
              asdu_addr_len=excluded.asdu_addr_len, cot_len=excluded.cot_len, ioa_len=excluded.ioa_len, \
              t0=excluded.t0, t1=excluded.t1, t2=excluded.t2, t3=excluded.t3, \
@@ -1108,11 +1140,12 @@ impl Database {
              gi_interval=excluded.gi_interval, counter_interval=excluded.counter_interval, \
              clock_sync_interval=excluded.clock_sync_interval, norm_divisor=excluded.norm_divisor, \
              iec102_record=excluded.iec102_record, iec102_link_addr_size=excluded.iec102_link_addr_size, \
-             iec102_read_type=excluded.iec102_read_type",
+             iec102_read_type=excluded.iec102_read_type, startdt_compat=excluded.startdt_compat",
             params![
                 p.station_id, p.asdu_addr_len, p.cot_len, p.ioa_len, p.t0, p.t1, p.t2, p.t3,
                 p.k, p.w, p.gi_ioa, p.gi_interval, p.counter_interval, p.clock_sync_interval,
                 p.norm_divisor, p.iec102_record, p.iec102_link_addr_size, p.iec102_read_type,
+                p.startdt_compat,
             ],
         )?;
         Ok(())
@@ -1442,7 +1475,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 14, "重跑迁移后 user_version 应为 14(当前 SCHEMA_VERSION)");
+        assert_eq!(ver, 15, "重跑迁移后 user_version 应为 15(当前 SCHEMA_VERSION)");
         // category 列仍可正常写入/查询。
         let g = db.create_group("g", None).unwrap();
         let s = db.create_station(g.id, "RTU001", "a").unwrap();
@@ -1492,7 +1525,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 14, "重跑迁移后 user_version 应为 14(当前 SCHEMA_VERSION)");
+        assert_eq!(ver, 15, "重跑迁移后 user_version 应为 15(当前 SCHEMA_VERSION)");
         // points 恢复且原 3 个测点数据仍在。
         let pts = db.list_points(&s.station_id).unwrap();
         assert_eq!(pts.len(), 3, "points_new 数据应恢复到 points");
@@ -1519,7 +1552,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 14, "重跑迁移后 user_version 应为 14");
+        assert_eq!(ver, 15, "重跑迁移后 user_version 应为 15");
         // protocol 列可读写,默认 'iec104'。
         let g = db.create_group("g", None).unwrap();
         let s = db.create_station(g.id, "RTU001", "a").unwrap();
@@ -1551,7 +1584,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 14, "重跑迁移后 user_version 应为 14");
+        assert_eq!(ver, 15, "重跑迁移后 user_version 应为 15");
         let g = db.create_group("g", None).unwrap();
         let s = db.create_station(g.id, "RTU001", "a").unwrap();
         let mut p = sample_point(&s.station_id, 1);
@@ -1586,7 +1619,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 14, "重跑迁移后 user_version 应为 14");
+        assert_eq!(ver, 15, "重跑迁移后 user_version 应为 15");
         let g = db.create_group("g", None).unwrap();
         let s = db.create_station(g.id, "RTU001", "a").unwrap();
         let mut l = sample_link(&s.station_id, "L1");
@@ -1656,10 +1689,27 @@ pub struct ConfigDump {
 }
 
 impl Database {
-    /// 配置版本号(集群同步用): 单调递增,时间戳毫秒 + 随机后缀避免同毫秒冲突。
+    /// 配置版本号(集群同步用): 严格单调递增（2026-12 并发审计 C2）。
+    /// 旧实现仅按 毫秒*1000+随机尾数，同一毫秒并发 bump 会倒序；现在在
+    /// 同一连接锁内读当前值并保证 `rev > cur`，跨节点时钟偏斜也不会倒退。
     pub fn bump_config_revision(&self) -> Result<i64> {
-        let rev = chrono::Utc::now().timestamp_millis() * 1000 + rand::random::<u16>() as i64 % 1000;
-        self.set_setting("config_rev", &rev.to_string())?;
+        let conn = self.conn.lock()?;
+        let cur: i64 = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key='config_rev'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let mut rev = chrono::Utc::now().timestamp_millis() * 1000 + rand::random::<u16>() as i64 % 1000;
+        if rev <= cur { rev = cur.saturating_add(1); }
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('config_rev', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![rev.to_string()],
+        )?;
         Ok(rev)
     }
 
@@ -1701,8 +1751,34 @@ impl Database {
     }
 
     /// 全量导入配置(整体替换配置表,单事务;SOE/集群设置不动)。
+    /// 用于人工导入/恢复等显式覆盖场景；集群同步请用 `import_config_if_newer`。
     pub fn import_config(&self, dump: &ConfigDump) -> Result<()> {
         let mut conn = self.conn.lock()?;
+        Self::import_config_with_conn(&mut conn, dump)
+    }
+
+    /// 仅当 `dump.revision > 当前 config_rev` 时导入（2026-12 并发审计 C2）。
+    /// 比较与写入在同一 `conn` 锁 + 同一事务内完成：慢拉取返回的旧配置不会
+    /// 再覆盖期间已同步的新配置。返回 true=已导入；false=对端配置过期，忽略。
+    pub fn import_config_if_newer(&self, dump: &ConfigDump) -> Result<bool> {
+        let mut conn = self.conn.lock()?;
+        let cur: i64 = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key='config_rev'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if dump.revision <= cur {
+            return Ok(false);
+        }
+        Self::import_config_with_conn(&mut conn, dump)?;
+        Ok(true)
+    }
+
+    fn import_config_with_conn(conn: &mut rusqlite::Connection, dump: &ConfigDump) -> Result<()> {
         let tx = conn.transaction()?;
         tx.execute_batch(
             "DELETE FROM points; DELETE FROM links; DELETE FROM station_params; \
@@ -1723,11 +1799,13 @@ impl Database {
         }
         for p in &dump.params {
             tx.execute(
-                "INSERT INTO station_params (station_id, asdu_addr_len, cot_len, ioa_len, t0, t1, t2, t3, k, w, gi_ioa, gi_interval, counter_interval, clock_sync_interval) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                "INSERT INTO station_params (station_id, asdu_addr_len, cot_len, ioa_len, t0, t1, t2, t3, k, w, gi_ioa, gi_interval, counter_interval, clock_sync_interval, norm_divisor, iec102_record, iec102_link_addr_size, iec102_read_type, startdt_compat) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
                 params![
                     p.station_id, p.asdu_addr_len, p.cot_len, p.ioa_len, p.t0, p.t1, p.t2, p.t3,
                     p.k, p.w, p.gi_ioa, p.gi_interval, p.counter_interval, p.clock_sync_interval,
+                    p.norm_divisor, p.iec102_record, p.iec102_link_addr_size, p.iec102_read_type,
+                    p.startdt_compat,
                 ],
             )?;
         }
@@ -1771,5 +1849,97 @@ impl Database {
         )?;
         tx.commit()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod audit_c2_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn config_revision_is_strictly_monotonic_under_concurrency() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let db = db.clone();
+            handles.push(std::thread::spawn(move || {
+                (0..20).map(|_| db.bump_config_revision().unwrap()).collect::<Vec<i64>>()
+            }));
+        }
+        let mut all: Vec<i64> = handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        assert_eq!(all.len(), 160);
+        let max = *all.iter().max().unwrap();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 160, "并发 bump 不得产生重复 revision");
+        assert_eq!(db.config_revision(), max, "最终 revision 应为最大值（不得回退）");
+    }
+
+    #[test]
+    fn import_config_if_newer_ignores_stale_dump_atomically() {
+        let db = Database::open_in_memory().unwrap();
+        // 先写入 rev=100 的基线配置
+        let mut base = db.export_config().unwrap();
+        base.revision = 100;
+        db.import_config(&base).unwrap();
+        assert_eq!(db.config_revision(), 100);
+
+        // 慢拉取返回的旧 dump(rev=50) 必须被忽略，不得覆盖当前配置
+        let mut stale = db.export_config().unwrap();
+        stale.revision = 50;
+        let group = Group { id: 99, name: "STALE".into(), parent_id: None, sort_order: 0 };
+        stale.groups.push(group);
+        assert!(!db.import_config_if_newer(&stale).unwrap());
+        assert_eq!(db.config_revision(), 100);
+        assert!(db.list_groups().unwrap().iter().all(|g| g.name != "STALE"));
+
+        // 更新的 dump(rev=200) 生效
+        let mut newer = db.export_config().unwrap();
+        newer.revision = 200;
+        newer.groups.push(Group { id: 100, name: "NEW".into(), parent_id: None, sort_order: 1 });
+        assert!(db.import_config_if_newer(&newer).unwrap());
+        assert_eq!(db.config_revision(), 200);
+        assert!(db.list_groups().unwrap().iter().any(|g| g.name == "NEW"));
+
+        // 相同 revision 不重复导入
+        assert!(!db.import_config_if_newer(&newer).unwrap());
+    }
+    #[test]
+    fn gi_ioa_defaults_to_standard_and_v14_migrates_to_standard() {
+        // 新库默认：标准总召帧携带 IOA=0（IEC104-01）
+        let db = Database::open_in_memory().unwrap();
+        let g = db.create_group("G", None).unwrap();
+        let s = db.create_station(g.id, "S1", "S1").unwrap();
+        let p0 = db.get_params(&s.station_id).unwrap();
+        assert_eq!(p0.gi_ioa, 1, "new station default must be standard GI (IOA=0)");
+        assert_eq!(p0.startdt_compat, 0, "STARTDT compat defaults to standard (0)");
+
+        // 旧库 v14：无 startdt_compat 列且默认 gi_ioa=0（非标帧）→ 迁移后补列、gi_ioa=1
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE station_params DROP COLUMN startdt_compat; \
+                 UPDATE station_params SET gi_ioa = 0; PRAGMA user_version = 14;",
+            )
+            .unwrap();
+        db.migrate().unwrap();
+        let p1 = db.get_params(&s.station_id).unwrap();
+        assert_eq!(p1.gi_ioa, 1, "v14 default 0 must migrate to standard 1");
+        assert_eq!(p1.startdt_compat, 0, "migrated v14 DB gets startdt_compat=0 (standard)");
+
+        // STARTDT compat 可配置并往返
+        let mut p2 = p1.clone();
+        p2.startdt_compat = 1;
+        db.upsert_params(&p2).unwrap();
+        assert_eq!(db.get_params(&s.station_id).unwrap().startdt_compat, 1);
+        let ver: i32 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 15, "migration should land on SCHEMA_VERSION 15");
     }
 }

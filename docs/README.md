@@ -15,8 +15,8 @@
 | [security.md](security.md) | **安全设计**：信任边界、鉴权/限速、TLS/mTLS、OPC UA 安全策略、集群加密、**已知缺口** | 安全、架构 |
 | [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md) | **已知不足与设计取舍**（一份清单看完所有"没做/刻意不做/打了折扣"的地方） | 全部 |
 | [AUDIT_2026-12.md](AUDIT_2026-12.md) | **2026-12 审计与修复纪要**：问题编号、证据、修法、残留项 | 开发、验收 |
-| [IOT_EDGE_PLAN.md](IOT_EDGE_PLAN.md) | **4G 网关端云交付计划**：单站试点 → 内部运维 → 内部推广 → 对外交付；首站接法、资源约束和验收单 | 产品、实施、研发 |
-| [IOT_CLOUD_PLAN.md](IOT_CLOUD_PLAN.md) | **公司网关管理服务设计**：账号分配、实时状态与故障判断、设备上报、后续受限维护 | 产品、研发、值班 |
+| [AUDIT_2026-12-17.md](AUDIT_2026-12-17.md) | **2026-12 全盘复审计与修复（SCADA + iot-gateway）**：协议标准/非标兼容、竞态、codegraph、安全依赖、验证与残留（跨仓整合结论） | 研发、验收 |
+| [audit-2026-12-17/](audit-2026-12-17/) | 复审计四份详细子报告：IEC104、IEC102/Modbus/OPC UA/北向、并发/竞态、静态+codegraph | 研发、验收 |
 | [DEPLOY.md](DEPLOY.md) | **部署手册**：单机 / 高可用、时序库三选一、systemd、升级 | 实施、交付 |
 | [OPS.md](OPS.md) | **运维手册**：服务管理、巡检、日志解读、备份恢复、HA 运维、故障排查 | 运维、值班 |
 | [PAGE_MANUAL.md](PAGE_MANUAL.md) | **控制台页面手册**（逐页截图 + 说明） | 用户 |

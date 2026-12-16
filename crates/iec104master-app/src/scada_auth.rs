@@ -74,6 +74,12 @@ pub struct AuthManager {
     /// 同一 IP 的总失败次数(跨用户名): 防止换着用户名刷 argon2 烧 CPU
     /// (每个用户名 5 次/分 的限制拦不住"每个用户名试 5 次就换下一个")。
     fails_by_ip: RwLock<HashMap<String, (u32, Instant)>>,
+    /// 登录/改密的 Argon2 并发闸门（2026-12 并发审计 C1）：同步 Argon2 必须放到
+    /// spawn_blocking，且限制并发数，避免登录洪峰饿死 tokio worker。
+    login_gate: Arc<tokio::sync::Semaphore>,
+    /// `using_default_password` 的校验结果缓存（key=密码哈希）：Argon2 校验昂贵，
+    /// 旧实现每次 /auth/me、登录成功都跑一遍；哈希变化后自动失效。
+    default_pwd_cache: RwLock<HashMap<String, bool>>,
 }
 
 /// 单 (ip, username) 60 秒内最多失败次数。
@@ -82,6 +88,13 @@ const MAX_FAILS_PER_KEY: u32 = 5;
 const MAX_FAILS_PER_IP: u32 = 30;
 const FAIL_WINDOW: Duration = Duration::from_secs(60);
 
+/// Argon2 并发闸门容量：低配网关 2，多核 4；超出直接快速失败（429/提示稍后）。
+fn login_gate_permits() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2)
+}
+
 impl AuthManager {
     pub fn new(db: Arc<Database>) -> Arc<Self> {
         let am = Arc::new(Self {
@@ -89,6 +102,8 @@ impl AuthManager {
             sessions: RwLock::new(HashMap::new()),
             fails: RwLock::new(HashMap::new()),
             fails_by_ip: RwLock::new(HashMap::new()),
+            login_gate: Arc::new(tokio::sync::Semaphore::new(login_gate_permits())),
+            default_pwd_cache: RwLock::new(HashMap::new()),
         });
         am.ensure_default_user();
         am
@@ -158,41 +173,87 @@ impl AuthManager {
         }
     }
 
-    /// 校验用户名密码;成功返回 session_id。
-    /// 失败限速: 单 (ip, username) 5 次/60 秒;单 IP 30 次/60 秒(跨用户名)。
-    pub fn login(&self, ip: &str, username: &str, password: &str) -> Result<String, String> {
-        // 限速检查
-        {
-            let fails = self.fails.read().unwrap();
-            let key = (ip.to_string(), username.to_string());
-            if let Some((n, last)) = fails.get(&key) {
-                if *n >= MAX_FAILS_PER_KEY && last.elapsed() < FAIL_WINDOW {
-                    return Err(format!(
-                        "登录失败次数过多,请 {} 秒后再试",
-                        (FAIL_WINDOW.as_secs() - last.elapsed().as_secs()).max(1)
-                    ));
-                }
+    /// C1 修复（2026-12 并发审计）：在锁内完成“检查 + 预占一次失败额度”，
+    /// 消除 check-then-act 竞态（并发请求不再全部先通过检查再跑 Argon2）。
+    /// 成功登录后由 `clear_success` 回滚本次预占；失败计数已由本函数记账。
+    fn reserve_attempt(&self, ip: &str, username: &str) -> Result<(), String> {
+        let now = Instant::now();
+        let key = (ip.to_string(), username.to_string());
+        // 锁序固定 fails -> fails_by_ip（与 note_failure/clear_success 一致）。
+        let mut fails = self.fails.write().unwrap();
+        if let Some((n, last)) = fails.get(&key) {
+            if *n >= MAX_FAILS_PER_KEY && last.elapsed() < FAIL_WINDOW {
+                return Err(format!(
+                    "登录失败次数过多,请 {} 秒后再试",
+                    (FAIL_WINDOW.as_secs() - last.elapsed().as_secs()).max(1)
+                ));
             }
-            if let Some((n, last)) = self.fails_by_ip.read().unwrap().get(ip) {
-                if *n >= MAX_FAILS_PER_IP && last.elapsed() < FAIL_WINDOW {
-                    return Err(format!(
-                        "该来源登录失败过于频繁,请 {} 秒后再试",
-                        (FAIL_WINDOW.as_secs() - last.elapsed().as_secs()).max(1)
-                    ));
+        }
+        let mut by_ip = self.fails_by_ip.write().unwrap();
+        if let Some((n, last)) = by_ip.get(ip) {
+            if *n >= MAX_FAILS_PER_IP && last.elapsed() < FAIL_WINDOW {
+                return Err(format!(
+                    "该来源登录失败过于频繁,请 {} 秒后再试",
+                    (FAIL_WINDOW.as_secs() - last.elapsed().as_secs()).max(1)
+                ));
+            }
+        }
+        // 预占：窗口过期则从 1 重新计数；否则 +1。
+        {
+            let e = fails.entry(key).or_insert((0, now));
+            if e.1.elapsed() >= FAIL_WINDOW { *e = (0, now); }
+            e.0 = e.0.saturating_add(1);
+            e.1 = now;
+            if fails.len() > MAX_FAIL_ENTRIES {
+                if let Some(oldest) = fails.iter().min_by_key(|(_, (_, last))| *last).map(|(k, _)| k.clone()) {
+                    fails.remove(&oldest);
                 }
             }
         }
-        let hash: Option<String> = self
-            .db
-            .conn
-            .lock()
-            .map_err(|e| e.to_string())?
-            .query_row(
-                "SELECT password_hash FROM users WHERE username=?1",
-                rusqlite::params![username],
-                |r| r.get(0),
-            )
-            .ok();
+        {
+            let e = by_ip.entry(ip.to_string()).or_insert((0, now));
+            if e.1.elapsed() >= FAIL_WINDOW { *e = (0, now); }
+            e.0 = e.0.saturating_add(1);
+            e.1 = now;
+            if by_ip.len() > MAX_FAIL_ENTRIES {
+                if let Some(oldest) = by_ip.iter().min_by_key(|(_, (_, last))| *last).map(|(k, _)| k.clone()) {
+                    by_ip.remove(&oldest);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 登录成功：清除该 (ip, username) 的失败记录，并回滚本次在 IP 计数上的预占
+    /// （保留同 IP 其它并发失败计数，避免成功一次就清空攻击者的失败账）。
+    fn clear_success(&self, ip: &str, username: &str) {
+        self.fails.write().unwrap().remove(&(ip.to_string(), username.to_string()));
+        let mut by_ip = self.fails_by_ip.write().unwrap();
+        if let Some(e) = by_ip.get_mut(ip) {
+            e.0 = e.0.saturating_sub(1);
+            if e.0 == 0 { by_ip.remove(ip); }
+        }
+    }
+
+    /// 校验用户名密码;成功返回 session_id。
+    /// 失败限速: 单 (ip, username) 5 次/60 秒;单 IP 30 次/60 秒(跨用户名)。
+    pub fn login(&self, ip: &str, username: &str, password: &str) -> Result<String, String> {
+        // 限速检查与预占在同一临界区完成（C1）。
+        self.reserve_attempt(ip, username)?;
+        let hash: Option<String> = match self.db.conn.lock() {
+            Ok(conn) => conn
+                .query_row(
+                    "SELECT password_hash FROM users WHERE username=?1",
+                    rusqlite::params![username],
+                    |r| r.get(0),
+                )
+                .ok(),
+            Err(e) => {
+                // 内部错误不是凭据失败：回滚预占，避免把合法用户误锁。
+                self.clear_success(ip, username);
+                return Err(e.to_string());
+            }
+        };
         let ok = match hash.as_deref() {
             Some(h) => verify_password(password, h),
             None => {
@@ -202,11 +263,10 @@ impl AuthManager {
             }
         };
         if !ok {
-            self.note_failure(ip, username);
+            // reserve_attempt 已记账；不再重复 note_failure。
             return Err("用户名或密码错误".into());
         }
-        self.fails.write().unwrap().remove(&(ip.to_string(), username.to_string()));
-        self.fails_by_ip.write().unwrap().remove(ip);
+        self.clear_success(ip, username);
 
         // 签发会话(票据即 session_id,可作 Bearer 用于桌面壳跨源访问)。
         let default_pwd = self.using_default_password(username);
@@ -284,6 +344,8 @@ impl AuthManager {
     }
 
     /// 当前是否仍在使用默认密码。
+    /// 2026-12 审计：Argon2 校验按密码哈希缓存，避免每次 /auth/me、登录成功都跑一遍
+    /// 昂贵的 Argon2（哈希变更后自然失效）。
     pub fn using_default_password(&self, username: &str) -> bool {
         let hash: Option<String> = self
             .db
@@ -298,7 +360,68 @@ impl AuthManager {
                 )
                 .ok()
             });
-        hash.map(|h| verify_password(DEFAULT_PASSWORD, &h)).unwrap_or(false)
+        let Some(hash) = hash else { return false };
+        if let Some(v) = self.default_pwd_cache.read().unwrap().get(&hash) {
+            return *v;
+        }
+        let v = verify_password(DEFAULT_PASSWORD, &hash);
+        let mut cache = self.default_pwd_cache.write().unwrap();
+        if cache.len() >= 64 { cache.clear(); }
+        cache.insert(hash, v);
+        v
+    }
+
+    /// C1 修复：登录的异步入口。Argon2 放到 spawn_blocking（不阻塞 tokio worker），
+    /// 并用信号量限制并发；闸门满时快速返回“稍后再试”。
+    pub async fn login_async(
+        self: &Arc<Self>,
+        ip: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<String, String> {
+        let permit = match self.login_gate.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => return Err("登录请求过多,请稍后再试".into()),
+        };
+        let this = self.clone();
+        let ip = ip.to_string();
+        let username = username.to_string();
+        let password = password.to_string();
+        match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            this.login(&ip, &username, &password)
+        })
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => Err(format!("登录处理失败: {e}")),
+        }
+    }
+
+    /// C1 修复：改密的异步入口（同样把 Argon2 移出 tokio worker 并限并发）。
+    pub async fn change_password_async(
+        self: &Arc<Self>,
+        username: &str,
+        old: &str,
+        new: &str,
+    ) -> Result<(), String> {
+        let permit = match self.login_gate.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => return Err("登录请求过多,请稍后再试".into()),
+        };
+        let this = self.clone();
+        let username = username.to_string();
+        let old = old.to_string();
+        let new = new.to_string();
+        match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            this.change_password(&username, &old, &new)
+        })
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => Err(format!("改密处理失败: {e}")),
+        }
     }
 
     /// 会话总数(状态展示用)。
@@ -364,6 +487,40 @@ mod tests {
             unknown.as_millis() >= known.as_millis() / 2 && unknown.as_millis() >= 1,
             "未知用户路径耗时应与已知用户同量级(known={known:?}, unknown={unknown:?})"
         );
+    }
+
+    /// C1 回归：并发错误密码尝试只能有 5 次真正进入 Argon2 校验，其余必须在预占阶段被拒。
+    #[test]
+    fn login_rate_limit_concurrent_reservations() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let am = AuthManager::new(db);
+        let barrier = Arc::new(std::sync::Barrier::new(10));
+        let mut handles = Vec::new();
+        for _ in 0..10 {
+            let am = am.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                am.login("10.0.0.9", "admin", "bad").unwrap_err()
+            }));
+        }
+        let errs: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let processed = errs.iter().filter(|e| e.as_str() == "用户名或密码错误").count();
+        let limited = errs.iter().filter(|e| e.contains("次数过多")).count();
+        assert_eq!(processed, 5, "exactly 5 concurrent guesses may reach Argon2; errs={errs:?}");
+        assert_eq!(limited, 5, "remaining guesses must be rate-limited before Argon2; errs={errs:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn login_async_and_change_password_async_smoke() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let am = AuthManager::new(db);
+        // async entry still uses rate limiter + returns session
+        let sid = am.login_async("127.0.0.1", "admin", "hxzn@8888").await.unwrap();
+        assert!(am.validate_session(&sid).is_some());
+        am.change_password_async("admin", "hxzn@8888", "newpass1").await.unwrap();
+        assert!(am.login_async("127.0.0.1", "admin", "hxzn@8888").await.is_err());
+        assert!(am.login_async("127.0.0.1", "admin", "newpass1").await.is_ok());
     }
 
     #[test]

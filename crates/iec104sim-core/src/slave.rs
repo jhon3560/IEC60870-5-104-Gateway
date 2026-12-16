@@ -954,6 +954,15 @@ async fn process_control_command(
         return out;
     }
 
+    // 停止激活(COT=8):未知 CA 仍应回 COT=46+ P/N,不能假成功。
+    if cause == 8 && !stations.read().await.contains_key(&ca) {
+        if ops.answer_commands {
+            out.reply_cots.push(46 | 0x40);
+        }
+        out.log_entries.push(command_rejected_log(&cmd, ca, "unknown_ca", cause));
+        return out;
+    }
+
     // 停止激活(COT=8):撤销未决 select,仅回停止确认,不执行、不写值、不突发。
     if cause == 8 {
         select_state.remove(&sel_key);
@@ -1481,17 +1490,22 @@ impl SlaveServer {
                     SocketAddr,
                     SharedSeq,
                     SharedQueue,
+                    Arc<std::sync::atomic::AtomicBool>,
                     HashMap<(u16, u32, AsduTypeId), String>,
                 )> = {
                     let conns = cyclic_connections.write().await;
                     conns
                         .iter()
                         .filter(|(_addr, c)| c.started.load(std::sync::atomic::Ordering::SeqCst))
-                        .map(|(addr, c)| (*addr, c.seq.clone(), c.queue.clone(), c.last_sent.clone()))
+                        .map(|(addr, c)| (*addr, c.seq.clone(), c.queue.clone(), c.started.clone(), c.last_sent.clone()))
                         .collect()
                 };
-                for (_addr, seq, queue, mut last_sent) in conn_targets {
+                for (_addr, seq, queue, conn_started, mut last_sent) in conn_targets {
+                    if cyclic_flag.load(std::sync::atomic::Ordering::SeqCst) { break; }
                     for (ca, point, value_str, derive_tb) in &snap {
+                        // stop() 置位后立即退出, 不等剩余点位逐个 wait_window(每个最多 1s;
+                        // 80 点非 ACK 对端旧实现会让 stop 等 ~68s, 见 C8)。
+                        if cyclic_flag.load(std::sync::atomic::Ordering::SeqCst) { break; }
                         let sent_key = (*ca, point.ioa, point.asdu_type);
                         if let Some(last) = last_sent.get(&sent_key) {
                             if last == value_str {
@@ -1500,8 +1514,14 @@ impl SlaveServer {
                         }
                         // H7: 周期上送同样受 k 窗口流控(锁外等待)。
                         wait_window(&seq, cyclic_k).await;
+                        if cyclic_flag.load(std::sync::atomic::Ordering::SeqCst) { break; }
                         // 序号分配与入队在同一临界区(否则与其他发送者乱序)。
                         let e = enqueue_i_frames(&seq, &queue, |s| {
+                            // STOPDT 可能在快照之后发生: 在队列/序号临界区内再确认
+                            // 激活态,避免周期帧排在 STOPDT CON 之后上送。
+                            if !conn_started.load(std::sync::atomic::Ordering::SeqCst) {
+                                return Vec::new();
+                            }
                             let mut bytes =
                                 encode_point_frame_ex(point, 3, &cyclic_layout, *ca, s, None);
                             if *derive_tb {
@@ -1540,6 +1560,17 @@ impl SlaveServer {
                                 format!("客户端连接: {}{}", peer_str, if is_tls { " (TLS)" } else { "" }),
                             ));
                         }
+                        // C7（2026-12 并发审计）：TLS 握手与连接初始化移入独立任务，accept 循环
+                        // 立即继续；单个只建 TCP 不发 ClientHello 的慢/恶意客户端不再阻塞其余握手。
+                        // 先 shadow 克隆循环外变量，避免 async move 把外层原变量移走（后续 accept 还需使用）。
+                        let stations = stations.clone();
+                        let log_collector = log_collector.clone();
+                        let shutdown_flag = shutdown_flag.clone();
+                        let tls_acceptor = tls_acceptor.clone();
+                        let connections = connections.clone();
+                        let remote_ops = remote_ops.clone();
+                        let protocol_timing = protocol_timing.clone();
+                        tokio::spawn(async move {
                         let stations = stations.clone();
                         let lc = log_collector.clone();
                         let flag = shutdown_flag.clone();
@@ -1594,7 +1625,7 @@ impl SlaveServer {
                                             format!("TLS 握手失败: {} - {}", peer_str, e),
                                         ));
                                     }
-                                    continue;
+                                    return;
                                 }
                                 Err(_) => {
                                     if let Some(ref lc) = log_collector {
@@ -1604,15 +1635,17 @@ impl SlaveServer {
                                             format!("TLS 握手超时(10s): {}", peer_str),
                                         ));
                                     }
-                                    continue;
+                                    return;
                                 }
                             }
                         } else {
                             match handshake.await {
                                 Ok(s) => s,
-                                Err(_) => continue,
+                                Err(_) => return,
                             }
                         };
+                        // C7：握手期间服务器可能已停止；停止后不再注册/起任务。
+                        if flag.load(std::sync::atomic::Ordering::SeqCst) { return; }
                         // 明文 / TLS 统一:拆成读半 + 写半,走同一套读循环与写任务。
                         let (rh, wh) = tokio::io::split(stream);
 
@@ -1700,6 +1733,7 @@ impl SlaveServer {
                                 // The peer disconnected between spawn and registration.
                                 reader_handle.abort();
                             }
+                        });
                     }
                     Err(_) => { tokio::time::sleep(std::time::Duration::from_millis(50)).await; }
                 }
@@ -1738,6 +1772,10 @@ impl SlaveServer {
         {
             let mut connections = self.connections.write().await;
             for conn in connections.values_mut() {
+                // 先撤激活态: 读任务被 abort 时其 interrogation_tasks 只是被 drop(detach),
+                // 在途 GI/CI 任务靠 started=false 在下一个 await/入队临界区自行退出,
+                // 不再向旧队列空转(旧实现会持续到 4MB 队列上限/全部点扫完)。
+                conn.started.store(false, std::sync::atomic::Ordering::SeqCst);
                 if let Some(handle) = conn.reader_handle.take() {
                     handle.abort();
                 }
@@ -1839,26 +1877,53 @@ async fn maybe_send_t2_ack(seq: &SharedSeq, queue: &SharedQueue, t2_secs: u32) {
 }
 
 /// 从重组缓冲提取完整 APDU 帧(0x68 起始,长度按字节1);丢弃垃圾字节。
-/// 明文与 TLS 两条收包路径共用,修复 TLS 路径"一读多帧丢帧/一帧跨读失步"。
+/// 与主站共用 `frame::extract_apdu_frames`(含非法短长度字段的重同步保护)。
 fn extract_frames(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    while buf.len() >= 2 {
-        // O(n²) 修复: 垃圾前缀一次性 drain(高速垃圾流 CPU DoS)。
-        if buf[0] != 0x68 {
-            if let Some(idx) = buf.iter().position(|b| *b == 0x68) {
-                buf.drain(..idx);
-                continue;
-            }
-            buf.clear();
-            break;
+    crate::frame::extract_apdu_frames(buf)
+}
+
+/// C_IC_NA_1(100)/C_CI_NA_1(101) 的单字节限定词(QOI/QCC)解析结果。
+enum QualifierParse {
+    Ok(u8),
+    /// 携带 IOA 但 IOA != 0(标准要求系统命令 IOA=0;lib60870 回 COT=47N)。
+    BadIoa,
+    /// 对象区长度不足以容纳 QOI/QCC。
+    Malformed,
+}
+
+/// 解析 C_IC_NA_1(100)/C_CI_NA_1(101) 的限定词,同时兼容两种线格式:
+/// - 标准 / lib60870: 对象区 = IOA(0) + QOI/QCC(要求 IOA==0);
+/// - 部分厂商非标方言: 省略 IOA,对象区只有 QOI/QCC。
+///
+/// 旧实现写死 QOI/QCC 偏移 = 8+cot_len+ca_len+ioa_len(假定必有 IOA):
+/// - 收到省略 IOA 的帧时 data.get(偏移) 越界,GI 被 unwrap_or(20) 当成站召唤
+///   (分组 QOI 21..36 会上送全站数据;未知 QOI 也被当 QOI=20 接受);
+/// - CI 越界成 QCC=0(RQT=0)→ 错误否定确认。
+/// 这里按 ASDU 对象区实际长度判定是否带 IOA。
+fn parse_qualifier(data: &[u8], layout: &AsduLayout) -> QualifierParse {
+    let header_end = 8 + layout.cot_len as usize + layout.ca_len as usize;
+    let ioa_len = layout.ioa_len as usize;
+    let payload = data.len().saturating_sub(header_end);
+    let (qual_off, has_ioa) = if payload == 1 {
+        // 非标方言: 省略 IOA,仅 1 字节限定词。
+        (header_end, false)
+    } else if payload >= ioa_len + 1 {
+        // 标准: IOA + 限定词(允许尾随字节,不采信)。
+        (header_end + ioa_len, true)
+    } else {
+        return QualifierParse::Malformed;
+    };
+    if has_ioa {
+        match layout.read_ioa(data, header_end) {
+            Some((0, _)) => {}
+            Some(_) => return QualifierParse::BadIoa,
+            None => return QualifierParse::Malformed,
         }
-        let frame_len = buf[1] as usize + 2;
-        if buf.len() < frame_len {
-            break;
-        }
-        out.push(buf.drain(..frame_len).collect());
     }
-    out
+    match data.get(qual_off) {
+        Some(q) => QualifierParse::Ok(*q),
+        None => QualifierParse::Malformed,
+    }
 }
 
 async fn handle_client_read_loop(
@@ -2029,29 +2094,65 @@ async fn handle_client_read_loop(
                 let ca = layout.read_ca(&data[..n], 8 + layout.cot_len as usize).unwrap_or(0);
 
                 let ops_snapshot = remote_ops.read().await.clone();
+                // —— 数据传输态门控(STARTDT 前 / STOPDT 后) ——
+                // IEC 60870-5-104 §5.3: 只有 STARTDT 激活期间才允许交换 I 帧。未激活时
+                // 收到的 I 帧已由 observe_recv_iframe 推进接收序号;这里只补 S 帧确认并
+                // 丢弃 ASDU —— 不执行遥控/对时/GI,也不回任何 I 帧。旧实现会执行命令、
+                // 回 ACT_CON,并在 GI 时只回 ACT_CON(无数据/无 ACT_TERM)导致主站挂起。
+                if !started.load(std::sync::atomic::Ordering::SeqCst) {
+                    let sframe = {
+                        let mut s = seq.lock().await;
+                        let rsn_now = s.rsn;
+                        s.unacked_recv = 0;
+                        s.last_s_ack_at = tokio::time::Instant::now();
+                        [0x68u8, 0x04, 0x01, 0x00,
+                         (rsn_now & 0xFF) as u8, ((rsn_now >> 8) & 0xFF) as u8]
+                    };
+                    bounded_extend(&queue, &sframe).await;
+                    if let Some(ref lc) = log_collector {
+                        lc.try_add(LogEntry::with_raw_bytes(
+                            Direction::Rx, FrameLabel::IFrame(format!("Type{}", asdu_type)),
+                            format!("数据传输未激活(STARTDT 前/STOPDT 后): 丢弃 I 帧 type={} CA={} COT={}, 仅回 S 确认", asdu_type, ca, cause),
+                            data.clone(),
+                        ));
+                    }
+                    continue;
+                }
                 match asdu_type {
                     100 => {
-                            // 去激活确认(COT=9)是管理层回复,须先于 answer_general_interrogation 抑制:
-                            // 即使运营方关闭数据上送,停止激活仍需确认,否则主站 t1 超时。
-                            if cause == 8 {
-                                // 停止激活(COT=8):仅回停止确认(COT=9),不上送数据、不发激活终止。
-                                // 取消该 CA 在途的 GI 扫描任务(若有),使其在下一个 await 点终止,
-                                // 不再继续上送 COT=20 数据帧或 COT=10 激活终止帧。
-                                // 取消该 CA 下所有在途召唤(站召唤 + 各分组召唤)。
-                                interrogation_tasks.retain(|(task_ca, _), h| {
-                                    if *task_ca == ca { h.abort(); false } else { true }
-                                });
-                                enqueue_i_frames(&seq, &queue, |s| {
-                                    build_response_frame(&data[..n], ops_snapshot.cancel_ack_cot.as_u8(), s)
-                                }).await;
-                                if let Some(ref lc) = log_collector {
-                                    lc.try_add(LogEntry::new(
-                                        Direction::Tx,
-                                        FrameLabel::GeneralInterrogation,
-                                        format!("GI 停止确认 CA={}", ca),
-                                    ));
-                                }
-                            } else if !ops_snapshot.answer_general_interrogation {
+                        // 未知公共地址: 回 COT=46 + P/N,不得回 ACT_CON/不得执行/上送
+                        // (IEC 60870-5-101 §7.2.2.2;lib60870 从站对未知 CA 回 46N)。
+                        if !stations.read().await.contains_key(&ca) {
+                            enqueue_i_frames(&seq, &queue, |s| {
+                                build_response_frame(&data[..n], 46 | 0x40, s)
+                            }).await;
+                            if let Some(ref lc) = log_collector {
+                                lc.try_add(LogEntry::new(
+                                    Direction::Tx, FrameLabel::GeneralInterrogation,
+                                    format!("GI 未知公共地址 CA={} → 否定确认(COT=46|P/N)", ca),
+                                ));
+                            }
+                        // 去激活确认(COT=9)是管理层回复,须先于 answer_general_interrogation 抑制:
+                        // 即使运营方关闭数据上送,停止激活仍需确认,否则主站 t1 超时。
+                        } else if cause == 8 {
+                            // 停止激活(COT=8):仅回停止确认(COT=9),不上送数据、不发激活终止。
+                            // 取消该 CA 在途的 GI 扫描任务(若有),使其在下一个 await 点终止,
+                            // 不再继续上送 COT=20 数据帧或 COT=10 激活终止帧。
+                            // 取消该 CA 下所有在途召唤(站召唤 + 各分组召唤)。
+                            interrogation_tasks.retain(|(task_ca, _), h| {
+                                if *task_ca == ca { h.abort(); false } else { true }
+                            });
+                            enqueue_i_frames(&seq, &queue, |s| {
+                                build_response_frame(&data[..n], ops_snapshot.cancel_ack_cot.as_u8(), s)
+                            }).await;
+                            if let Some(ref lc) = log_collector {
+                                lc.try_add(LogEntry::new(
+                                    Direction::Tx,
+                                    FrameLabel::GeneralInterrogation,
+                                    format!("GI 停止确认 CA={}", ca),
+                                ));
+                            }
+                        } else if !ops_snapshot.answer_general_interrogation {
                             if let Some(ref lc) = log_collector {
                                 lc.try_add(LogEntry::new(
                                     Direction::Tx, FrameLabel::GeneralInterrogation,
@@ -2061,9 +2162,34 @@ async fn handle_client_read_loop(
                         } else {
                             // QOI 解析(IEC 60870-5-101 §7.2.6.1):20 = 站召唤(全站),
                             // 21..=36 = 第 1..=16 组(只上送 group 等于该组号的点, 数据 COT = QOI)。
-                            // 其余 QOI 不认识 → 否定确认(COT=7 | P/N)。
-                            let qoi_off = 8 + layout.cot_len as usize + layout.ca_len as usize + layout.ioa_len as usize;
-                            let qoi = data.get(qoi_off).copied().unwrap_or(20);
+                            // 对象区兼容: 标准 IOA=0 + QOI;非标方言省略 IOA(仅 QOI)。
+                            let qoi = match parse_qualifier(&data[..n], &layout) {
+                                QualifierParse::Ok(q) => q,
+                                QualifierParse::BadIoa => {
+                                    enqueue_i_frames(&seq, &queue, |s| {
+                                        build_response_frame(&data[..n], 47 | 0x40, s)
+                                    }).await;
+                                    if let Some(ref lc) = log_collector {
+                                        lc.try_add(LogEntry::new(
+                                            Direction::Tx, FrameLabel::GeneralInterrogation,
+                                            format!("GI IOA 非 0 → 否定确认(COT=47|P/N) CA={}", ca),
+                                        ));
+                                    }
+                                    continue;
+                                }
+                                QualifierParse::Malformed => {
+                                    enqueue_i_frames(&seq, &queue, |s| {
+                                        build_response_frame(&data[..n], 7 | 0x40, s)
+                                    }).await;
+                                    if let Some(ref lc) = log_collector {
+                                        lc.try_add(LogEntry::new(
+                                            Direction::Tx, FrameLabel::GeneralInterrogation,
+                                            format!("GI 缺少 QOI(帧长 {} 不足) → 否定确认(COT=7|P/N) CA={}", data.len(), ca),
+                                        ));
+                                    }
+                                    continue;
+                                }
+                            };
                             let gi_group: Option<u8> = if (21..=36).contains(&qoi) { Some(qoi - 20) } else { None };
                             if qoi != 20 && gi_group.is_none() {
                                 enqueue_i_frames(&seq, &queue, |s| {
@@ -2076,20 +2202,9 @@ async fn handle_client_read_loop(
                                     ));
                                 }
                             } else {
-                            // ACT_CON 立即入队，避免主站 t1 超时。
-                            enqueue_i_frames(&seq, &queue, |s| {
-                                build_response_frame(&data[..n], 7, s)
-                            }).await;
-                            if let Some(ref lc) = log_collector {
-                                lc.try_add(LogEntry::new(
-                                    Direction::Tx, FrameLabel::GeneralInterrogation,
-                                    match gi_group {
-                                        Some(g) => format!("GI 组召唤激活确认 CA={} (第 {} 组)", ca, g),
-                                        None => format!("GI 激活确认 CA={}", ca),
-                                    },
-                                ));
-                            }
-                            // 拷贝点位快照，释放 stations 读锁后再去独立 task 发送。
+                            // 先取点位快照,再回 ACT_CON: 若站点在检查后/处理中被并发移除,
+                            // 不能出现 "只有 ACT_CON、没有数据也没有 ACT_TERM" 的半截 GI。
+                            // 快照为 None(站点刚被移除)→ 按未知 CA 回 46|P/N。
                             let points_snapshot: Option<Vec<DataPoint>> = {
                                 let stations_read = stations.read().await;
                                 stations_read.get(&ca).map(|station| {
@@ -2108,7 +2223,32 @@ async fn handle_client_read_loop(
                                         .cloned().collect()
                                 })
                             };
-                            if let Some(points_snapshot) = points_snapshot {
+                            let Some(points_snapshot) = points_snapshot else {
+                                enqueue_i_frames(&seq, &queue, |s| {
+                                    build_response_frame(&data[..n], 46 | 0x40, s)
+                                }).await;
+                                if let Some(ref lc) = log_collector {
+                                    lc.try_add(LogEntry::new(
+                                        Direction::Tx, FrameLabel::GeneralInterrogation,
+                                        format!("GI 站点在处理中被移除 CA={} → 否定确认(COT=46|P/N)", ca),
+                                    ));
+                                }
+                                continue;
+                            };
+                            // ACT_CON 立即入队，避免主站 t1 超时。
+                            enqueue_i_frames(&seq, &queue, |s| {
+                                build_response_frame(&data[..n], 7, s)
+                            }).await;
+                            if let Some(ref lc) = log_collector {
+                                lc.try_add(LogEntry::new(
+                                    Direction::Tx, FrameLabel::GeneralInterrogation,
+                                    match gi_group {
+                                        Some(g) => format!("GI 组召唤激活确认 CA={} (第 {} 组)", ca, g),
+                                        None => format!("GI 激活确认 CA={}", ca),
+                                    },
+                                ));
+                            }
+                            {
                                 let k = protocol_timing.read().await.k;
                                 let queue_clone = Arc::clone(&queue);
                                 let seq_clone = Arc::clone(&seq);
@@ -2136,23 +2276,34 @@ async fn handle_client_read_loop(
                         }
                     }
                     101 => {
-                            if cause == 8 {
-                                // 停止激活(COT=8):仅回停止确认(COT=9),不上送累计量、不发激活终止。
-                                // 去激活确认先于 answer_counter_interrogation 抑制;取消在途扫描任务(若有)。
-                                if let Some(h) = interrogation_tasks.remove(&(ca, 37)) {
-                                    h.abort();
-                                }
-                                enqueue_i_frames(&seq, &queue, |s| {
-                                    build_response_frame(&data[..n], ops_snapshot.cancel_ack_cot.as_u8(), s)
-                                }).await;
-                                if let Some(ref lc) = log_collector {
-                                    lc.try_add(LogEntry::new(
-                                        Direction::Tx,
-                                        FrameLabel::CounterInterrogation,
-                                        format!("累计量召唤 停止确认 CA={}", ca),
-                                    ));
-                                }
-                            } else if !ops_snapshot.answer_counter_interrogation {
+                        // 未知公共地址: 回 COT=46 + P/N(旧实现回 ACT_CON 正确认)。
+                        if !stations.read().await.contains_key(&ca) {
+                            enqueue_i_frames(&seq, &queue, |s| {
+                                build_response_frame(&data[..n], 46 | 0x40, s)
+                            }).await;
+                            if let Some(ref lc) = log_collector {
+                                lc.try_add(LogEntry::new(
+                                    Direction::Tx, FrameLabel::CounterInterrogation,
+                                    format!("累计量召唤 未知公共地址 CA={} → 否定确认(COT=46|P/N)", ca),
+                                ));
+                            }
+                        } else if cause == 8 {
+                            // 停止激活(COT=8):仅回停止确认(COT=9),不上送累计量、不发激活终止。
+                            // 去激活确认先于 answer_counter_interrogation 抑制;取消在途扫描任务(若有)。
+                            if let Some(h) = interrogation_tasks.remove(&(ca, 37)) {
+                                h.abort();
+                            }
+                            enqueue_i_frames(&seq, &queue, |s| {
+                                build_response_frame(&data[..n], ops_snapshot.cancel_ack_cot.as_u8(), s)
+                            }).await;
+                            if let Some(ref lc) = log_collector {
+                                lc.try_add(LogEntry::new(
+                                    Direction::Tx,
+                                    FrameLabel::CounterInterrogation,
+                                    format!("累计量召唤 停止确认 CA={}", ca),
+                                ));
+                            }
+                        } else if !ops_snapshot.answer_counter_interrogation {
                             if let Some(ref lc) = log_collector {
                                 lc.try_add(LogEntry::new(
                                     Direction::Tx, FrameLabel::CounterInterrogation,
@@ -2160,12 +2311,36 @@ async fn handle_client_read_loop(
                                 ));
                             }
                         } else {
-                            // 解析 QCC:bit0-5=RQT(1-4 组召唤,5 通用),bit6-7=FRZ
+                            // QCC 解析:bit0-5=RQT(1-4 组召唤,5 通用),bit6-7=FRZ
                             // (0=读 / 1=冻结不复位 / 2=冻结并复位 / 3=复位)。
-                            // IEC 60870-5-101:仅 FRZ=0 上送数值;冻结/复位只回确认,
-                            // 冻结值由后续 FRZ=0 读命令上送。
-                            let qcc_off = 8 + layout.cot_len as usize + layout.ca_len as usize + layout.ioa_len as usize;
-                            let qcc = data.get(qcc_off).copied().unwrap_or(0);
+                            // 对象区兼容: 标准 IOA=0 + QCC;非标方言省略 IOA(仅 QCC)。
+                            let qcc = match parse_qualifier(&data[..n], &layout) {
+                                QualifierParse::Ok(q) => q,
+                                QualifierParse::BadIoa => {
+                                    enqueue_i_frames(&seq, &queue, |s| {
+                                        build_response_frame(&data[..n], 47 | 0x40, s)
+                                    }).await;
+                                    if let Some(ref lc) = log_collector {
+                                        lc.try_add(LogEntry::new(
+                                            Direction::Tx, FrameLabel::CounterInterrogation,
+                                            format!("累计量召唤 IOA 非 0 → 否定确认(COT=47|P/N) CA={}", ca),
+                                        ));
+                                    }
+                                    continue;
+                                }
+                                QualifierParse::Malformed => {
+                                    enqueue_i_frames(&seq, &queue, |s| {
+                                        build_response_frame(&data[..n], 7 | 0x40, s)
+                                    }).await;
+                                    if let Some(ref lc) = log_collector {
+                                        lc.try_add(LogEntry::new(
+                                            Direction::Tx, FrameLabel::CounterInterrogation,
+                                            format!("累计量召唤缺少 QCC(帧长 {} 不足) → 否定确认(COT=7|P/N) CA={}", data.len(), ca),
+                                        ));
+                                    }
+                                    continue;
+                                }
+                            };
                             let rqt = qcc & 0x3F;
                             let frz = (qcc >> 6) & 0x03;
                             if rqt != 5 {
@@ -2184,9 +2359,11 @@ async fn handle_client_read_loop(
                                 // FRZ=0 上送冻结值(无冻结快照则当前值)。
                                 let mut transmit = frz == 0;
                                 let mut action = "读";
+                                let mut station_present = false;
                                 {
                                     let mut stations_w = stations.write().await;
                                     if let Some(station) = stations_w.get_mut(&ca) {
+                                        station_present = true;
                                         match frz {
                                             0 => {}
                                             1 => {
@@ -2226,6 +2403,18 @@ async fn handle_client_read_loop(
                                         transmit = false;
                                     }
                                 }
+                                if !station_present {
+                                    enqueue_i_frames(&seq, &queue, |s| {
+                                        build_response_frame(&data[..n], 46 | 0x40, s)
+                                    }).await;
+                                    if let Some(ref lc) = log_collector {
+                                        lc.try_add(LogEntry::new(
+                                            Direction::Tx, FrameLabel::CounterInterrogation,
+                                            format!("累计量召唤 站点在处理中被移除 CA={} → 否定确认(COT=46|P/N)", ca),
+                                        ));
+                                    }
+                                    continue;
+                                }
                                 enqueue_i_frames(&seq, &queue, |s| {
                                     build_response_frame(&data[..n], 7, s)
                                 }).await;
@@ -2255,7 +2444,10 @@ async fn handle_client_read_loop(
                                                 .collect()
                                         })
                                     };
-                                    if let Some(points_snapshot) = points_snapshot {
+                                    // 站点若恰在 ACT_CON 之后被移除,按空扫描处理(仍发 ACT_TERM),
+                                    // 不留下 "有 ACT_CON 无 ACT_TERM" 的半截召唤。
+                                    let points_snapshot = points_snapshot.unwrap_or_default();
+                                    {
                                         let k = protocol_timing.read().await.k;
                                         let queue_clone = Arc::clone(&queue);
                                         let seq_clone = Arc::clone(&seq);
@@ -2283,15 +2475,49 @@ async fn handle_client_read_loop(
                         }
                     }
                     103 => {
-                            // 时钟同步(C_CS_NA_1)规约为单次激活型命令(IEC 60870-5-101 §7.2.6.4),
-                            // 无 COT=8 去激活语义,禁止回 COT=9。仅 COT=6(激活)合法,回 COT=7(激活确认);
-                            // 非激活 COT(含 COT=8)属协议错误,按 lib60870 拒收路径回
-                            // COT=45(UNKNOWN_COT)+negative-confirm(bit6),不执行对时。
+                        // 时钟同步(C_CS_NA_1)规约为单次激活型命令(IEC 60870-5-101 §7.2.6.4),
+                        // 无 COT=8 去激活语义,禁止回 COT=9。仅 COT=6(激活)合法,回 COT=7(激活确认);
+                        // 非激活 COT(含 COT=8)属协议错误,按 lib60870 拒收路径回
+                        // COT=45(UNKNOWN_COT)+negative-confirm(bit6),不执行对时。
+                        // 未知 CA 回 46N;IOA 必须为 0(lib60870 校验并回 47N)。
+                        if !stations.read().await.contains_key(&ca) {
+                            enqueue_i_frames(&seq, &queue, |s| {
+                                build_response_frame(&data[..n], 46 | 0x40, s)
+                            }).await;
+                            if let Some(ref lc) = log_collector {
+                                lc.try_add(LogEntry::new(
+                                    Direction::Tx, FrameLabel::ClockSync,
+                                    format!("时钟同步 未知公共地址 CA={} → 否定确认(COT=46|P/N)", ca),
+                                ));
+                            }
+                        } else {
                             // 长度守卫:103 帧 = APCI(6) + ASDU 头 + IOA + CP56Time2a(7)。
                             // 短于该长度视为畸形,按未知类型拒收回 COT=44(UNKNOWN_TYPE)+negative。
                             // 必须按布局计算(COT/CA/IOA 长度可配置),不能写死 22。
                             let cs_min_len = layout.min_frame_len() + layout.ioa_len as usize + 7;
-                            if data.len() >= cs_min_len {
+                            let header_end = 8 + layout.cot_len as usize + layout.ca_len as usize;
+                            if data.len() < cs_min_len {
+                                // 畸形短帧:回 unknown-type 拒收(COT=44 + negative),不执行对时。
+                                enqueue_i_frames(&seq, &queue, |s| {
+                                    build_response_frame(&data[..n], 44 | 0x40, s)
+                                }).await;
+                                if let Some(ref lc) = log_collector {
+                                    lc.try_add(LogEntry::new(
+                                        Direction::Tx, FrameLabel::ClockSync,
+                                        format!("时钟同步 拒收(帧长 {}<{}) CA={}", data.len(), cs_min_len, ca),
+                                    ));
+                                }
+                            } else if !matches!(layout.read_ioa(&data[..n], header_end), Some((0, _))) {
+                                enqueue_i_frames(&seq, &queue, |s| {
+                                    build_response_frame(&data[..n], 47 | 0x40, s)
+                                }).await;
+                                if let Some(ref lc) = log_collector {
+                                    lc.try_add(LogEntry::new(
+                                        Direction::Tx, FrameLabel::ClockSync,
+                                        format!("时钟同步 IOA 非 0 → 否定确认(COT=47|P/N) CA={}", ca),
+                                    ));
+                                }
+                            } else {
                                 let cot_in = cause & 0x3F;
                                 let is_activation = cot_in == 6;
                                 let ack_cot = if is_activation { 7u8 } else { 45 | 0x40 };
@@ -2312,18 +2538,51 @@ async fn handle_client_read_loop(
                                         },
                                     ));
                                 }
-                            } else {
-                                // 畸形短帧:回 unknown-type 拒收(COT=44 + negative),不执行对时。
-                                enqueue_i_frames(&seq, &queue, |s| {
-                                    build_response_frame(&data[..n], 44 | 0x40, s)
-                                }).await;
-                        if let Some(ref lc) = log_collector {
-                            lc.try_add(LogEntry::new(
-                                Direction::Tx, FrameLabel::ClockSync,
-                                format!("时钟同步 拒收(帧长 {}<{}) CA={}", data.len(), cs_min_len, ca),
-                            ));
-                                }
                             }
+                        }
+                    }
+                    107 => {
+                        // C_TS_TA_1(带 CP56Time2a 的测试命令,IEC 60870-5-101 §7.3.2.9):
+                        // 标准对象 = IOA(0) + TSC(2) + CP56Time2a(7),COT=6 → COT=7 肯定确认。
+                        // lib60870/c104 客户端会发此帧(lib60870 从站回 7P);旧实现落入未知
+                        // 类型分支回 44N,参考客户端 test() 失败。未知 CA→46N,IOA!=0→47N,
+                        // 非激活 COT→45N,短帧→44N。
+                        if !stations.read().await.contains_key(&ca) {
+                            enqueue_i_frames(&seq, &queue, |s| {
+                                build_response_frame(&data[..n], 46 | 0x40, s)
+                            }).await;
+                            if let Some(ref lc) = log_collector {
+                                lc.try_add(LogEntry::new(
+                                    Direction::Tx, FrameLabel::IFrame("C_TS_TA_1".into()),
+                                    format!("测试命令 C_TS_TA_1 未知公共地址 CA={} → 否定确认(COT=46|P/N)", ca),
+                                ));
+                            }
+                        } else {
+                            let cs_min_len = layout.min_frame_len() + layout.ioa_len as usize + 9;
+                            let header_end = 8 + layout.cot_len as usize + layout.ca_len as usize;
+                            let ack_cot = if data.len() < cs_min_len {
+                                44 | 0x40
+                            } else if !matches!(layout.read_ioa(&data[..n], header_end), Some((0, _))) {
+                                47 | 0x40
+                            } else if cause != 6 {
+                                45 | 0x40
+                            } else {
+                                7
+                            };
+                            enqueue_i_frames(&seq, &queue, |s| {
+                                build_response_frame(&data[..n], ack_cot, s)
+                            }).await;
+                            if let Some(ref lc) = log_collector {
+                                lc.try_add(LogEntry::new(
+                                    Direction::Tx, FrameLabel::IFrame("C_TS_TA_1".into()),
+                                    if ack_cot == 7 {
+                                        format!("测试命令 C_TS_TA_1 确认 CA={}", ca)
+                                    } else {
+                                        format!("测试命令 C_TS_TA_1 拒收(COT=0x{:02X}) CA={}", ack_cot, ca)
+                                    },
+                                ));
+                            }
+                        }
                     }
                     45..=51 | 58..=64 => {
                         match parse_control_command(asdu_type, &data[..n], layout) {
@@ -2693,9 +2952,16 @@ async fn encode_segment_and_enqueue(
             wait_window(seq, k).await;
             // 序号分配 + 入队同一临界区(多发送者下防止 N(S) 乱序)。
             let e = enqueue_i_frames(seq, queue, |s| {
+                if !started.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Vec::new();
+                }
                 encode_points_grouped(&refs, cot, layout, ca, s, timestamped)
                     .unwrap_or_default()
             }).await;
+            if !started.load(std::sync::atomic::Ordering::SeqCst) {
+                // STOPDT 与入队竞争: 激活态已撤销, 本批未入队, 立即结束扫描。
+                return frames_emitted;
+            }
             if e.produced {
                 frames_emitted += 1;
                 i += chunk_size;
@@ -2708,11 +2974,17 @@ async fn encode_segment_and_enqueue(
             // chunk_size < 2 仍未成功，或单点无法 grouped 表达，逐点回退。
             wait_window(seq, k).await;
             enqueue_i_frames(seq, queue, |s| {
+                if !started.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Vec::new();
+                }
                 encode_point_frame_ex(
                     &seg[i], cot, layout, ca, s,
                     if timestamped { Some(true) } else { Some(false) },
                 )
             }).await;
+            if !started.load(std::sync::atomic::Ordering::SeqCst) {
+                return frames_emitted;
+            }
             frames_emitted += 1;
             i += 1;
         }
@@ -2743,6 +3015,8 @@ async fn run_interrogation(
     ca_label: u16,
     started: Arc<std::sync::atomic::AtomicBool>,
 ) {
+    // 激活态已被撤销(任务 spawn 后立刻 STOPDT / 连接停止): 什么都不发。
+    if !started.load(std::sync::atomic::Ordering::SeqCst) { return; }
     // 按 (asdu_type 数值, ioa) 排序。同类型连续段可被 encode_points_grouped 合并为
     // 一个 VSQ.SQ=1 ASDU；不同 type 之间的边界天然断开。
     points.sort_by_key(|p| (p.asdu_type as u8, p.ioa));
@@ -2792,6 +3066,7 @@ async fn run_interrogation(
     // ACT_TERM：复用收到的 ACT 帧模板，仅改 N(S)/N(R)/COT。
     wait_window(&seq, k).await;
     enqueue_i_frames(&seq, &queue, |s| {
+        if !started.load(std::sync::atomic::Ordering::SeqCst) { return Vec::new(); }
         build_response_frame(&act_term_frame_template, 10, s)
     }).await;
     if let Some(lc) = log_collector {
@@ -2983,7 +3258,7 @@ async fn do_queue_spontaneous(
         SocketAddr,
         SharedSeq,
         SharedQueue,
-        bool,
+        Arc<std::sync::atomic::AtomicBool>,
         HashMap<(u16, u32, AsduTypeId), String>,
     )> = {
         let conns = connections.read().await;
@@ -2994,7 +3269,7 @@ async fn do_queue_spontaneous(
                     *addr,
                     c.seq.clone(),
                     c.queue.clone(),
-                    c.started.load(std::sync::atomic::Ordering::SeqCst),
+                    c.started.clone(),
                     c.last_sent.clone(),
                 )
             })
@@ -3002,12 +3277,16 @@ async fn do_queue_spontaneous(
     };
 
     let mut total_sent = 0usize;
-    for (addr, seq, queue, started, mut last_sent) in targets {
-        if !started { continue; }
+    for (addr, seq, queue, conn_started, mut last_sent) in targets {
+        if !conn_started.load(std::sync::atomic::Ordering::SeqCst) { continue; }
         // H7: 突发上送同样受 k 窗口流控(此前仅 GI/CI 路径有)。
         wait_window(&seq, k).await;
         // 序号分配 + 整批入队在同一临界区(否则与其他发送者乱序)。
+        // 候选 last_sent 更新先暂存,只有整批真正入队(e.queued)才回写 —— 队列溢出
+        // 回滚序号时若已把新值记入 last_sent,周期任务会误以为已上送而永久跳过该变化。
+        let mut pending_last: Vec<((u16, u32, AsduTypeId), String)> = Vec::new();
         let e = enqueue_i_frames(&seq, &queue, |s| {
+            if !conn_started.load(std::sync::atomic::Ordering::SeqCst) { return Vec::new(); }
             let mut batch: Vec<u8> = Vec::new();
             if ops.auto_packing {
                 for seg_idx in &packed_segments {
@@ -3024,7 +3303,7 @@ async fn do_queue_spontaneous(
                             batch.extend(frame);
                             for &i in seg_idx {
                                 let p = &snap[i].0;
-                                last_sent.insert((ca_u16, p.ioa, p.asdu_type), p.value.display());
+                                pending_last.push(((ca_u16, p.ioa, p.asdu_type), p.value.display()));
                             }
                             continue;
                         }
@@ -3035,7 +3314,7 @@ async fn do_queue_spontaneous(
                         if derive {
                             batch.extend(encode_point_frame_ex(p, 3, &layout, ca_u16, s, Some(true)));
                         }
-                        last_sent.insert((ca_u16, p.ioa, p.asdu_type), p.value.display());
+                        pending_last.push(((ca_u16, p.ioa, p.asdu_type), p.value.display()));
                     }
                 }
             } else {
@@ -3044,16 +3323,20 @@ async fn do_queue_spontaneous(
                     if *derive {
                         batch.extend(encode_point_frame_ex(p, 3, &layout, ca_u16, s, Some(true)));
                     }
-                    last_sent.insert((ca_u16, p.ioa, p.asdu_type), p.value.display());
+                    pending_last.push(((ca_u16, p.ioa, p.asdu_type), p.value.display()));
                 }
             }
             batch
         }).await;
-        if e.queued { total_sent += 1; }
-        // 3) 逐键回写 last_sent(不整体覆盖,避免覆盖并发路径写入)。
-        let mut conns = connections.write().await;
-        if let Some(c) = conns.get_mut(&addr) {
-            for (kk, vv) in last_sent { c.last_sent.insert(kk, vv); }
+        if e.queued {
+            total_sent += 1;
+            // 整批入队成功才回写 last_sent(未入队/STOPDT 取消时丢弃候选值,下个周期重试)。
+            for (kk, vv) in pending_last { last_sent.insert(kk, vv); }
+            // 3) 逐键回写 last_sent(不整体覆盖,避免覆盖并发路径写入)。
+            let mut conns = connections.write().await;
+            if let Some(c) = conns.get_mut(&addr) {
+                for (kk, vv) in last_sent { c.last_sent.insert(kk, vv); }
+            }
         }
     }
     if total_sent > 0 {
@@ -4079,4 +4362,86 @@ mod tests {
             assert!(station.data_points.get(100 + i, AsduTypeId::MMeNc1).is_some());
         }
     }
+
+
+    // ---- 2026-12 审计: 序号回绕 / N(R) 采纳 / 限定词解析 单元回归 ----
+
+    fn audit_iframe(ns: u16, nr: u16) -> Vec<u8> {
+        let mut f = vec![0x68u8, 0x0e];
+        f.extend_from_slice(&(ns << 1).to_le_bytes());
+        f.extend_from_slice(&(nr << 1).to_le_bytes());
+        f.extend_from_slice(&[1, 1, 20, 0, 1, 0, 1, 0, 0, 1]);
+        f
+    }
+
+    #[test]
+    fn audit_seq_lt_shifted_wraps_and_half_range() {
+        assert!(seq_lt_shifted(0, 2));
+        assert!(seq_lt_shifted(32766, 0), "32766 < 0 after 15-bit wrap");
+        assert!(!seq_lt_shifted(0, 32766));
+        assert!(!seq_lt_shifted(4, 4), "equal is not less");
+        assert!(!seq_lt_shifted(0, 0x4000), "half-range is ambiguous -> not less");
+        assert!(seq_lt_shifted(0, 0x3FFE), "just below half-range is before");
+    }
+
+    #[test]
+    fn audit_observe_recv_iframe_wrap_dup_gap() {
+        let mut s = SeqState::default();
+        assert!(observe_recv_iframe(&mut s, &audit_iframe(0, 0)));
+        assert!(observe_recv_iframe(&mut s, &audit_iframe(1, 0)));
+        assert_eq!(s.rsn, 4);
+        // 重复 N(S)=1: 拒绝、V(R) 不回退
+        assert!(!observe_recv_iframe(&mut s, &audit_iframe(1, 0)));
+        assert_eq!(s.rsn, 4);
+        // 前向跳号 N(S)=5: 容忍接受并记账(兼容丢帧从站)
+        assert!(observe_recv_iframe(&mut s, &audit_iframe(5, 0)));
+        assert_eq!(s.rsn, 12);
+        // 回绕: 32766, 32767, 0, 1 连续接受
+        s.rsn = 32766 << 1;
+        for ns in [32766u16, 32767, 0, 1] {
+            assert!(observe_recv_iframe(&mut s, &audit_iframe(ns, 0)), "ns={ns} should be accepted across wrap");
+        }
+        assert_eq!(s.rsn, 4, "V(R) wraps 32767 -> 0, next expected N(S)=2");
+    }
+
+    #[test]
+    fn audit_observe_peer_nr_forward_only_and_wrap() {
+        let mut s = SeqState::default();
+        s.ssn = 20; // 已发 N(S) 0..9
+        observe_peer_nr(&mut s, 10);
+        assert_eq!(s.ack_ssn, 10);
+        observe_peer_nr(&mut s, 4); // 旧 N(R) 回退: 忽略
+        assert_eq!(s.ack_ssn, 10);
+        observe_peer_nr(&mut s, 22); // 超前 N(R): 忽略
+        assert_eq!(s.ack_ssn, 10);
+        // 回绕: ssn=4(即 N(S)=2), ack_ssn=32764, 收到 N(R)=2 → 前进
+        s.ssn = 4;
+        s.ack_ssn = 32764;
+        observe_peer_nr(&mut s, 2);
+        assert_eq!(s.ack_ssn, 2);
+    }
+
+    #[test]
+    fn audit_parse_qualifier_standard_legacy_and_errors() {
+        let l = AsduLayout::default();
+        // 标准 2/2/3: APCI(6)+type+vsq+cot+oa+ca(2)+IOA(3)+QOI
+        let std_gi = [0x68u8, 0x0e, 0, 0, 0, 0, 100, 1, 6, 0, 1, 0, 0, 0, 0, 20];
+        assert!(matches!(parse_qualifier(&std_gi, &l), QualifierParse::Ok(20)));
+        // 非标省略 IOA: 总长 13
+        let legacy_gi = [0x68u8, 0x0b, 0, 0, 0, 0, 100, 1, 6, 0, 1, 0, 21];
+        assert!(matches!(parse_qualifier(&legacy_gi, &l), QualifierParse::Ok(21)));
+        // 带 IOA 但非 0 → BadIoa
+        let bad_ioa = [0x68u8, 0x0e, 0, 0, 0, 0, 100, 1, 6, 0, 1, 0, 5, 0, 0, 20];
+        assert!(matches!(parse_qualifier(&bad_ioa, &l), QualifierParse::BadIoa));
+        // payload=2(既非 1 也非 ioa_len+1) → Malformed
+        let malformed = [0x68u8, 0x0d, 0, 0, 0, 0, 100, 1, 6, 0, 1, 0, 0, 0];
+        assert!(matches!(parse_qualifier(&malformed, &l), QualifierParse::Malformed));
+        // 1/1/2 布局: header_end=10
+        let l2 = AsduLayout { ca_len: 1, cot_len: 1, ioa_len: 2, ..Default::default() };
+        let std_112 = [0x68u8, 0x09, 0, 0, 0, 0, 101, 1, 6, 1, 0, 0, 5]; // type101 ca=1 ioa=0 qcc=5
+        assert!(matches!(parse_qualifier(&std_112, &l2), QualifierParse::Ok(5)));
+        let legacy_112 = [0x68u8, 0x07, 0, 0, 0, 0, 101, 1, 6, 1, 5]; // 无 IOA, ca=1, qcc=5
+        assert!(matches!(parse_qualifier(&legacy_112, &l2), QualifierParse::Ok(5)));
+    }
+
 }

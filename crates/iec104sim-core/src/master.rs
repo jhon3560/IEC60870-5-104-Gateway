@@ -18,6 +18,9 @@ fn active_lc(lc: &Option<Arc<LogCollector>>) -> Option<&Arc<LogCollector>> {
 /// A control command response received from the slave.
 #[derive(Debug, Clone)]
 pub struct ControlResponse {
+    /// 响应帧的公共地址(ASDU 地址)。必须参与匹配:同一 TCP 连接可扇出多个 CA,
+    /// 同 IOA+同命令类型的确认若只看 IOA/类型/COT 会跨 CA 互相顶包(2026-12 M4 残余)。
+    pub ca: u16,
     pub ioa: u32,
     pub asdu_type: u8,
     pub cot: u8,
@@ -264,10 +267,19 @@ pub struct MasterConfig {
     /// ASDU 地址域布局(公共地址/传送原因/信息体地址长度)。
     #[serde(default)]
     pub layout: crate::layout::AsduLayout,
-    /// 总召/电度召唤帧是否携带 IOA=0。true = 携带(部分厂商方言),
-    /// false = 标准帧(无 IOA)。默认 true 保持历史线格式兼容。
+    /// 总召/电度召唤帧是否携带 IOA=0。
+    /// **标准 = true**: IEC 60870-5-101/104 的 C_IC_NA_1/C_CI_NA_1 信息对象由
+    /// IOA(必须为 0) + QOI/QCC 组成;lib60870 编码/解析均要求 sizeOfIOA+1 字节。
+    /// false = 兼容省略 IOA 的非标方言(部分老 RTU)。
+    /// 注意:对 lib60870 等标准从站发 false 帧会被判为损坏 ASDU 并断开连接。
     #[serde(default = "default_gi_with_ioa")]
     pub gi_with_ioa: bool,
+    /// 是否要求对端先回 STARTDT CON 才允许发送 I 帧(标准行为,默认 true)。
+    /// 部分老 RTU/网关忽略 STARTDT ACT 或直接开始数据/应答 I 帧;此时默认配置下
+    /// GI/遥控/对时会在 t1 后报 "STARTDT CON 在 t1 内未收到"(自发数据仍可收)。
+    /// 设为 false 可跳过该等待(仍会发送 STARTDT ACT),其余流控/序号语义不变。
+    #[serde(default = "default_require_startdt_con")]
+    pub require_startdt_con: bool,
 }
 
 fn default_t0() -> u32 { 30 }
@@ -280,6 +292,7 @@ fn default_qoi_value() -> u8 { 20 }
 fn default_qcc_value() -> u8 { 5 }
 fn default_broadcast_address() -> u16 { 0xFFFF }
 fn default_gi_with_ioa() -> bool { true }
+fn default_require_startdt_con() -> bool { true }
 
 impl Default for MasterConfig {
     fn default() -> Self {
@@ -302,6 +315,7 @@ impl Default for MasterConfig {
             broadcast_address: default_broadcast_address(),
             layout: crate::layout::AsduLayout::default(),
             gi_with_ioa: default_gi_with_ioa(),
+            require_startdt_con: default_require_startdt_con(),
         }
     }
 }
@@ -677,15 +691,31 @@ impl MasterConnection {
         // 不再参与运行时语义(此前显式设 t0=30 会被旧字段意外覆盖)。
         let timeout = std::time::Duration::from_secs(self.config.t0.max(1) as u64);
 
-        let tcp_stream = TcpStream::connect_timeout(
-            &addr.parse().map_err(|e| MasterError::ConnectionError(format!("Invalid address: {}", e)))?,
-            timeout,
-        ).map_err(|e| {
-            self.state_tx.send_replace(MasterState::Error);
-            MasterError::ConnectionError(format!("Failed to connect to {}: {}", addr, e))
-        })?;
-
-        tcp_stream.set_nodelay(true).ok();
+        // 2026-12 并发审计 C4：TCP 建连改用 tokio 异步 + timeout，不再在 async 任务里
+        // 阻塞 std::net::TcpStream::connect_timeout（不可达 RTU 曾占死 tokio worker）。
+        let sockaddr = addr
+            .parse::<std::net::SocketAddr>()
+            .map_err(|e| MasterError::ConnectionError(format!("Invalid address: {}", e)))?;
+        let tokio_stream = match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(sockaddr)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                self.state_tx.send_replace(MasterState::Error);
+                return Err(MasterError::ConnectionError(format!("Failed to connect to {}: {}", addr, e)));
+            }
+            Err(_) => {
+                self.state_tx.send_replace(MasterState::Error);
+                return Err(MasterError::ConnectionError(format!(
+                    "Failed to connect to {}: 连接超时({}s)",
+                    addr, timeout.as_secs()
+                )));
+            }
+        };
+        tokio_stream.set_nodelay(true).ok();
+        // 转回 std stream 以复用现有明文接收线程 / native-tls 阻塞流；恢复阻塞模式并设置读超时。
+        let tcp_stream = tokio_stream
+            .into_std()
+            .map_err(|e| MasterError::ConnectionError(format!("Failed to convert socket: {}", e)))?;
+        tcp_stream.set_nonblocking(false).ok();
         // The TLS handshake below is blocking, multi-round I/O. A 100 ms read
         // timeout would bound *every* handshake round, so a single-connection
         // RTU that answers the reconnect a hair late (still releasing its old
@@ -714,7 +744,14 @@ impl MasterConnection {
                 ));
             }
 
-            let tls_stream = self.create_tls_stream(tcp_stream)?;
+            // C4：native-tls 握手是阻塞多轮 I/O；放到 spawn_blocking，避免冻结 tokio worker。
+            let tls_cfg = self.config.tls.clone();
+            let host = self.config.target_address.clone();
+            let tls_stream = tokio::task::spawn_blocking(move || {
+                Self::create_tls_stream(&tls_cfg, &host, tcp_stream)
+            })
+            .await
+            .map_err(|e| MasterError::TlsError(format!("TLS 握手任务失败: {}", e)))??;
 
             if let Some(lc) = active_lc(&self.log_collector) {
                 lc.try_add(LogEntry::new(
@@ -854,6 +891,7 @@ impl MasterConnection {
         let qcc = self.config.default_qcc;
         let layout = self.config.layout;
         let gi_with_ioa = self.config.gi_with_ioa;
+        let require_startdt_con = self.config.require_startdt_con;
         let send_lock = self.send_lock.clone();
         let plain_write_lock_p = self.plain_write_lock.clone();
         let protocol = self.protocol.clone();
@@ -898,7 +936,7 @@ impl MasterConnection {
                         let _ = send_async_frame(
                             &send_lock, &plain_write_lock_p, &protocol, &ack_notify, &stream, &tls_mutex,
                             &log_collector, &state_tx, frame, "周期性 GI",
-                            FrameLabel::GeneralInterrogation, ca, None,
+                            FrameLabel::GeneralInterrogation, ca, require_startdt_con, None,
                         ).await;
                     }
                     _ = async {
@@ -909,7 +947,7 @@ impl MasterConnection {
                         let _ = send_async_frame(
                             &send_lock, &plain_write_lock_p, &protocol, &ack_notify, &stream, &tls_mutex,
                             &log_collector, &state_tx, frame, "周期性计数量召唤",
-                            FrameLabel::CounterRead, ca, None,
+                            FrameLabel::CounterRead, ca, require_startdt_con, None,
                         ).await;
                     }
                     res = state_rx.changed() => {
@@ -922,13 +960,13 @@ impl MasterConnection {
     }
 
     /// Create a TLS stream from a TCP stream using the configured certificates.
-    fn create_tls_stream(&self, tcp_stream: TcpStream) -> Result<native_tls::TlsStream<TcpStream>, MasterError> {
+    fn create_tls_stream(tls: &TlsConfig, host: &str, tcp_stream: TcpStream) -> Result<native_tls::TlsStream<TcpStream>, MasterError> {
         let mut builder = native_tls::TlsConnector::builder();
 
         // Apply configured TLS version policy. For `Tls13Only` we pin both ends
         // explicitly — macOS Security Framework silently downgrades `max=Tlsv13`
         // to 1.2 if `min != Tlsv13` (see native-tls 0.2.18 imp/security_framework.rs).
-        match self.config.tls.version {
+        match tls.version {
             TlsVersionPolicy::Auto => {
                 builder.min_protocol_version(Some(native_tls::Protocol::Tlsv12));
             }
@@ -943,9 +981,9 @@ impl MasterConnection {
         }
 
         // Load CA certificate if provided
-        if !self.config.tls.ca_file.is_empty() {
+        if !tls.ca_file.is_empty() {
             // 剥掉 Windows「复制为路径」带来的包裹引号/空白(否则 os error 123)。
-            let ca_path = crate::tls_key::sanitize_fs_path(&self.config.tls.ca_file);
+            let ca_path = crate::tls_key::sanitize_fs_path(&tls.ca_file);
             let ca_pem = std::fs::read(ca_path)
                 .map_err(|e| MasterError::TlsError(format!("读取 CA 证书失败 {}: {}", ca_path, e)))?;
             let ca_cert = native_tls::Certificate::from_pem(&ca_pem)
@@ -956,20 +994,20 @@ impl MasterConnection {
         // Load client identity for mutual TLS.
         // Prefer PKCS#12 (works on macOS Security framework with ECDSA keys);
         // fall back to PEM cert+key if no PKCS#12 is configured.
-        if !self.config.tls.pkcs12_file.is_empty() {
-            let p12_path = crate::tls_key::sanitize_fs_path(&self.config.tls.pkcs12_file);
+        if !tls.pkcs12_file.is_empty() {
+            let p12_path = crate::tls_key::sanitize_fs_path(&tls.pkcs12_file);
             let p12_bytes = std::fs::read(p12_path)
                 .map_err(|e| MasterError::TlsError(format!("读取客户端 PKCS#12 失败 {}: {}", p12_path, e)))?;
-            let identity = native_tls::Identity::from_pkcs12(&p12_bytes, &self.config.tls.pkcs12_password)
+            let identity = native_tls::Identity::from_pkcs12(&p12_bytes, &tls.pkcs12_password)
                 .map_err(|e| MasterError::TlsError(format!("加载客户端身份 (PKCS#12) 失败: {}", e)))?;
             builder.identity(identity);
-        } else if !self.config.tls.cert_file.is_empty() && !self.config.tls.key_file.is_empty() {
-            let cert_path = crate::tls_key::sanitize_fs_path(&self.config.tls.cert_file);
+        } else if !tls.cert_file.is_empty() && !tls.key_file.is_empty() {
+            let cert_path = crate::tls_key::sanitize_fs_path(&tls.cert_file);
             let cert_pem = std::fs::read(cert_path)
                 .map_err(|e| MasterError::TlsError(format!("读取客户端证书失败 {}: {}", cert_path, e)))?;
             // native-tls 的 from_pkcs8 严格只吃 PKCS#8 PEM,而很多证书包给的是
             // PKCS#1 (BEGIN RSA PRIVATE KEY)。helper 会按需做 PKCS#1 → PKCS#8 转换。
-            let key_pem = crate::tls_key::load_key_as_pkcs8_pem(&self.config.tls.key_file)
+            let key_pem = crate::tls_key::load_key_as_pkcs8_pem(&tls.key_file)
                 .map_err(MasterError::TlsError)?;
 
             let identity = native_tls::Identity::from_pkcs8(&cert_pem, &key_pem)
@@ -979,15 +1017,15 @@ impl MasterConnection {
 
         // 主机名校验默认开启(审计 H5);现场证书 CN/SAN 为设备序列号时,
         // 由配置 accept_invalid_hostnames 显式关闭(保留 CA 链校验)。
-        builder.danger_accept_invalid_hostnames(self.config.tls.accept_invalid_hostnames);
-        if self.config.tls.accept_invalid_certs {
+        builder.danger_accept_invalid_hostnames(tls.accept_invalid_hostnames);
+        if tls.accept_invalid_certs {
             builder.danger_accept_invalid_certs(true);
         }
 
         let connector = builder.build()
             .map_err(|e| MasterError::TlsError(format!("创建 TLS 连接器失败: {}", e)))?;
 
-        let domain = &self.config.target_address;
+        let domain = host;
         let tls_stream = connector.connect(domain, tcp_stream)
             .map_err(|e| MasterError::TlsError(format!("TLS 握手失败: {}", e)))?;
 
@@ -1021,7 +1059,11 @@ impl MasterConnection {
             if let Some(ref stream) = *stream_guard {
                 match stream {
                     MasterStream::Plain(s) => {
-                        let _ = (&*s).write_all(&stopdt);
+                        // 与接收线程 t2/t3 控制帧、发送任务 I 帧互斥,避免 STOPDT 被
+                        // 插进一条写了一半的 I 帧中间。
+                        if let Ok(_g) = self.plain_write_lock.lock() {
+                            let _ = (&*s).write_all(&stopdt);
+                        }
                         let _ = s.shutdown(std::net::Shutdown::Both);
                     }
                     MasterStream::Tls(_) => {}
@@ -1336,7 +1378,7 @@ impl MasterConnection {
         let cmd_type = select_frame.get(6).copied().unwrap_or(0);
         let select_confirmed = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            Self::wait_for_response(&mut rx, ioa, 7, cmd_type),
+            Self::wait_for_response(&mut rx, ca, ioa, 7, cmd_type),
         ).await;
 
         match select_confirmed {
@@ -1364,7 +1406,7 @@ impl MasterConnection {
         let exec_type = execute_frame.get(6).copied().unwrap_or(0);
         let exec_confirmed = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            Self::wait_for_response(&mut rx, ioa, 7, exec_type),
+            Self::wait_for_response(&mut rx, ca, ioa, 7, exec_type),
         ).await;
 
         match exec_confirmed {
@@ -1397,13 +1439,15 @@ impl MasterConnection {
             .clone()
     }
 
-    /// Wait for a ControlResponse matching the given IOA and COT.
-    /// 等同一条控制命令的应答:按 (IOA, 类型标识, COT) 三元组匹配。
-    /// 类型标识一并匹配是必要的 —— 否则同一 IOA 的不同命令族(如单点 / 双点,或
-    /// 带时标变体)的确认会互相"顶包"(2026-12 审计 M4 部分修复;
-    /// IEC 104 本身没有事务序号,同 IOA 同类型的并发命令仍无法区分,调用方需自行串行化)。
+    /// Wait for a ControlResponse matching the given CA, IOA, type and COT.
+    /// 等同一条控制命令的应答:按 (CA, IOA, 类型标识, COT) 四元组匹配。
+    /// - 类型标识: 否则同一 IOA 的不同命令族(单点/双点/带时标变体)确认互相顶包;
+    /// - CA: 一条 TCP 连接可挂多个公共地址,同 IOA 同类型的确认若只看 IOA/类型/COT
+    ///   会跨 CA 顶包(修 2026-12 M4 残余:此前 ControlResponse 无 CA 字段)。
+    /// IEC 104 本身没有事务序号,同 CA 同 IOA 同类型的并发命令仍由 control_key_lock 串行化。
     async fn wait_for_response(
         rx: &mut tokio::sync::broadcast::Receiver<ControlResponse>,
+        expected_ca: u16,
         ioa: u32,
         expected_cot: u8,
         expected_type: u8,
@@ -1411,7 +1455,8 @@ impl MasterConnection {
         loop {
             match rx.recv().await {
                 Ok(resp)
-                    if resp.ioa == ioa
+                    if resp.ca == expected_ca
+                        && resp.ioa == ioa
                         && resp.cot == expected_cot
                         && resp.asdu_type == expected_type =>
                 {
@@ -1448,6 +1493,7 @@ impl MasterConnection {
             detail,
             label,
             ca,
+            self.config.require_startdt_con,
             event,
         ).await
     }
@@ -1470,6 +1516,7 @@ async fn send_async_frame(
     detail: &str,
     label: FrameLabel,
     ca: u16,
+    require_startdt_con: bool,
     event: Option<crate::log_entry::DetailEvent>,
 ) -> Result<(), MasterError> {
     if frame.len() < 6 {
@@ -1489,6 +1536,8 @@ async fn send_async_frame(
         // Wait for STARTDT CON before allowing any I-frame on the wire.
         // Cap the wait at t1 — if the peer never confirms STARTDT the link
         // is dead, and the caller should see the failure promptly.
+        // require_startdt_con=false 时跳过(兼容忽略 STARTDT ACT 的非标 RTU;仍已发 ACT)。
+        if require_startdt_con {
         let startdt_deadline = {
             let s = protocol.lock().unwrap();
             std::time::Instant::now() + s.t1
@@ -1506,6 +1555,7 @@ async fn send_async_frame(
             tokio::pin!(notif);
             let _ = tokio::time::timeout(std::time::Duration::from_millis(200), notif).await;
         }
+        }
 
         // Block until pending_acks.len() < k. Re-check on each Notify or
         // every ~100ms; bail out if the connection drops.
@@ -1521,7 +1571,8 @@ async fn send_async_frame(
             }
             let need_wait = {
                 let s = protocol.lock().unwrap();
-                s.pending_acks.len() >= s.k as usize
+                // k=0 与从站 wait_window 语义一致: 视为关闭 k 窗口流控(兼容配置)。
+                s.k > 0 && s.pending_acks.len() >= s.k as usize
             };
             if !need_wait { break; }
             if std::time::Instant::now() >= k_deadline {
@@ -1655,6 +1706,24 @@ impl RawWrite for TcpStream {
     }
 }
 
+/// 明文路径的“带锁 writer”: 接收线程的 t2/t3 控制帧(t2 S 帧 / t3 TESTFR ACT)与
+/// 发送任务的 I/S 帧共享同一 TCP socket,必须与 `send_async_frame`/`disconnect` 用
+/// 同一把 `plain_write_lock` 串行化。否则 6 字节控制帧可能插入一条被部分写出的
+/// I 帧中间(TCP 无消息边界),对端看到损坏 APDU。TLS 路径由 stream mutex 保证。
+struct PlainWriter<'a> {
+    stream: &'a TcpStream,
+    lock: &'a std::sync::Mutex<()>,
+}
+
+impl RawWrite for PlainWriter<'_> {
+    fn write_raw(&mut self, frame: &[u8]) -> std::io::Result<()> {
+        let _g = self.lock.lock().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::Other, "plain_write_lock poisoned")
+        })?;
+        self.stream.write_all(frame)
+    }
+}
+
 struct TlsWriter<'a>(&'a Arc<std::sync::Mutex<MasterStream>>);
 
 impl<'a> RawWrite for TlsWriter<'a> {
@@ -1692,8 +1761,15 @@ fn receive_loop(
         }
 
         // Tick timers every iteration regardless of read result so t1/t2/t3
-        // fire even on a totally idle link.
-        if !tick_timers(&protocol, &log_collector, &mut stream, &state_tx, &shutdown_flag) {
+        // fire even on a totally idle link. 明文路径的 t2/t3 控制帧经 PlainWriter
+        // 持 plain_write_lock 写出,与发送任务串行(避免与部分写出的 I 帧交错)。
+        if !tick_timers(
+            &protocol,
+            &log_collector,
+            &mut PlainWriter { stream: &stream, lock: &plain_write_lock },
+            &state_tx,
+            &shutdown_flag,
+        ) {
             break;
         }
 
@@ -1719,21 +1795,7 @@ fn receive_loop(
             }
         }
 
-        while reassembly_buf.len() >= 2 {
-            // O(n²) 修复: 垃圾前缀一次性 drain(高速垃圾流 CPU DoS)。
-            if reassembly_buf[0] != 0x68 {
-                if let Some(idx) = reassembly_buf.iter().position(|b| *b == 0x68) {
-                    reassembly_buf.drain(..idx);
-                    continue;
-                }
-                reassembly_buf.clear();
-                break;
-            }
-            let frame_len = reassembly_buf[1] as usize + 2;
-            if reassembly_buf.len() < frame_len {
-                break;
-            }
-            let frame_data: Vec<u8> = reassembly_buf.drain(..frame_len).collect();
+        for frame_data in crate::frame::extract_apdu_frames(&mut reassembly_buf) {
             let pending_points = {
                 let _g = plain_write_lock.lock().unwrap();
                 process_received_frame(&frame_data, &log_collector, &mut stream, &protocol, &ack_notify, &control_tx, &ca_inbox, &configured_cas, broadcast_address, layout)
@@ -1817,21 +1879,7 @@ fn receive_loop_mutex(
             }
             Ok(n) => {
                 reassembly_buf.extend_from_slice(&read_buf[..n]);
-                while reassembly_buf.len() >= 2 {
-                    // O(n²) 修复: 垃圾前缀一次性 drain(高速垃圾流 CPU DoS)。
-                    if reassembly_buf[0] != 0x68 {
-                        if let Some(idx) = reassembly_buf.iter().position(|b| *b == 0x68) {
-                            reassembly_buf.drain(..idx);
-                            continue;
-                        }
-                        reassembly_buf.clear();
-                        break;
-                    }
-                    let frame_len = reassembly_buf[1] as usize + 2;
-                    if reassembly_buf.len() < frame_len {
-                        break;
-                    }
-                    let frame_data: Vec<u8> = reassembly_buf.drain(..frame_len).collect();
+                for frame_data in crate::frame::extract_apdu_frames(&mut reassembly_buf) {
                     let mut writer = TlsWriter(&stream);
                     let pending_points = process_received_frame(&frame_data, &log_collector, &mut writer, &protocol, &ack_notify, &control_tx, &ca_inbox, &configured_cas, broadcast_address, layout);
                     store_received_points(&received_data, pending_points);
@@ -2252,6 +2300,7 @@ fn parse_and_store_asdu(
             }
 
             let _ = control_tx.send(ControlResponse {
+                ca,
                 ioa,
                 asdu_type,
                 cot,
@@ -2567,7 +2616,8 @@ fn finish_i_frame(mut f: Vec<u8>) -> Vec<u8> {
 fn build_gi_command(layout: &crate::layout::AsduLayout, ca: u16, qoi: u8, cot: u8, with_ioa: bool) -> Vec<u8> {
     // COT 字节低 6 位为 cause(bit6/7 为 negative/test);mask 防上游传入非法值污染帧。
     let mut f = i_frame_prefix(layout, 100, 0x01, cot & 0x3F, ca);
-    // 部分厂商方言要求总召帧携带 IOA=0;标准 C_IC_NA_1 无 IOA。
+    // 标准 C_IC_NA_1 = IOA=0 + QOI(IEC 60870-5-101/104;lib60870 同);
+    // with_ioa=false 仅用于兼容省略 IOA 的非标方言。
     if with_ioa {
         layout.write_ioa(&mut f, 0);
     }
@@ -3365,6 +3415,7 @@ mod tests {
             "test",
             FrameLabel::GeneralInterrogation,
             1,
+            true,
             None,
         )
         .await;
@@ -3423,6 +3474,7 @@ mod tests {
             "test",
             FrameLabel::GeneralInterrogation,
             1,
+            true,
             None,
         )
         .await;
@@ -3678,4 +3730,73 @@ mod tests {
             assert_eq!(t.as_u8(), id, "TypeID {id} 往返失败");
             assert!(!t.name().starts_with("Type"), "TypeID {id} 名称缺失");
         }
+    }
+
+    // ---- 2026-12 审计: 15 位序号回绕 / N(R) 窗口 / 配置默认值 ----
+
+    #[test]
+    fn audit_drain_acked_handles_wrap_and_rejects_ahead() {
+        let mut q: std::collections::VecDeque<u16> = [32764u16, 32765, 32766, 32767, 0, 1].into_iter().collect();
+        // ssn=2(已发到 N(S)=1); peer N(R)=1 → 确认 32764..0 共 5 帧, 保留 1
+        assert_eq!(drain_acked(&mut q, 1, 2), 5);
+        assert_eq!(q, std::collections::VecDeque::from([1u16]));
+        // 超前 N(R)=5 → 忽略
+        assert_eq!(drain_acked(&mut q, 5, 2), 0);
+        assert_eq!(q.len(), 1);
+        // 旧 N(R)=32764 → 无进展
+        assert_eq!(drain_acked(&mut q, 32764, 2), 0);
+    }
+
+    struct AuditVecWriter(Vec<u8>);
+    impl RawWrite for AuditVecWriter {
+        fn write_raw(&mut self, frame: &[u8]) -> std::io::Result<()> {
+            self.0.extend_from_slice(frame);
+            Ok(())
+        }
+    }
+
+    fn audit_data_frame(ns: u16, ioa_n: u32) -> Vec<u8> {
+        let b = ioa_n.to_le_bytes();
+        let mut f = vec![0x68u8, 0x0e];
+        f.extend_from_slice(&(ns << 1).to_le_bytes());
+        f.extend_from_slice(&(0u16).to_le_bytes()); // N(R)=0
+        // type1 vsq1 cot20 oa0 ca=1 IOA(3) SIQ
+        f.extend_from_slice(&[1, 1, 20, 0, 1, 0, b[0], b[1], b[2], 1]);
+        f
+    }
+
+    #[test]
+    fn audit_process_received_frame_accepts_ns_wraparound() {
+        let mut ps = ProtocolState::new(
+            std::time::Duration::from_secs(15), std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(20), 12, 8);
+        ps.startdt_acked = true;
+        ps.rsn = 32766; // 期望 N(S)=32766, 之后 32767, 0, 1
+        let protocol = Arc::new(std::sync::Mutex::new(ps));
+        let ack_notify = Arc::new(tokio::sync::Notify::new());
+        let (tx, _rx) = tokio::sync::broadcast::channel(8);
+        let cas = Arc::new(std::sync::RwLock::new(vec![1u16]));
+        let layout = crate::layout::AsduLayout::default();
+        let mut writer = AuditVecWriter(Vec::new());
+        for (i, ns) in [32766u16, 32767, 0, 1].into_iter().enumerate() {
+            let frame = audit_data_frame(ns, i as u32 + 1);
+            let pts = process_received_frame(&frame, &None, &mut writer, &protocol, &ack_notify, &tx, &None, &cas, 0xFFFF, layout);
+            assert_eq!(pts.len(), 1, "ns={ns} must be accepted across 15-bit wraparound");
+            assert_eq!(pts[0].1.ioa, i as u32 + 1);
+        }
+        let s = protocol.lock().unwrap();
+        assert_eq!(s.rsn, 2, "V(R) must wrap 32767 -> 0 -> 2");
+        assert_eq!(s.dropped_frames, 0, "continuous wrap must not count dropped frames");
+    }
+
+    #[test]
+    fn audit_config_defaults_are_standard_and_serde_backcompat() {
+        let cfg = MasterConfig::default();
+        assert!(cfg.gi_with_ioa, "standard C_IC_NA_1/C_CI_NA_1 carry IOA=0 + QOI/QCC");
+        assert!(cfg.require_startdt_con, "standard requires STARTDT CON before I-frames");
+        let old: MasterConfig = serde_json::from_str(
+            r#"{"target_address":"127.0.0.1","port":2404,"common_address":1,"timeout_ms":3000}"#)
+            .unwrap();
+        assert!(old.require_startdt_con, "old configs default to strict STARTDT");
+        assert!(old.gi_with_ioa);
     }

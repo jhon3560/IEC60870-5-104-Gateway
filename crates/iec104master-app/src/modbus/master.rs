@@ -58,6 +58,10 @@ struct ModbusInner {
     log: Arc<LogCollector>,
     state_tx: watch::Sender<MasterState>,
     fail_count: AtomicU32,
+    /// 部分点/区读取失败的告警节流计数(1, 100, 200... 打印)。
+    partial_warn: AtomicU32,
+    /// 单次请求响应超时(TCP 传输使用;默认 2s)。
+    request_timeout: Duration,
     stop_flag: AtomicBool,
     poll_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -78,10 +82,20 @@ impl ModbusMaster {
                 log: Arc::new(LogCollector::new()),
                 state_tx,
                 fail_count: AtomicU32::new(0),
+                partial_warn: AtomicU32::new(0),
+                request_timeout: super::tcp::DEFAULT_RESPONSE_TIMEOUT,
                 stop_flag: AtomicBool::new(false),
                 poll_handle: Mutex::new(None),
             }),
         }
+    }
+
+    /// 覆盖单次请求响应超时(默认 2s;单测/慢网关调优用)。
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.request_timeout = timeout.max(Duration::from_millis(50));
+        }
+        self
     }
 }
 
@@ -108,12 +122,16 @@ impl ProtocolMaster for ModbusMaster {
     ) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>> {
         let inner = self.inner.clone();
         Box::pin(async move {
+            if *inner.state_tx.borrow() == MasterState::Connected {
+                return Err(MasterError::AlreadyConnected);
+            }
             // 按传输层枚举构造 transport: Tcp / Udp / Rtu。
             let transport: Box<dyn ModbusTransport + Send> = match &inner.config.transport {
                 TransportConfig::Tcp { addr } => Box::new(
                     TcpTransport::connect(*addr, inner.config.slave_id)
                         .await
-                        .map_err(MasterError::ConnectionError)?,
+                        .map_err(MasterError::ConnectionError)?
+                        .with_timeout(inner.request_timeout),
                 ),
                 TransportConfig::Udp { addr } => Box::new(
                     UdpTransport::connect(*addr, inner.config.slave_id)
@@ -170,7 +188,12 @@ impl ProtocolMaster for ModbusMaster {
         _ca: u16,
     ) -> Pin<Box<dyn Future<Output = Result<(), MasterError>> + Send + '_>> {
         let inner = self.inner.clone();
-        Box::pin(async move { poll_once(&inner).await.map_err(MasterError::ConnectionError) })
+        Box::pin(async move {
+            poll_once(&inner)
+                .await
+                .map(|_report| ())
+                .map_err(MasterError::ConnectionError)
+        })
     }
 
     fn refresh_counters(
@@ -210,10 +233,24 @@ impl ProtocolMaster for ModbusMaster {
             let Some(pt) = pt else {
                 return Err(MasterError::SendError(format!("测点 {ioa} 未配置")));
             };
-            let addr = ioa as u16;
             let area = if pt.modbus_area.is_empty() { "holding_reg" } else { pt.modbus_area.as_str() };
             let dtype = if pt.modbus_data_type.is_empty() { "u16" } else { pt.modbus_data_type.as_str() };
             let byte_order = if pt.modbus_byte_order.is_empty() { "big" } else { pt.modbus_byte_order.as_str() };
+            // 2026-12 审计: Modbus 地址空间只有 16 位(0..=65535),而服务层 IOA 上限按
+            // 104 布局(3 字节 → 16777215)校验;旧实现 `ioa as u16` 静默截断 → 遥控写到
+            // 另一个寄存器(发错点)。这里按传输地址空间拒绝越界(含双寄存器宽度跨 65535)。
+            if ioa > u16::MAX as u32 {
+                return Err(MasterError::SendError(format!(
+                    "Modbus 地址 {ioa} 超出 0..=65535, 拒绝发送(避免截断成其他寄存器)"
+                )));
+            }
+            let addr = ioa as u16;
+            let width = reg_width(dtype);
+            if width > 1 && addr as u32 + width as u32 - 1 > u16::MAX as u32 {
+                return Err(MasterError::SendError(format!(
+                    "Modbus 点 {ioa} 的数据宽度({width} 寄存器)超出 65535 地址范围, 拒绝发送"
+                )));
+            }
 
             let mut guard = inner.transport.lock().await;
             let t = guard.as_mut().ok_or(MasterError::NotConnected)?;
@@ -383,18 +420,34 @@ type SharedTransport = tokio::sync::Mutex<Option<Box<dyn ModbusTransport + Send>
 const MODBUS_MAX_REGS_READ: u16 = 125;
 const MODBUS_MAX_BITS_READ: u16 = 2000;
 
+/// 一个区/分块的读取结果:成功点 + 失败点(应标 invalid) + 错误信息。
+///
+/// 2026-12 审计:旧实现任一分块/区失败就整轮返回 Err,已读到的其它区/分块
+/// 全部丢弃,且连续 3 轮后链路被判 Error —— 一个不支持某功能码或某地址段的
+/// 非标从站会让其它正常点位也永远拿不到数据(并陷入重连循环)。现在按块容错:
+/// 失败块的点记入 failed(保留旧值并标 invalid),成功块照常入库。
+#[derive(Default)]
+struct AreaOutcome {
+    mapped: Vec<(Point, DataPointValue)>,
+    failed: Vec<Point>,
+    errors: Vec<String>,
+}
+
 /// 读线圈/离散输入区(位打包,连续地址合并批量读),映射 SinglePoint。
 async fn read_bits_area(
     transport: &SharedTransport,
     pts: &[&Point],
     discrete: bool,
-) -> Result<Vec<(Point, DataPointValue)>, String> {
-    let mut out = Vec::new();
+) -> AreaOutcome {
+    let mut out = AreaOutcome::default();
     let mut i = 0;
     while i < pts.len() {
         let start_u32 = pts[i].point_id;
         if !(0..=u16::MAX as i32).contains(&start_u32) {
-            return Err(format!("点位 {} 不是合法的 Modbus 地址(0..65535)", start_u32));
+            out.errors.push(format!("点位 {} 不是合法的 Modbus 地址(0..65535)", start_u32));
+            out.failed.push(pts[i].clone());
+            i += 1;
+            continue;
         }
         let start = start_u32 as u16;
         let mut cnt = 1u16;
@@ -411,26 +464,52 @@ async fn read_bits_area(
         }
         // 只在单次请求期间持锁:一次全量轮询(多批)之间遥控可以插进来,
         // 不再让遥控等完一整轮轮询(2026-12 审计 B5)。
-        let bits = {
+        let bits: Result<Vec<bool>, String> = {
             let mut g = transport.lock().await;
-            let t = g.as_mut().ok_or("transport 未建立")?;
-            if discrete {
-                t.read_discrete_inputs(start, cnt).await?
-            } else {
-                t.read_coils(start, cnt).await?
+            match g.as_mut() {
+                Some(t) => {
+                    if discrete {
+                        t.read_discrete_inputs(start, cnt).await
+                    } else {
+                        t.read_coils(start, cnt).await
+                    }
+                }
+                None => {
+                    out.errors.push("transport 未建立".into());
+                    for k in i..pts.len() {
+                        out.failed.push(pts[k].clone());
+                    }
+                    break;
+                }
             }
         };
-        for k in 0..cnt as usize {
-            let p = pts[i + k].clone();
-            // P0-6: 设备短响应(位不足)时返回 Err,不得 bits[k] 越界 panic。
-            let on = *bits
-                .get(k)
-                .ok_or_else(|| format!("位响应不足: 请求 {cnt} 位,实际 {} 位", bits.len()))?;
-            out.push((p, DataPointValue::SinglePoint { value: on }));
+        match bits {
+            Ok(bits) => {
+                for k in 0..cnt as usize {
+                    let p = pts[i + k].clone();
+                    // P0-6: 设备短响应(位不足)不得越界 panic;缺点标 failed。
+                    match bits.get(k) {
+                        Some(&on) => out.mapped.push((p, DataPointValue::SinglePoint { value: on })),
+                        None => out.failed.push(p),
+                    }
+                }
+                if bits.len() < cnt as usize {
+                    out.errors.push(format!(
+                        "位响应不足: 请求 {cnt} 位(起始 {start}),实际 {} 位",
+                        bits.len()
+                    ));
+                }
+            }
+            Err(e) => {
+                out.errors.push(format!("读位区 {start}+{cnt} 失败: {e}"));
+                for k in i..j {
+                    out.failed.push(pts[k].clone());
+                }
+            }
         }
         i = j;
     }
-    Ok(out)
+    out
 }
 
 /// 读寄存器区(输入/保持,连续地址合并批量读,按数据类型+字节序解码)。
@@ -438,19 +517,25 @@ async fn read_regs_area(
     transport: &SharedTransport,
     pts: &[&Point],
     input: bool,
-) -> Result<Vec<(Point, DataPointValue)>, String> {
-    let mut out = Vec::new();
+) -> AreaOutcome {
+    let mut out = AreaOutcome::default();
     let mut i = 0;
     while i < pts.len() {
         if !(0..=u16::MAX as i32).contains(&pts[i].point_id) {
-            return Err(format!("点位 {} 不是合法的 Modbus 地址(0..65535)", pts[i].point_id));
+            out.errors.push(format!("点位 {} 不是合法的 Modbus 地址(0..65535)", pts[i].point_id));
+            out.failed.push(pts[i].clone());
+            i += 1;
+            continue;
         }
         let start = pts[i].point_id as u32;
         let mut end = start + reg_width(&pts[i].modbus_data_type) as u32 - 1;
         if end > u16::MAX as u32 {
-            return Err(format!(
+            out.errors.push(format!(
                 "点位 {} 的数据宽度超出 Modbus 寄存器地址范围", pts[i].point_id
             ));
+            out.failed.push(pts[i].clone());
+            i += 1;
+            continue;
         }
         let mut j = i + 1;
         while j < pts.len() {
@@ -469,38 +554,80 @@ async fn read_regs_area(
         }
         let cnt = (end - start + 1) as u16;
         let start_addr = start as u16;
-        let regs = {
+        let regs: Result<Vec<u16>, String> = {
             let mut g = transport.lock().await;
-            let t = g.as_mut().ok_or("transport 未建立")?;
-            if input {
-                t.read_input_registers(start_addr, cnt).await?
-            } else {
-                t.read_holding_registers(start_addr, cnt).await?
+            match g.as_mut() {
+                Some(t) => {
+                    if input {
+                        t.read_input_registers(start_addr, cnt).await
+                    } else {
+                        t.read_holding_registers(start_addr, cnt).await
+                    }
+                }
+                None => {
+                    out.errors.push("transport 未建立".into());
+                    for k in i..pts.len() {
+                        out.failed.push(pts[k].clone());
+                    }
+                    break;
+                }
             }
         };
-        for k in i..j {
-            let p = pts[k].clone();
-            let offset = (p.point_id as u32 - start) as usize;
-            let width = reg_width(&p.modbus_data_type);
-            // P0-6: 设备短响应(寄存器不足)时返回 Err,不得切片越界 panic。
-            let regs_slice = regs.get(offset..offset + width).ok_or_else(|| {
-                format!(
-                    "寄存器响应不足: 点 {} 需 {width} 个寄存器(偏移 {offset}),实际 {} 个",
-                    p.point_id,
-                    regs.len()
-                )
-            })?;
-            let v = decode_num(regs_slice, &p.modbus_data_type, &p.modbus_byte_order)?;
-            let val = map_value(&p.category, v);
-            out.push((p, val));
+        match regs {
+            Ok(regs) => {
+                for k in i..j {
+                    let p = pts[k].clone();
+                    let offset = (p.point_id as u32 - start) as usize;
+                    let width = reg_width(&p.modbus_data_type);
+                    // P0-6: 设备短响应(寄存器不足)不得切片越界 panic;该点记 failed。
+                    match regs.get(offset..offset + width) {
+                        Some(slice) => match decode_num(slice, &p.modbus_data_type, &p.modbus_byte_order) {
+                            Ok(v) => {
+                                let val = map_value(&p.category, v);
+                                out.mapped.push((p, val));
+                            }
+                            Err(e) => {
+                                out.errors.push(format!("点 {} 解码失败: {e}", p.point_id));
+                                out.failed.push(p);
+                            }
+                        },
+                        None => {
+                            out.errors.push(format!(
+                                "寄存器响应不足: 点 {} 需 {width} 个寄存器(偏移 {offset}),实际 {} 个",
+                                p.point_id,
+                                regs.len()
+                            ));
+                            out.failed.push(p);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                out.errors.push(format!("读寄存器区 {start_addr}+{cnt} 失败: {e}"));
+                for k in i..j {
+                    out.failed.push(pts[k].clone());
+                }
+            }
         }
         i = j;
     }
-    Ok(out)
+    out
+}
+
+/// 单次全量轮询的结果:成功点数/失败点数/错误详情。
+struct PollReport {
+    mapped: usize,
+    failed: usize,
+    errors: Vec<String>,
 }
 
 /// 单次全量轮询: 按点表四区分组批量读,解码映射写入 received_data。
-async fn poll_once(inner: &Arc<ModbusInner>) -> Result<(), String> {
+///
+/// 容错语义(2026-12 审计):
+/// - 某个区/分块失败不再丢弃其它区已读到的数据;失败点保留旧值并标 quality=invalid;
+/// - 只有"一个点都没读到且存在失败点"(全部失败,如断链/全部异常)才返回 Err,
+///   由 poll_loop 计入连续失败 → 3 次后判 Error;部分失败仍算本轮成功(链路保持在线)。
+async fn poll_once(inner: &Arc<ModbusInner>) -> Result<PollReport, String> {
     let cfg = &inner.config;
     let transport = &inner.transport;
 
@@ -512,20 +639,48 @@ async fn poll_once(inner: &Arc<ModbusInner>) -> Result<(), String> {
     }
 
     let mut mapped: Vec<(Point, DataPointValue)> = Vec::new();
-    for (area, pts) in by_area.iter_mut() {
+    let mut failed: Vec<Point> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    // 固定区顺序(日志/行为可复现)。
+    for area in ["coil", "discrete", "input_reg", "holding_reg"] {
+        let Some(pts) = by_area.get_mut(area) else { continue };
         pts.sort_by_key(|p| p.point_id);
-        match *area {
-            "coil" => mapped.extend(read_bits_area(transport, pts, false).await?),
-            "discrete" => mapped.extend(read_bits_area(transport, pts, true).await?),
-            "input_reg" => mapped.extend(read_regs_area(transport, pts, true).await?),
-            "holding_reg" => mapped.extend(read_regs_area(transport, pts, false).await?),
-            _ => {}
-        }
+        let mut o = match area {
+            "coil" => read_bits_area(transport, pts, false).await,
+            "discrete" => read_bits_area(transport, pts, true).await,
+            "input_reg" => read_regs_area(transport, pts, true).await,
+            _ => read_regs_area(transport, pts, false).await,
+        };
+        mapped.append(&mut o.mapped);
+        failed.append(&mut o.failed);
+        errors.append(&mut o.errors);
+    }
+
+    let mapped_n = mapped.len();
+    let failed_n = failed.len();
+    if mapped_n == 0 && failed_n > 0 {
+        return Err(if errors.is_empty() {
+            "Modbus 轮询全部失败".to_string()
+        } else {
+            errors.join("; ")
+        });
     }
 
     // 写回 received_data(ioa=寄存器地址,按 category 映射 asdu_type/value)。
     {
         let mut rd = inner.received_data.write().await;
+        // 失败点:保留上一次的好值,只把 quality 置 invalid(不伪造值 → 不会误发 SOE)。
+        for p in &failed {
+            let at = asdu_for(&p.category);
+            let ioa = p.point_id as u32;
+            let existing = rd.ca_map(cfg.ca).and_then(|m| m.get(ioa, at)).cloned();
+            if let Some(mut dp) = existing {
+                if !dp.quality.iv {
+                    dp.quality = QualityFlags::invalid();
+                    rd.insert(cfg.ca, dp);
+                }
+            }
+        }
         for (p, value) in mapped {
             let dp = DataPoint {
                 ioa: p.point_id as u32,
@@ -540,7 +695,7 @@ async fn poll_once(inner: &Arc<ModbusInner>) -> Result<(), String> {
             rd.insert(cfg.ca, dp);
         }
     }
-    Ok(())
+    Ok(PollReport { mapped: mapped_n, failed: failed_n, errors })
 }
 
 /// 轮询引擎: 周期轮询,连续 3 次失败判 Failed(发送 MasterState::Error)。
@@ -558,8 +713,20 @@ async fn poll_loop(inner: Arc<ModbusInner>) {
         }
         let result = std::panic::AssertUnwindSafe(poll_once(&inner)).catch_unwind().await;
         match result {
-            Ok(Ok(())) => {
+            Ok(Ok(report)) => {
                 inner.fail_count.store(0, Ordering::SeqCst);
+                if !report.errors.is_empty() {
+                    // 部分点/区失败:链路保持在线,节流告警(1, 100, 200... 次)。
+                    let n = inner.partial_warn.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n % 100 == 0 {
+                        log::warn!(
+                            "Modbus 部分点读取失败(第 {n} 轮,成功 {} 点/失败 {} 点): {}",
+                            report.mapped,
+                            report.failed,
+                            report.errors.join("; ")
+                        );
+                    }
+                }
             }
             Ok(Err(e)) => {
                 let n = inner.fail_count.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1126,15 +1293,17 @@ mod step3_tests {
         let pts = vec![&p100];
         let t: SharedTransport = tokio::sync::Mutex::new(Some(Box::new(ShortResponseTransport)));
         let r = read_regs_area(&t, &pts, false).await;
-        assert!(r.is_err(), "寄存器短响应应返回 Err,实际 {r:?}");
+        assert!(r.mapped.is_empty() && !r.failed.is_empty() && !r.errors.is_empty(), "寄存器短响应应拒绝且标记失败点, 实际 mapped={} failed={} errors={:?}", r.mapped.len(), r.failed.len(), r.errors);
 
-        // 请求 2 位,响应仅 1 位 → Err。
+        // 请求 2 位,响应仅 1 位 → 缺的点记 failed,不得越界 panic。
         let p10 = mk_point(10, "YX", "coil", "u16");
         let p11 = mk_point(11, "YX", "coil", "u16");
         let pts = vec![&p10, &p11];
         let t: SharedTransport = tokio::sync::Mutex::new(Some(Box::new(ShortResponseTransport)));
         let r = read_bits_area(&t, &pts, false).await;
-        assert!(r.is_err(), "位短响应应返回 Err,实际 {r:?}");
+        assert_eq!(r.mapped.len(), 1, "第 1 位仍可解码");
+        assert_eq!(r.failed.len(), 1, "缺的第 2 位应记 failed");
+        assert!(!r.errors.is_empty(), "应给出短响应错误");
     }
 
 
@@ -1177,7 +1346,9 @@ mod step3_tests {
         let refs: Vec<&Point> = pts.iter().collect();
         let calls = Arc::new(StdMutex::new(Vec::new()));
         let t: SharedTransport = tokio::sync::Mutex::new(Some(Box::new(RecordingTransport { calls: calls.clone() })));
-        let got = read_regs_area(&t, &refs, false).await.unwrap();
+        let area = read_regs_area(&t, &refs, false).await;
+        assert!(area.errors.is_empty(), "无错误: {:?}", area.errors);
+        let got = area.mapped;
         assert_eq!(got.len(), 300, "300 个点都要读到");
         let calls = calls.lock().unwrap().clone();
         assert!(calls.len() >= 3, "300 个寄存器至少 3 个请求, 实际 {:?}", calls);
@@ -1197,7 +1368,7 @@ mod step3_tests {
         let calls = Arc::new(StdMutex::new(Vec::new()));
         let t: SharedTransport = tokio::sync::Mutex::new(Some(Box::new(RecordingTransport { calls })));
         let r = read_regs_area(&t, &refs, false).await;
-        assert!(r.is_err(), "65535+2 个寄存器越界应返回 Err, 实际 {r:?}");
+        assert!(r.mapped.is_empty() && !r.failed.is_empty() && !r.errors.is_empty(), "65535+2 个寄存器越界应拒绝并记失败点, 实际 mapped={} failed={}", r.mapped.len(), r.failed.len());
     }
 
     /// B1 回归: 连续 2500 个线圈必须按 2000 上限切块。
@@ -1207,7 +1378,9 @@ mod step3_tests {
         let refs: Vec<&Point> = pts.iter().collect();
         let calls = Arc::new(StdMutex::new(Vec::new()));
         let t: SharedTransport = tokio::sync::Mutex::new(Some(Box::new(RecordingTransport { calls: calls.clone() })));
-        let got = read_bits_area(&t, &refs, false).await.unwrap();
+        let area = read_bits_area(&t, &refs, false).await;
+        assert!(area.errors.is_empty(), "无错误: {:?}", area.errors);
+        let got = area.mapped;
         assert_eq!(got.len(), 2500);
         let calls = calls.lock().unwrap().clone();
         for (addr, cnt) in &calls {

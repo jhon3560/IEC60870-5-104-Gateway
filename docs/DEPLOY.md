@@ -13,7 +13,7 @@ SCADA 数据采集网关是多协议数据采集平台（最后更新 2026-12-15
 - **采集**: IEC 60870-5-104(全标准 ASDU、分组召唤、遥控)、**IEC 60870-5-102 标准 FT1.2**(串口或 TCP,接电表/ERTU)、
   **Modbus TCP/UDP/RTU**、**OPC UA**(轮询)
 - **高可用**: 节点级冗余——主备(Active-Standby)与分片负载均衡(Load-Balancing)两种模式
-- **存储**: SQLite 配置库(v14) + SOE 归档;时序库支持 **InfluxDB 1.x / VictoriaMetrics**
+- **存储**: SQLite 配置库(v15) + SOE 归档;时序库支持 **InfluxDB 1.x / VictoriaMetrics**
   (行协议直通,全局存储页切换;VictoriaMetrics 可集群),**失败落盘补发**;另支持 **MQTT** 北向输出(落盘补发)
 - **运维**: 浏览器控制台(实时数据/事件记录/趋势曲线/子站管理/调试/时序存储/MQTT/高可用管理)
 - **安全**: 访问令牌 + 登录会话(Argon2id)双重保护;两级登录限速;TLS(单向 / 双向 mTLS);OPC UA 安全策略可配

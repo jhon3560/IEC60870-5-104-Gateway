@@ -23,6 +23,10 @@ export type DictShape = {
     deactivateCounterRead: string
     customControl: string
     parseFrame: string
+    rawSend: string
+    rawSendNoConn: string
+    groupGI: string
+    groupN: string
     parseFrameInLog: string
     checkUpdate: string
     checkingUpdate: string
@@ -320,6 +324,10 @@ const dict: DictShape = {
     deactivateCounterRead: '停止计量召唤',
     customControl: '自定义控制',
     parseFrame: '报文解析',
+    rawSend: '原始报文',
+    rawSendNoConn: '请先选择连接',
+    groupGI: '分组召唤',
+    groupN: '第 {n} 组',
     parseFrameInLog: '解析此报文',
     checkUpdate: '检查更新',
     checkingUpdate: '检查中…',

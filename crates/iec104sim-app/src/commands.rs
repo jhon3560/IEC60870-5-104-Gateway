@@ -1498,8 +1498,6 @@ pub async fn export_logs_csv(
 /// 将日志直接写入用户通过原生保存对话框选择的路径。WebView 中使用 Blob +
 /// `<a download>` 在 Tauri/Windows WebView2 下不会可靠触发系统下载，因此文件写入
 /// 必须由 Rust 后端完成。UTF-8 BOM 让 Windows Excel 能正确识别中英文详情。
-#[tauri::command]
-
 /// H10: 路径白名单(与主站应用同规则)。
 /// 路径白名单——拒绝任意路径读写。允许范围: 用户文档/下载/桌面、
 /// 系统临时目录(经规范化后判定,防 .. 穿越)。

@@ -14,12 +14,18 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// 一次事务(等响应)的超时。
 const RTU_TIMEOUT: Duration = Duration::from_secs(1);
+/// 事务失败(超时/CRC/异常)后、下一事务发请求前的"总线静默"窗口:
+/// 其间到达的迟到应答全部丢弃。旧实现只在下一事务开头清 2ms 内残留,
+/// 慢从站在超时后才吐出的上一条应答会被下一条请求误认成自己的应答
+/// (同从站号+同功能码时尤其危险:把上一地址的值写进下一地址的点)。
+const RTU_POST_ERROR_QUIET: Duration = Duration::from_millis(250);
 
 /// Modbus CRC-16(初值 0xFFFF, 反射多项式 0xA001),帧尾小端。
 pub fn crc16(bytes: &[u8]) -> u16 {
@@ -76,12 +82,18 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> RtuPort for T {
 pub struct RtuBus {
     port: tokio::sync::Mutex<Box<dyn RtuPort>>,
     key: String,
+    /// 上一事务失败 → 下一事务开始前需要先做"迟到应答排空"(见 RTU_POST_ERROR_QUIET)。
+    needs_quiet: AtomicBool,
 }
 
 impl RtuBus {
     /// 用给定端口构造总线(单测用;生产走 [`open_bus`])。
     pub fn from_port(port: Box<dyn RtuPort>, key: impl Into<String>) -> Arc<Self> {
-        Arc::new(Self { port: tokio::sync::Mutex::new(port), key: key.into() })
+        Arc::new(Self {
+            port: tokio::sync::Mutex::new(port),
+            key: key.into(),
+            needs_quiet: AtomicBool::new(false),
+        })
     }
 
     fn from_serial(port: tokio_serial::SerialStream, key: String) -> Arc<Self> {
@@ -101,6 +113,24 @@ impl RtuBus {
         resp_kind: RespKind,
     ) -> Result<Vec<u8>, String> {
         let mut port = self.port.lock().await;
+        // 上一事务失败过:先排空可能的迟到应答(收到字节就重新计静默窗口,
+        // 直到静默 RTU_POST_ERROR_QUIET 或超出上限),再发新请求。
+        if self.needs_quiet.swap(false, Ordering::SeqCst) {
+            let deadline = tokio::time::Instant::now() + RTU_TIMEOUT;
+            let mut junk = [0u8; 64];
+            loop {
+                let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remain.is_zero() {
+                    break;
+                }
+                let wait = RTU_POST_ERROR_QUIET.min(remain);
+                match tokio::time::timeout(wait, port.read(&mut junk)).await {
+                    Ok(Ok(0)) => break,   // 口关闭
+                    Ok(Ok(_)) => continue, // 迟到字节:排空并重新计静默窗口
+                    _ => break,            // 静默窗口内无字节 → 总线干净
+                }
+            }
+        }
         // 清掉上一条事务可能残留的尾字节(串口没有帧边界)。
         let mut junk = [0u8; 64];
         loop {
@@ -110,72 +140,93 @@ impl RtuBus {
                 _ => break,
             }
         }
-        port.write(&req).await.map_err(|e| format!("串口写失败: {e}"))?;
+        let result = transact_inner(&mut **port, &self.key, slave, fc, &req, resp_kind).await;
+        if result.is_err() {
+            // 失败后可能有迟到应答在途,下一事务开始前必须先排空。
+            self.needs_quiet.store(true, Ordering::SeqCst);
+        }
+        result
+    }
+}
 
-        // 读头 2 字节:slave + fc。
-        let mut head = [0u8; 2];
-        read_exact_timeout(&mut **port, &mut head, RTU_TIMEOUT).await?;
-        if head[0] != slave {
-            return Err(format!(
-                "RTU 响应从站号不符: 期望 {slave}, 实际 {} (总线: {})",
-                head[0], self.key
-            ));
+/// 事务主体(发请求 + 按 RespKind 读响应 + CRC/回显校验)。
+async fn transact_inner(
+    port: &mut dyn RtuPort,
+    bus_key: &str,
+    slave: u8,
+    fc: u8,
+    req: &[u8],
+    resp_kind: RespKind,
+) -> Result<Vec<u8>, String> {
+    // 串口写同样施加超时: 写阻塞(流控/驱动卡死)时不得永久占住共享总线。
+    tokio::time::timeout(RTU_TIMEOUT, port.write(req))
+        .await
+        .map_err(|_| "RTU 串口写超时".to_string())?
+        .map_err(|e| format!("串口写失败: {e}"))?;
+
+    // 读头 2 字节:slave + fc。
+    let mut head = [0u8; 2];
+    read_exact_timeout(port, &mut head, RTU_TIMEOUT).await?;
+    if head[0] != slave {
+        return Err(format!(
+            "RTU 响应从站号不符: 期望 {slave}, 实际 {} (总线: {bus_key})",
+            head[0]
+        ));
+    }
+    if head[1] == fc | 0x80 {
+        let mut rest = [0u8; 3]; // 异常码 + CRC
+        read_exact_timeout(port, &mut rest, RTU_TIMEOUT).await?;
+        if crc16(&[head[0], head[1], rest[0]]) != u16::from_le_bytes([rest[1], rest[2]]) {
+            return Err("RTU 异常响应 CRC 校验失败".into());
         }
-        if head[1] == fc | 0x80 {
-            let mut rest = [0u8; 3]; // 异常码 + CRC
-            read_exact_timeout(&mut **port, &mut rest, RTU_TIMEOUT).await?;
-            if crc16(&[head[0], head[1], rest[0]]) != u16::from_le_bytes([rest[1], rest[2]]) {
-                return Err("RTU 异常响应 CRC 校验失败".into());
+        return Err(format!("RTU 从站异常码 {}", rest[0]));
+    }
+    if head[1] != fc {
+        return Err(format!("RTU 响应功能码不符: 期望 {fc}, 实际 {}", head[1]));
+    }
+    match resp_kind {
+        RespKind::Bytes(n) => {
+            let mut body = vec![0u8; n + 2];
+            read_exact_timeout(port, &mut body, RTU_TIMEOUT).await?;
+            if crc16(&[head[0], head[1], body[0]]) != u16::from_le_bytes([body[1], body[2]]) {
+                return Err("RTU 响应 CRC 校验失败".into());
             }
-            return Err(format!("RTU 从站异常码 {}", rest[0]));
+            Ok(body[0..1].to_vec())
         }
-        if head[1] != fc {
-            return Err(format!("RTU 响应功能码不符: 期望 {fc}, 实际 {}", head[1]));
+        RespKind::PackedBits => {
+            let mut cnt = [0u8; 1];
+            read_exact_timeout(port, &mut cnt, RTU_TIMEOUT).await?;
+            let mut body = vec![0u8; cnt[0] as usize + 2];
+            read_exact_timeout(port, &mut body, RTU_TIMEOUT).await?;
+            let mut full = vec![head[0], head[1], cnt[0]];
+            full.extend_from_slice(&body[..body.len() - 2]);
+            if crc16(&full) != u16::from_le_bytes([body[body.len() - 2], body[body.len() - 1]]) {
+                return Err("RTU 响应 CRC 校验失败".into());
+            }
+            Ok(body[..body.len() - 2].to_vec())
         }
-        match resp_kind {
-            RespKind::Bytes(n) => {
-                let mut body = vec![0u8; n + 2];
-                read_exact_timeout(&mut **port, &mut body, RTU_TIMEOUT).await?;
-                if crc16(&[head[0], head[1], body[0]]) != u16::from_le_bytes([body[1], body[2]]) {
-                    return Err("RTU 响应 CRC 校验失败".into());
-                }
-                Ok(body[0..1].to_vec())
+        RespKind::Registers => {
+            let mut cnt = [0u8; 1];
+            read_exact_timeout(port, &mut cnt, RTU_TIMEOUT).await?;
+            let mut body = vec![0u8; cnt[0] as usize + 2];
+            read_exact_timeout(port, &mut body, RTU_TIMEOUT).await?;
+            let mut full = vec![head[0], head[1], cnt[0]];
+            full.extend_from_slice(&body[..body.len() - 2]);
+            if crc16(&full) != u16::from_le_bytes([body[body.len() - 2], body[body.len() - 1]]) {
+                return Err("RTU 响应 CRC 校验失败".into());
             }
-            RespKind::PackedBits => {
-                let mut cnt = [0u8; 1];
-                read_exact_timeout(&mut **port, &mut cnt, RTU_TIMEOUT).await?;
-                let mut body = vec![0u8; cnt[0] as usize + 2];
-                read_exact_timeout(&mut **port, &mut body, RTU_TIMEOUT).await?;
-                let mut full = vec![head[0], head[1], cnt[0]];
-                full.extend_from_slice(&body[..body.len() - 2]);
-                if crc16(&full) != u16::from_le_bytes([body[body.len() - 2], body[body.len() - 1]]) {
-                    return Err("RTU 响应 CRC 校验失败".into());
-                }
-                Ok(body[..body.len() - 2].to_vec())
+            Ok(body[..body.len() - 2].to_vec())
+        }
+        RespKind::Echo => {
+            // 05/06/10 的响应是请求前 6 字节的回显 + CRC。
+            let mut body = [0u8; 6];
+            read_exact_timeout(port, &mut body, RTU_TIMEOUT).await?;
+            let mut full = vec![head[0], head[1]];
+            full.extend_from_slice(&body[..4]);
+            if crc16(&full) != u16::from_le_bytes([body[4], body[5]]) {
+                return Err("RTU 响应 CRC 校验失败".into());
             }
-            RespKind::Registers => {
-                let mut cnt = [0u8; 1];
-                read_exact_timeout(&mut **port, &mut cnt, RTU_TIMEOUT).await?;
-                let mut body = vec![0u8; cnt[0] as usize + 2];
-                read_exact_timeout(&mut **port, &mut body, RTU_TIMEOUT).await?;
-                let mut full = vec![head[0], head[1], cnt[0]];
-                full.extend_from_slice(&body[..body.len() - 2]);
-                if crc16(&full) != u16::from_le_bytes([body[body.len() - 2], body[body.len() - 1]]) {
-                    return Err("RTU 响应 CRC 校验失败".into());
-                }
-                Ok(body[..body.len() - 2].to_vec())
-            }
-            RespKind::Echo => {
-                // 05/06/10 的响应是请求前 6 字节的回显 + CRC。
-                let mut body = [0u8; 6];
-                read_exact_timeout(&mut **port, &mut body, RTU_TIMEOUT).await?;
-                let mut full = vec![head[0], head[1]];
-                full.extend_from_slice(&body[..4]);
-                if crc16(&full) != u16::from_le_bytes([body[4], body[5]]) {
-                    return Err("RTU 响应 CRC 校验失败".into());
-                }
-                Ok(full)
-            }
+            Ok(full)
         }
     }
 }

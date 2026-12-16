@@ -61,11 +61,11 @@
 
 | 协议（`links.protocol`） | 传输 | 已实现 | 已知边界 |
 |---|---|---|---|
-| `iec104` | TCP / TLS（可双向 mTLS） | 全标准 ASDU、总召/分组召唤/电度/对时/遥控、k/w、t2、多 CA | — |
-| `iec102_ft12` | 串口(RS-485/RS-232) 或 FT1.2 over TCP | **标准 FT1.2 链路**（FCB 交替、ACD→1 级、DFC 退避、E5）+ **标准 102 ASDU**（累计量 2..13、单点、71 产品规格、72 表计时间、读命令 100..123）；记录地址/读命令类型/链路地址宽度可配 | 签名不校验；M_EI_NA_2 与私有类型原字节；只发"最老周期"类读命令；详见 [IEC102_FT12.md](IEC102_FT12.md) |
+| `iec104` | TCP / TLS（可双向 mTLS） | 全标准 ASDU、总召/分组召唤/电度/对时/遥控、k/w、t2、多 CA；默认标准总召（带 IOA=0）；STARTDT/未知 CA/无 IOA 兼容；lib60870 双向互通；桌面端“原始报文”与“分组召唤”调试入口 | 非标 RTU 需站点参数 `startdtCompat=1`；省略 IOA 方言需 `giIoa=0`；GI 不跟踪 ACT_TERM、连接代际 C6 见 KNOWN §八 |
+| `iec102_ft12` | 串口(RS-485/RS-232) 或 FT1.2 over TCP | **标准 FT1.2 链路**（FCB 交替、ACD→1 级、DFC 退避、E5）+ **标准 102 ASDU**（累计量 2..13、单点、71 产品规格、72 表计时间、读命令 100..123）；记录地址/读命令类型/链路地址宽度可配；2026-12 审计修 FCB 重试/数据帧应答/从站重复帧与广播 | 签名不校验；只发"最老周期"类读命令；FT1.2 串口未接共享总线；累计量 i32 回绕；详见 [IEC102_FT12.md](IEC102_FT12.md) |
 | `iec102` | TCP | 旧私有方言（104-APCI + 私有 ASDU） | 仅兼容旧部署；**接真实电表请用 `iec102_ft12`** |
-| `modbus_tcp` / `modbus_udp` / `modbus_rtu` | TCP / UDP / 串口 | FC 01/02/03/04/05/06/10；读分块（≤125 寄存器 / ≤2000 位）；写多寄存器 ≤123；RTU **进程级共享串口总线** + CRC/回显/异常码校验；地址算术 u32 检查；UDP 校验 MBAP | 见 [MODBUS_SPEC.md](MODBUS_SPEC.md) |
-| `opcua` | TCP（可选 Basic256Sha256 + SignAndEncrypt） | 轮询读取（分块 ≤500 节点/请求）；`setpoint` 按节点实际类型写；空 `source_timestamp`→当前时间 | 无订阅/无 browse；nodeId 固定 `ns=2;i=point_id`；无 select；见 [OPCUA_MQTT_SPEC.md](OPCUA_MQTT_SPEC.md) |
+| `modbus_tcp` / `modbus_udp` / `modbus_rtu` | TCP / UDP / 串口 | FC 01/02/03/04/05/06/10；读分块（≤125 寄存器 / ≤2000 位）；写多寄存器 ≤123；RTU **进程级共享串口总线** + CRC/回显/异常码校验；**TCP 自实现 MBAP + 2s 超时**、容忍非标 tx/UnitID/分片、写回显严格、按区容错；RTU 迟到帧排空 | UDP 写回显/广播、RTU 广播、超时未暴露 UI；见 [MODBUS_SPEC.md](MODBUS_SPEC.md) |
+| `opcua` | TCP（可选 Basic256Sha256 + SignAndEncrypt） | 轮询读取（分块 ≤500，遇 MaxNodesPerRead 小自适应减半）；`setpoint` 按节点实际类型写；空 `source_timestamp`→当前时间；Bad 状态不伪造值/旧值标 IV | 无订阅/无 browse；nodeId 固定 `ns=2;i=point_id`；匿名认证硬编码；无真实 PKI 动态验证；见 [OPCUA_MQTT_SPEC.md](OPCUA_MQTT_SPEC.md) |
 
 **统一能力**：CA/IOA 宽度布局参数化（104）；归一化分母可配；工程变换；品质位；链路仲裁；周期召唤。
 
@@ -73,8 +73,8 @@
 
 | 通道 | 实现 | 已知边界 |
 |---|---|---|
-| 时序库 | InfluxDB 1.x `/write` 或 VictoriaMetrics（单机 `/write` 或集群 `/insert/0/influx/write`）；`StorageBackend` 热切换；三序列（变位、SOE、周期快照）；**失败落盘**（段 8MB/总 128MB）恢复补发 | 轮询式查询；无订阅 |
-| MQTT | `{prefix}/{station_id}/{point_id}` 发布 JSON；QoS 0/1/2（默认 1）；**队列满/断连/发布失败落盘**（段 4MB/总 64MB）补发 | 无 TLS 客户端配置项；无 retained/遗嘱 |
+| 时序库 | InfluxDB 1.x `/write` 或 VictoriaMetrics（单机 `/write` 或集群 `/insert/0/influx/write`）；`StorageBackend` 热切换；三序列（变位、SOE、周期快照）；**失败/满队列从队首切最旧批落盘**（段 8MB/总 128MB）恢复按序补发、停用落盘 | 轮询式查询；无订阅；溢出落盘仍在 dispatch 线程 I/O |
+| MQTT | `{prefix}/{station_id}/{point_id}` 发布 JSON；QoS 0/1/2（默认 1）；**队列满/断连/发布失败落盘**（段 4MB/总 64MB）补发；PUBACK/PUBCOMP 后推进游标、严格旧→新、热改配置生效 | 无 TLS 客户端配置项；无 retained/遗嘱；内存 QoS1 未写前落盘 |
 | REST + WS | 见 §6；WS 事件：`link_state / active_link / data / soe / status_snapshot / lagged / cluster_event` | — |
 
 ### 4.3 从站模拟器
@@ -92,7 +92,7 @@
 | 主备 Active-Standby | 优先级最高者活跃，其余热备；故障即切；恢复后稳定期抢占 |
 | 分片 Load-Balancing | 按子站哈希分布所有权；节点故障由存活节点接管；恢复再平衡 |
 | 仲裁 | 3 节点严格多数派（>total/2）；2 节点需 `witness_url`（缺见证者会告警并允许运行）；仲裁失败自我隔离停采 |
-| 配置同步 | 在线广播 + 启动追赶；AES-256-GCM（随机 nonce）；revision 单调（旧版本忽略）；令牌为空则拒绝同步 |
+| 配置同步 | 在线广播 + 启动追赶；AES-256-GCM（随机 nonce）；revision 严格单调 + 同锁事务版本比较（旧/并发旧版本忽略）；evaluate 互斥；令牌为空则拒绝同步 |
 | 状态聚合 | 任意节点 `/api/status` 返回全站（标注 owner）；非拥有节点趋势查询自动代理 |
 
 ## 6. REST API 摘要（除登录外全部需鉴权）

@@ -206,29 +206,42 @@ async fn m_ps_na_slave_emits_scd_and_master_decodes() {
 }
 
 // ---------------------------------------------------------------------------
-// GI 组召唤(QOI=21-36):本从站无分组模型 → 否定确认
+// GI 组召唤(QOI=21-36):已支持(分组过滤见 gi_group_interrogation.rs)。
+// 本从站点位未分组(group=0) → 组 1 应获激活确认,但不随组召唤上送任何点位。
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn gi_group_interrogation_negative_confirmed() {
+async fn gi_group_interrogation_activates_and_excludes_ungrouped_points() {
     let (mut slave, port, log) = spawn_slave_with(vec![(
-        1,
+        100,
         AsduTypeId::MSpNa1,
         DataPointValue::SinglePoint { value: true },
     )])
     .await;
     let mut master = MasterBuilder::new(port, 1).connect().await;
     wait_initialized(&master.conn).await;
-    // QOI=21(组 1):应回否定 ACT_CON,不上送数据。
+    // QOI=21(组 1):ACT_CON 应确认第 1 组;未分组点位(group=0)不得上送。
     master.conn.send_interrogation_with_qoi(1, Some(21), None).await.unwrap();
     let ev = wait_for_log_event(
         &log,
-        |e| e.detail.contains("GI 组召唤不支持"),
+        |e| e.detail.contains("GI 组召唤激活确认"),
         DEFAULT_TIMEOUT,
     )
     .await
-    .expect("group GI should be negatively confirmed");
-    assert!(ev.detail.contains("QOI=21"), "log should mention QOI, got {}", ev.detail);
+    .expect("group GI should be positively confirmed");
+    assert!(ev.detail.contains("CA=1"), "log should mention CA=1, got {}", ev.detail);
+    assert!(
+        ev.detail.contains("第 1 组"),
+        "log should mention group 1, got {}",
+        ev.detail
+    );
+    // 给组召唤扫描留出时间,确认未分组点位未作为数据上送。
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let ungrouped = master_point_value(&master.conn, 1, 100, AsduTypeId::MSpNa1).await;
+    assert!(
+        ungrouped.is_err(),
+        "ungrouped point (group=0) must not be sent by group 1 GI, got {ungrouped:?}"
+    );
     let _ = master.shutdown().await;
     let _ = slave.stop().await;
 }

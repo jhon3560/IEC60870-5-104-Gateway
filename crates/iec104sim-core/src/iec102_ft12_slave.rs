@@ -217,6 +217,11 @@ async fn handle_conn(
     let mut read_buf = [0u8; 512];
     // 2 级数据待取队列(应答 = 数据 ASDU + 请求镜像终止帧)。
     let mut class2: VecDeque<Vec<u8>> = VecDeque::new();
+    // FCB 重复帧保护(仅 FCV=1 的非广播主站帧): 记录上次处理帧的 FCB/功能码/应答,
+    // 同 FCB 重发时只重发上次应答,不重复执行(重复召唤/重复取走 2 级帧)。
+    let mut last_fcb: Option<bool> = None;
+    let mut last_fc: Option<u8> = None;
+    let mut last_resp: Option<Vec<u8>> = None;
 
     loop {
         if shutdown.load(Ordering::SeqCst) {
@@ -243,55 +248,79 @@ async fn handle_conn(
                 continue; // 只处理主站发来的帧
             }
             let Some(addr) = frame.addr() else { continue };
-            if addr != cfg.link_address && addr != lp.max_addr() {
-                continue; // 不是发给本站的(最大地址视作广播)
-            }
+            let Some(ctrl) = frame.ctrl() else { continue };
             let Some(fc_code) = frame.fc() else { continue };
+            if ctrl & ft12::CTRL_PRM == 0 {
+                continue; // 只处理主站发来的帧
+            }
+            let own_addr = addr == cfg.link_address;
+            // 广播地址(地址宽度 > 0 时的全 1:1 字节 0xFF / 2 字节 0xFFFF)。
+            // 标准规定从动站不得应答广播帧(否则总线上多表同时回 E5 冲突)。
+            let is_broadcast = lp.addr_size > 0 && addr == lp.max_addr() && !own_addr;
+            if !own_addr && !is_broadcast {
+                continue; // 不是发给本站的
+            }
+            let fcv = ctrl & ft12::CTRL_FCV != 0;
+            let fcb = ctrl & ft12::CTRL_FCB != 0;
+            // FCB 重复帧:同 FCB + 同功能码(FCV=1) → 重发上次应答,不重复执行。
+            // FCV=0 的帧不参与重复判定(兼容不用 FCB 的简单主站/表计)。
+            if !is_broadcast && fcv && last_fcb == Some(fcb) && last_fc == Some(fc_code) {
+                if let Some(resp) = &last_resp {
+                    if !resp.is_empty() {
+                        let _ = stream.write_all(resp).await;
+                    }
+                }
+                continue;
+            }
+            let mut resp: Vec<u8> = Vec::new();
             match fc_code {
                 fc::RESET_REMOTE_LINK | fc::RESET_USER_PROCESS => {
+                    // 复位链路同时清空 2 级队列与 FCB 状态。
                     class2.clear();
-                    let _ = stream.write_all(&ft12::encode_single_ack()).await;
+                    last_fcb = None;
+                    last_fc = None;
+                    last_resp = None;
+                    resp = ft12::encode_single_ack().to_vec();
                 }
                 fc::TEST_LINK => {
-                    let _ = stream.write_all(&ft12::encode_single_ack()).await;
+                    resp = ft12::encode_single_ack().to_vec();
                 }
                 fc::REQUEST_LINK_STATUS => {
                     // 链路状态:固定帧,PRM=0,FC=11。
                     if let Ok(f) = ft12::encode_fixed_p(fc::LINK_STATUS, cfg.link_address, lp) {
-                        let _ = stream.write_all(&f).await;
+                        resp = f;
                     }
                 }
                 fc::REQUEST_CLASS2 | fc::REQUEST_CLASS1 => {
                     // 102 的应答都是 2 级数据;1 级队列为空 → 无数据。
-                    let next = if fc_code == fc::REQUEST_CLASS2 { class2.pop_front() } else { None };
-                    match next {
-                        Some(bytes) => {
-                            // 102 的应答都是 2 级数据:不置 ACD(ACD 只表示"有 1 级数据/事件",
-                            // 拿它暗示"还有 2 级数据"会让主站去拉不存在的 1 级队列。
-                            // 主站靠继续轮询 2 级、直到收到终止帧或 FC=9 来收完应答)。
-                            if let Ok(f) = ft12::encode_variable_p(fc::USER_DATA, cfg.link_address, &bytes, lp) {
-                                let _ = stream.write_all(&f).await;
+                    // 广播轮询不取队列也不应答。
+                    if !is_broadcast {
+                        let next = if fc_code == fc::REQUEST_CLASS2 { class2.pop_front() } else { None };
+                        resp = match next {
+                            Some(bytes) => {
+                                // 102 的应答都是 2 级数据:不置 ACD(ACD 只表示"有 1 级数据/事件",
+                                // 拿它暗示"还有 2 级数据"会让主站去拉不存在的 1 级队列。
+                                // 主站靠继续轮询 2 级、直到收到终止帧或 FC=9 来收完应答)。
+                                ft12::encode_variable_p(fc::USER_DATA, cfg.link_address, &bytes, lp)
+                                    .unwrap_or_default()
                             }
-                        }
-                        None => {
-                            // 无所请求的用户数据(固定帧 FC=9)。
-                            if let Ok(f) = ft12::encode_fixed_p(fc::NO_USER_DATA, cfg.link_address, lp) {
-                                let _ = stream.write_all(&f).await;
+                            None => {
+                                // 无所请求的用户数据(固定帧 FC=9)。
+                                ft12::encode_fixed_p(fc::NO_USER_DATA, cfg.link_address, lp)
+                                    .unwrap_or_default()
                             }
-                        }
+                        };
                     }
                 }
                 fc::SEND_CONFIRM | fc::SEND_NO_REPLY => {
                     let user = frame.user();
                     match s102::decode(user, ap) {
                         Ok(req) => {
-                            let mut queued = false;
                             if let Some((dtype, billing_src)) = read_target(req.type_id) {
                                 let pts = if billing_src { &billing } else { &runtime };
                                 if let Some(data) = build_totals_asdu(&cfg, pts, dtype, req.record, time) {
                                     if let Ok(b) = s102::encode(&data, ap) {
                                         class2.push_back(b);
-                                        queued = true;
                                     }
                                 }
                             }
@@ -302,31 +331,35 @@ async fn handle_conn(
                             };
                             if let Ok(b) = s102::encode(&term, ap) {
                                 class2.push_back(b);
-                            } else {
-                                queued = false;
                             }
-                            let _ = queued;
                             if fc_code == fc::SEND_CONFIRM {
-                                let _ = stream.write_all(&ft12::encode_single_ack()).await;
+                                resp = ft12::encode_single_ack().to_vec();
                             }
                         }
                         Err(_) => {
                             // 解不出 ASDU:否定确认。
                             if fc_code == fc::SEND_CONFIRM {
-                                if let Ok(f) = ft12::encode_fixed_p(fc::NACK, cfg.link_address, lp) {
-                                    let _ = stream.write_all(&f).await;
-                                }
+                                resp = ft12::encode_fixed_p(fc::NACK, cfg.link_address, lp)
+                                    .unwrap_or_default();
                             }
                         }
                     }
                 }
                 _ => {
                     if fc_code == fc::SEND_CONFIRM {
-                        if let Ok(f) = ft12::encode_fixed_p(fc::NOT_IMPLEMENTED, cfg.link_address, lp) {
-                            let _ = stream.write_all(&f).await;
-                        }
+                        resp = ft12::encode_fixed_p(fc::NOT_IMPLEMENTED, cfg.link_address, lp)
+                            .unwrap_or_default();
                     }
                 }
+            }
+            // 仅带 FCV 的标准帧参与 FCB 状态机(广播帧不更新:标准广播不带 FCB 语义)。
+            if !is_broadcast && fcv && ft12::fcv_required(fc_code) {
+                last_fcb = Some(fcb);
+                last_fc = Some(fc_code);
+                last_resp = Some(resp.clone());
+            }
+            if !is_broadcast && !resp.is_empty() {
+                let _ = stream.write_all(&resp).await;
             }
         }
     }
@@ -415,8 +448,8 @@ mod tests {
             other => panic!("应为累计量, 实际 {other:?}"),
         }
 
-        // 再请求 2 级 → 终止帧(请求镜像, COT=10)
-        s.write_all(&ft12::encode_fixed_p(ft12::CTRL_PRM | ft12::CTRL_FCV | fc::REQUEST_CLASS2, 5, lp).unwrap()).await.unwrap();
+        // 再请求 2 级 → 终止帧(请求镜像, COT=10)。FCB 必须交替(标准重复帧保护)。
+        s.write_all(&ft12::encode_fixed_p(ft12::CTRL_PRM | ft12::CTRL_FCV | ft12::CTRL_FCB | fc::REQUEST_CLASS2, 5, lp).unwrap()).await.unwrap();
         let f = read_frame(&mut s, &mut st).await.expect("应收到终止帧");
         let Ft12Frame::Variable { user, .. } = &f else { panic!("应为可变帧") };
         let term = s102::decode(user, ap).unwrap();
@@ -424,7 +457,7 @@ mod tests {
         assert_eq!(term.cause, cause::ACTIVATION_TERM);
         assert!(s102::mirrors(&term, &req));
 
-        // 再请求 2 级 → 无数据(固定帧 FC=9)
+        // 再请求 2 级 → 无数据(固定帧 FC=9)。FCB 交替回 0。
         s.write_all(&ft12::encode_fixed_p(ft12::CTRL_PRM | ft12::CTRL_FCV | fc::REQUEST_CLASS2, 5, lp).unwrap()).await.unwrap();
         let f = read_frame(&mut s, &mut st).await.expect("应收到无数据帧");
         match f {

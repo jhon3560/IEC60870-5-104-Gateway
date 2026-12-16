@@ -54,6 +54,9 @@ struct Iec102Inner {
     recv_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// 协议状态(SSN/RSN/startdt_acked/时标)。
     protocol: Mutex<ProtocolState>,
+    /// 最早一个未确认 I 帧的发送时刻(仅当 pending_acks 非空时有效;0 = 无)。
+    /// 用于 t1("等待已发 I 帧确认超时")判定。锁序: protocol → unacked_since。
+    unacked_since: Mutex<Option<std::time::Instant>>,
 }
 
 /// IEC102 主站驱动。
@@ -80,6 +83,7 @@ impl Iec102Master {
                 stop_flag: AtomicBool::new(false),
                 recv_handle: Mutex::new(None),
                 protocol: Mutex::new(protocol),
+                unacked_since: Mutex::new(None),
             }),
         }
     }
@@ -209,6 +213,9 @@ impl ProtocolMaster for Iec102Master {
             if let Some(h) = inner.recv_handle.lock().unwrap().take() {
                 h.abort();
             }
+            if let Ok(mut p) = inner.protocol.lock() {
+                p.startdt_acked = false;
+            }
             if let Some(mut w) = inner.write.lock().await.take() {
                 let _ = w.write_all(&STOPDT_ACT).await;
             }
@@ -309,24 +316,60 @@ async fn receive_loop(inner: Arc<Iec102Inner>, mut r: OwnedReadHalf, initial: Ve
             process_frame(&inner, &frame).await;
         }
     }
+    // 收包循环退出(对端关闭/读错/t1 超时): STARTDT 状态随链路失效复位,
+    // 否则崩溃后 supervisor/查询仍把链路当"已初始化"。
+    if let Ok(mut p) = inner.protocol.lock() {
+        p.startdt_acked = false;
+    }
 }
 
 /// 处理一帧(U/S/I)。
+///
+/// 2026-12 审计修复:旧实现只认 STARTDT CON(0x0B)与 TESTFR ACT(0x43),
+/// 对 TESTFR CON(0x83)与 S 帧直接忽略 —— 导致 t3 心跳后 t1 到点误判断链,
+/// 且对端仅用 S 帧确认 I 帧时 pending_acks 永不释放(k 窗口满)。
 async fn process_frame(inner: &Arc<Iec102Inner>, frame: &[u8]) {
     if frame.len() < 6 || frame[0] != 0x68 {
         return;
     }
     let ctrl1 = frame[2];
-    // U 帧: STARTDT CON / TESTFR ACT。
+    // 任何合法帧都证明对端在线:刷新 last_rx 并清除 TESTFR 等待(TESTFR CON 也在此消化)。
+    if let Ok(mut p) = inner.protocol.lock() {
+        p.last_rx = std::time::Instant::now();
+        p.test_pending_deadline = None;
+    }
+    // U 帧: STARTDT / STOPDT / TESTFR。
     if ctrl1 & 0x03 == 0x03 {
-        if ctrl1 == 0x0B {
-            if let Ok(mut p) = inner.protocol.lock() {
-                p.startdt_acked = true;
+        match ctrl1 {
+            0x0B => {
+                // STARTDT CON
+                if let Ok(mut p) = inner.protocol.lock() {
+                    p.startdt_acked = true;
+                }
             }
-        } else if ctrl1 == 0x43 {
-            // TESTFR ACT → 回 CON。
-            if let Some(w) = inner.write.lock().await.as_mut() {
-                let _ = w.write_all(&TESTFR_CON).await;
+            0x13 | 0x23 => {
+                // STOPDT ACT / CON: 停止数据传输。
+                if let Ok(mut p) = inner.protocol.lock() {
+                    p.startdt_acked = false;
+                }
+            }
+            0x43 => {
+                // TESTFR ACT → 回 CON。
+                if let Some(w) = inner.write.lock().await.as_mut() {
+                    let _ = w.write_all(&TESTFR_CON).await;
+                }
+            }
+            _ => {} // 0x83 TESTFR CON: 活性已在上方刷新
+        }
+        return;
+    }
+    // S 帧: 只承载对端 N(R),释放已确认的 I 帧(k 窗口)。
+    if ctrl1 & 0x03 == 0x01 {
+        let peer_nr = (((frame[4] as u16) >> 1) | ((frame[5] as u16) << 7)) & 0x7FFF;
+        if let Ok(mut p) = inner.protocol.lock() {
+            observe_peer_nr(&mut p, peer_nr);
+            if p.pending_acks.is_empty() {
+                *inner.unacked_since.lock().unwrap() = None;
             }
         }
         return;
@@ -335,6 +378,17 @@ async fn process_frame(inner: &Arc<Iec102Inner>, frame: &[u8]) {
     if ctrl1 & 0x01 == 0x00 {
         if let Err(e) = store_frame(inner, frame).await {
             log::warn!("IEC102 解码失败: {}", e);
+        }
+    }
+}
+
+/// 对端 N(R) 确认: 弹出所有已被确认的未决 I 帧序号(忽略超前/越界的 N(R))。
+fn observe_peer_nr(p: &mut ProtocolState, peer_nr: u16) {
+    while let Some(&front) = p.pending_acks.front() {
+        if front != peer_nr && (peer_nr.wrapping_sub(front) & 0x7FFF) < 0x4000 {
+            p.pending_acks.pop_front();
+        } else {
+            break;
         }
     }
 }
@@ -353,13 +407,9 @@ async fn store_frame(inner: &Arc<Iec102Inner>, frame: &[u8]) -> Result<Iec102Asd
             p.initialized = true;
         }
         // 对端 N(R) → 释放我方 pending_acks(N(R) 超前于已发 N(S) 的忽略)。
-        let peer_nr = parsed.peer_recv_seq;
-        while let Some(&front) = p.pending_acks.front() {
-            if front != peer_nr && (peer_nr.wrapping_sub(front) & 0x7FFF) < 0x4000 {
-                p.pending_acks.pop_front();
-            } else {
-                break;
-            }
+        observe_peer_nr(&mut p, parsed.peer_recv_seq);
+        if p.pending_acks.is_empty() {
+            *inner.unacked_since.lock().unwrap() = None;
         }
         // V(R) 只前进(重复帧不回退,同 104 主站 M1)。
         let is_new = parsed.peer_send_seq == p.rsn
@@ -440,8 +490,12 @@ async fn send_command(inner: &Arc<Iec102Inner>, command: Iec102TypeId, ca: u16) 
             )));
         }
         let ssn = p.ssn;
+        let was_empty = p.pending_acks.is_empty();
         p.ssn = (p.ssn + 1) & 0x7FFF;
         p.pending_acks.push_back(ssn);
+        if was_empty {
+            *inner.unacked_since.lock().unwrap() = Some(std::time::Instant::now());
+        }
         p.unacked_received = 0;
         p.pending_ack_deadline = None;
         (ssn, p.rsn)
@@ -473,30 +527,43 @@ async fn send_sframe(inner: &Arc<Iec102Inner>, rsn: u16) -> bool {
 /// 返回 false = 链路已死(应退出收包循环)。
 async fn tick_idle(inner: &Arc<Iec102Inner>) -> bool {
     let now = std::time::Instant::now();
-    let (ack, test, dead) = {
+    let (ack, test, dead, dead_reason) = {
         let Ok(mut p) = inner.protocol.lock() else { return false };
-        if p.test_pending_deadline.map(|d| now >= d).unwrap_or(false) {
-            (None, false, true)
+        // t1: 已发 I 帧超过 t1 仍未收到 N(R) 确认 → 链路失效(标准 t1 语义)。
+        let unacked_expired = !p.pending_acks.is_empty()
+            && inner
+                .unacked_since
+                .lock()
+                .unwrap()
+                .map(|t| now.saturating_duration_since(t) >= p.t1)
+                .unwrap_or(false);
+        if unacked_expired {
+            (None, false, true, Some("t1 超时:已发 I 帧未被确认"))
+        } else if p.test_pending_deadline.map(|d| now >= d).unwrap_or(false) {
+            (None, false, true, Some("t1 超时:TESTFR ACT 后对端无响应"))
         } else if let Some(d) = p.pending_ack_deadline {
             if now >= d {
                 p.unacked_received = 0;
                 p.pending_ack_deadline = None;
-                (Some(p.rsn), false, false)
+                (Some(p.rsn), false, false, None)
             } else {
-                (None, false, false)
+                (None, false, false, None)
             }
         } else if p.test_pending_deadline.is_none()
             && now.saturating_duration_since(p.last_rx) >= p.t3
         {
             p.test_pending_deadline = Some(now + p.t1);
-            (None, true, false)
+            (None, true, false, None)
         } else {
-            (None, false, false)
+            (None, false, false, None)
         }
     };
     if dead {
         inner.state_tx.send_replace(MasterState::Disconnected);
-        log::warn!("IEC102 链路 t1 超时:TESTFR ACT 后对端无响应,判定断链");
+        log::warn!(
+            "IEC102 链路断开:{}",
+            dead_reason.unwrap_or("t1 超时")
+        );
         return false;
     }
     if let Some(rsn) = ack {

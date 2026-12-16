@@ -281,6 +281,8 @@ pub fn delete_group(scada: &Arc<ScadaState>, id: i64) -> Result<(), String> {
 
 pub fn create_station(scada: &Arc<ScadaState>, args: StationArgs) -> Result<Station, String> {
     let s = err(scada.db.create_station(args.group_id, &args.station_id, &args.name))?;
+    // C3：同 id 重建时解除删除墓碑，否则 reconcile 会被墓碑挡住。
+    scada.runtime.clear_removed(&s.station_id);
     scada.runtime.reconcile(&s.station_id);
     config_changed(scada);
     Ok(s)
@@ -886,12 +888,22 @@ pub fn apply_config_sync(
     if dump.revision <= local {
         return Ok(()); // 旧版本忽略
     }
+    // C2：check 与 import 在 DB 同锁内完成；并发到达时只有更高 revision 生效。
+    let applied = err(scada.db.import_config_if_newer(&dump))?;
+    if !applied {
+        log::info!(
+            "忽略集群配置同步: rev {} 已不高于本地 {}（并发更新已生效）",
+            dump.revision, scada.db.config_revision()
+        );
+        return Ok(());
+    }
     log::info!("应用集群配置同步: rev {} -> {}", local, dump.revision);
-    err(scada.db.import_config(&dump))?;
     if let Some(cm) = scada.runtime.cluster.read().unwrap().clone() {
         cm.push_event("config_synced", &format!("应用同步配置 rev {}", dump.revision));
     }
-    // 全站 reconcile 应用新配置(集群门控决定是否拉起)。
+    // 全站 reconcile 应用新配置(集群门控决定是否拉起)；导入可能恢复了
+    // 之前被删除的同 id 子站，先解除删除墓碑（C3）。
+    scada.runtime.clear_removed_all();
     for s in err(scada.db.list_stations())? {
         scada.runtime.reconcile(&s.station_id);
     }

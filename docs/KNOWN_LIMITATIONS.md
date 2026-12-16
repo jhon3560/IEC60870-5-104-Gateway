@@ -106,3 +106,24 @@
 - 不做 IEC102 之外的计量规约（DL/T645 等）；
 - 不做无限缓冲：所有队列有上限 + 丢弃计数（防止 OOM 拖死采集）；
 - 不做"保证不丢"的强持久化：落盘缓冲是"失败时兜底"，不是 WAL。
+
+## 八、2026-12 全盘复审计新增边界与未修项
+
+> 详见 [AUDIT_2026-12-17.md](AUDIT_2026-12-17.md) 与子报告 [docs/audit-2026-12-17/](audit-2026-12-17/)；已修项见报告 §2–§5，这里只列**修复后仍存在**的边界/未修项。
+
+| 项 | 现状 / 取舍 | 影响 / 后续 |
+|---|---|---|
+| IEC104 主站 GI 可观测性 | 不跟踪 ACT_CON/ACT_TERM：无确认/无终止仍报 Ok、数据照收 | 兼容性好；需严格时序/失败检测时后续给 `ProtocolState` 加计数/告警 |
+| IEC104 从站 `wait_window` | 单点发送在 k 满时等 1s 后强制放行（防死等）；高负载/不 ACK 对端可能超 k | 保留；k/w 匹配时无影响 |
+| IEC104 主站 t1 | liveness 由 TESTFR 驱动，不因未确认 I 帧（`pending_acks`）断链；k 满后新命令 t1 超时失败 | 有意兼容 N(R) 滞留的真实从站；需要严格 t1 断链时后续加选项 |
+| IEC104 连接代际（C6） | teardown 等 receiver 2s 超时后放弃；极端卡死时旧 receiver 可能影响新连接 | 未动态复现；后续每次 connect 新 Arc/epoch |
+| IEC104 TLS 发送 | connect/TLS 握手已改异步 + `spawn_blocking`；**发送**分支仍用 std Mutex 阻塞写（≤2s deadline） | 已解决主要 worker 冻结；后续可换 tokio-native-tls/异步写 |
+| 非标兼容配置 | 默认标准；不响应 STARTDT 的 RTU 需站点参数“STARTDT 兼容”=1；省略 IOA 方言需“总召 IOA”=0；旧库迁移把 `gi_ioa=0` 改为 1 | 现场先核对参数页；参数语义见 §3.1 |
+| 广播 GI/CI | 未知 CA 常规 GI/CI 回 COT=46N；广播地址（0xFFFF/0xFF00）按广播处理、不走 CA 表 | 记录 |
+| 累计量 i64（X-1） | 4 字节累计量 ≥2^31 在共享 `DataPointValue::IntegratedValue(i32)` 回绕为负；已留 `#[ignore]` 复现 | 共享类型 i32→i64 + DB/前端/北向全链路改造；现场电度通常 <2^31 |
+| FT1.2 串口共享总线 | 未接入 Modbus RTU 的进程级共享总线；102+RTU 同物理口无互斥；`cmd_tx` 无界 | 现场避免混用；后续接入总线/有界队列 |
+| Modbus 残余 | UDP 写回显/非标 tx=0/广播未覆盖；RTU 广播未支持；响应/连接超时未暴露 UI（固定 2s/10s） | 后续参数化/补测 |
+| OPC UA 认证/PKI | 运行时仍硬编码匿名认证；Basic256Sha256/PKI 未做真实证书动态验证 | 现场需认证/加密先补 |
+| MQTT/Influx 残余 | 内存 QoS1 未写前落盘（崩溃窗口）；溢出仍在 dispatch 线程批量盘 I/O；Influx 配置/URL/重定向（IF-5/6） | 后续 WAL/异步溢出队列 |
+| Tauri/更新/CI | 命令层持 connections 锁等连接锁；update 无单飞；arbiter panic 不重建；dispatch 持锁范围；zip 4.6.1 随 updater（minisign 前置）；npm dev 链 advisory；CI 仍 cap-lints；GHA 浮标签 | 见报告 §8；按优先级后续处理 |
+| schema v15 | 旧二进制不能打开 v15 库（`startdt_compat` 列/`gi_ioa` 迁移）；回退需恢复升级前 DB 备份 | 升级前备份；迁移幂等 |

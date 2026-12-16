@@ -302,6 +302,7 @@ export interface StationParams {
   k: number
   w: number
   giIoa: number
+  startdtCompat?: number
   giInterval: number
   counterInterval: number
   clockSyncInterval: number

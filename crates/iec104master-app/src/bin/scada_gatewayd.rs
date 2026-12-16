@@ -354,7 +354,10 @@ fn router(scada: AppState, token: String, auth: Arc<AuthManager>, require_pwd_ch
     let api = Router::new()
         .route("/auth/login", post(move |State(scada): State<AppState>, ConnectInfo(ip): ConnectInfo<SocketAddr>, Json(b): Json<LoginReq>| async move {
             let auth = scada.auth.clone().expect("auth not mounted");
-            match auth.login(&ip.ip().to_string(), &b.username, &b.password) {
+            // C1：Argon2 在 spawn_blocking + 并发闸门中执行，避免阻塞 tokio worker。
+            let ip_s = ip.ip().to_string();
+            let (uname, pwd) = (b.username.clone(), b.password.clone());
+            match auth.login_async(&ip_s, &uname, &pwd).await {
                 Ok(sid) => {
                     log::info!("登录成功: user={} ip={}", b.username, ip.ip());
                     let cookie = format!(
@@ -415,9 +418,9 @@ fn router(scada: AppState, token: String, auth: Arc<AuthManager>, require_pwd_ch
             let Some(u) = session_user(&headers, &uri, &token, &auth) else {
                 return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "未登录" }))).into_response();
             };
-            let old = b.get("oldPassword").and_then(|v| v.as_str()).unwrap_or("");
-            let new = b.get("newPassword").and_then(|v| v.as_str()).unwrap_or("");
-            match auth.change_password(&u, old, new) {
+            let old = b.get("oldPassword").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let new = b.get("newPassword").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            match auth.change_password_async(&u, &old, &new).await {
                 Ok(()) => ok(serde_json::json!({ "ok": true })),
                 Err(e) => fail(e),
             }

@@ -181,6 +181,8 @@ pub struct ClusterManager {
     /// 节点间互信令牌(复用网关 API 令牌)。
     api_token: String,
     stop_flag: AtomicBool,
+    /// 串行化 evaluate（C2：update_config/loop_run/start 并发评估会互相踩配置追赶）。
+    evaluate_lock: std::sync::Mutex<()>,
 }
 
 impl ClusterManager {
@@ -205,6 +207,7 @@ impl ClusterManager {
             runtime,
             api_token,
             stop_flag: AtomicBool::new(false),
+            evaluate_lock: std::sync::Mutex::new(()),
         })
     }
 
@@ -480,6 +483,11 @@ impl ClusterManager {
     }
 
     fn evaluate(self: &Arc<Self>) {
+        // C2：同一时刻只允许一轮评估（拉取/导入/所有权切换），避免并发评估交错。
+        let _eval_guard = match self.evaluate_lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
         let cfg = self.config();
         let enabled_now = cfg.enabled;
         let transition = enabled_now != self.was_enabled.load(Ordering::SeqCst);
@@ -701,18 +709,27 @@ impl ClusterManager {
         if let Some((url, rev)) = best_peer {
             log::info!("配置落后(本地 {local_rev} < 对端 {rev}),从 {url} 追赶");
             if let Some(dump) = self.pull_config(&url) {
-                if dump.revision > local_rev {
-                    if let Err(e) = self.db.import_config(&dump) {
-                        log::error!("导入配置失败: {e}");
-                    } else {
+                // C2：比较与导入在 DB 同锁/同事务内完成；慢拉取返回旧 dump 时不会覆盖
+                // 期间已同步的更新配置。
+                match self.db.import_config_if_newer(&dump) {
+                    Ok(true) => {
                         self.push_event("config_synced", &format!("配置同步自 {url} (rev {})", dump.revision));
-                        // 全站 reconcile 应用新配置。
+                        // 全站 reconcile 应用新配置；导入可能恢复之前删除的同 id 子站，
+                        // 先解除删除墓碑（C3）。
+                        self.runtime.clear_removed_all();
                         if let Ok(list) = self.db.list_stations() {
                             for st in list {
                                 self.runtime.reconcile(&st.station_id);
                             }
                         }
                     }
+                    Ok(false) => {
+                        log::info!(
+                            "忽略过期配置 dump (rev {} <= 本地 {}；拉取期间可能已有更新同步)",
+                            dump.revision, self.db.config_revision()
+                        );
+                    }
+                    Err(e) => log::error!("导入配置失败: {e}"),
                 }
             }
         }

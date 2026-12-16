@@ -766,13 +766,13 @@ mod tests {
         let mut bytes = vec![0x68, 0x17, 0x00, 0x00, 0x00, 0x00];
         bytes.extend_from_slice(&[0x24, 0x01, 0x03, 0x00, 0x01, 0x00]);
         bytes.extend_from_slice(&[0x05, 0x00, 0x00]);
-        bytes.extend_from_slice(&3.14f32.to_le_bytes());
+        bytes.extend_from_slice(&3.125f32.to_le_bytes());
         bytes.push(0x00);
         bytes.extend_from_slice(&[0xE8, 0x03, 30, 12, 29, 4, 26]);
         // ms=1000 → 秒=1 余=0
         assert_eq!(
             format_single_object_detail(&bytes).as_deref(),
-            Some("IOA=5 val=3.140000 q=OK t=04-29 12:30:01.000")
+            Some("IOA=5 val=3.125000 q=OK t=04-29 12:30:01.000")
         );
     }
 
@@ -882,7 +882,7 @@ mod tests {
         let mut bytes = vec![0x68, 0x17, 0x00, 0x00, 0x00, 0x00];
         bytes.extend_from_slice(&[0x24, 0x01, 0x03, 0x00, 0x01, 0x00]); // type 36, VSQ=1, COT=3, CA=1
         bytes.extend_from_slice(&[0x05, 0x00, 0x00]); // IOA=5
-        bytes.extend_from_slice(&3.14f32.to_le_bytes());
+        bytes.extend_from_slice(&3.125f32.to_le_bytes());
         bytes.push(0x00); // QDS
         // CP56Time2a: ms=1000(0x03 0xE8), min=30, hour=12, day=29, month=4, year=26
         bytes.extend_from_slice(&[0xE8, 0x03, 30, 12, 29, 4, 26]);

@@ -508,15 +508,22 @@ fn poll_loop(
         })
         .collect();
     let poll_interval = inner.config.poll_interval;
+    // 2026-12 审计: 分块上限**自适应**服务端 MaxNodesPerRead。O7 固定 500 块在
+    // MaxNodesPerRead < 500 的服务端(常见 100,甚至 10/2)仍会整批 BadTooManyOperations,
+    // 导致每次轮询都失败、链路被误判 Error 并循环重连。遇到服务端级
+    // BadTooManyOperations 时把块大小减半重试,并记住更小上限供后续轮次使用。
+    let mut chunk_limit = MAX_NODES_PER_READ.max(1);
 
     loop {
         if inner.stop_flag.load(Ordering::SeqCst) {
             return;
         }
-        // 读一轮(全量), 按服务端 MaxNodesPerRead 分块 —— 旧实现一次 read 全部点,
-        // 超过服务端上限(常见 100/1000)会整批 BadTooManyOperations, 大点表永远读不到(O7)。
+        // 读一轮(全量), 按 chunk_limit 分块。
         let mut read_err: Option<String> = None;
-        for chunk in points.chunks(MAX_NODES_PER_READ) {
+        let mut idx = 0usize;
+        while idx < points.len() {
+            let take = chunk_limit.min(points.len() - idx);
+            let chunk = &points[idx..idx + take];
             let nodes: Vec<ReadValueId> = chunk
                 .iter()
                 .map(|(_, _, node_id)| ReadValueId {
@@ -537,6 +544,7 @@ fn poll_loop(
                                 values.len(), chunk.len(), n
                             );
                         }
+                        idx += take;
                         continue;
                     }
                     for ((point_id, category, _), dv) in chunk.iter().zip(values.into_iter()) {
@@ -549,6 +557,15 @@ fn poll_loop(
                             timestamp: dv.source_timestamp,
                         });
                     }
+                    idx += take;
+                }
+                Err(e) if e == StatusCode::BadTooManyOperations && take > 1 => {
+                    let next = (take / 2).max(1);
+                    log::warn!(
+                        "OPC UA 服务端限制 MaxNodesPerRead(块 {take} 被拒 BadTooManyOperations), 调整为 {next} 重试"
+                    );
+                    chunk_limit = next;
+                    // 同一 idx 用更小块重试。
                 }
                 Err(e) => {
                     read_err = Some(format!("OPC UA 读失败: {e}"));
@@ -578,11 +595,46 @@ fn poll_loop(
 }
 
 /// 桥接线程(tokio): mpsc 收值 → 映射 DataPoint → received_data.insert。
+///
+/// 2026-12 审计: 读到 Bad 且没有可用值(如 BadSensorFailure/无 Variant)时不再整条丢弃
+/// (旧实现丢弃后旧值仍带 good quality,界面/快照看不出测点已失效);现在保留上一次好值,
+/// 只把 quality 置 invalid。没有历史值的点不插入(避免凭空造点/误发 SOE)。
 async fn bridge_loop(inner: Arc<OpcUaInner>, mut rx: mpsc::Receiver<OpcUaReading>) {
     while let Some(reading) = rx.recv().await {
         if let Some(dp) = map_reading(&reading) {
             inner.received_data.write().await.insert(inner.config.ca, dp);
+            continue;
         }
+        let bad = reading.status.map(|s| !s.is_good()).unwrap_or(false);
+        if !bad {
+            continue;
+        }
+        let at = match reading.category.trim() {
+            "YX" | "SOE" => AsduTypeId::MSpNa1,
+            "YC" => AsduTypeId::MMeNc1,
+            "KWH" => AsduTypeId::MItNa1,
+            _ => continue,
+        };
+        let mut rd = inner.received_data.write().await;
+        let existing = rd
+            .ca_map(inner.config.ca)
+            .and_then(|m| m.get(reading.point_id, at))
+            .cloned();
+        if let Some(mut dp) = existing {
+            if !dp.quality.iv {
+                dp.quality = QualityFlags::invalid();
+                rd.insert(inner.config.ca, dp);
+            }
+        }
+    }
+}
+
+/// Variant 是否携带有效值(None 与 OPC UA Null/Empty 都算无值)。
+fn has_meaningful_value(value: &Option<Variant>) -> bool {
+    match value {
+        None => false,
+        Some(Variant::Empty) => false,
+        Some(_) => true,
     }
 }
 
@@ -634,14 +686,28 @@ fn is_integer_variant(value: &Option<Variant>) -> bool {
 fn map_reading(r: &OpcUaReading) -> Option<DataPoint> {
     let category = r.category.trim();
     let (asdu_type, value) = match category {
-        "YX" => (
-            AsduTypeId::MSpNa1,
-            DataPointValue::SinglePoint { value: variant_bool(&r.value) },
-        ),
-        "SOE" => (
-            AsduTypeId::MSpTb1,
-            DataPointValue::SinglePoint { value: variant_bool(&r.value) },
-        ),
+        // 2026-12 审计: Bad 状态且无值(Variant 为空)时不得当成 false —— 否则一次读失败
+        // 会把 YX 伪造成 0,下游按值变化生成假 SOE(旧实现 variant_bool(None)=false)。
+        // 无值直接不产出 DataPoint(由 bridge_loop 把已有点标 IV)。
+        "YX" => {
+            // 无值(None)或空 Variant(Empty ≡ Null)都视为"无有效读数"。
+            if !has_meaningful_value(&r.value) {
+                return None;
+            }
+            (
+                AsduTypeId::MSpNa1,
+                DataPointValue::SinglePoint { value: variant_bool(&r.value) },
+            )
+        }
+        "SOE" => {
+            if !has_meaningful_value(&r.value) {
+                return None;
+            }
+            (
+                AsduTypeId::MSpTb1,
+                DataPointValue::SinglePoint { value: variant_bool(&r.value) },
+            )
+        }
         "YC" => {
             let v = r.value.as_ref().and_then(|v| v.as_f64())? as f32;
             (AsduTypeId::MMeNc1, DataPointValue::ShortFloat { value: v })
@@ -867,6 +933,30 @@ mod tests {
             timestamp: None,
         })
         .is_none());
+    }
+
+    /// 2026-12 审计回归: YX/SOE 读到 Bad 且无值(Variant 为空)时不得伪造成 false;
+    /// 带值但 Bad 时应保留值并映射 quality=IV。
+    #[test]
+    fn map_reading_bad_status_without_value_does_not_fabricate_false() {
+        let dp = map_reading(&OpcUaReading {
+            point_id: 100,
+            category: "YX".into(),
+            value: None,
+            status: Some(StatusCode::BadSensorFailure),
+            timestamp: None,
+        });
+        assert!(dp.is_none(), "YX 读失败且无值不得产出 false(会误发 SOE): {dp:?}");
+
+        let dp = map_reading(&OpcUaReading {
+            point_id: 210,
+            category: "YC".into(),
+            value: Some(Variant::Double(77.0)),
+            status: Some(StatusCode::BadSensorFailure),
+            timestamp: None,
+        })
+        .expect("YC Bad 但带值应保留值并标 quality=IV");
+        assert!(dp.quality.iv, "Bad 状态应映射 quality=IV");
     }
 
     /// 端到端: 内嵌 OPC UA server → OpcUaMaster connect → 轮询 →

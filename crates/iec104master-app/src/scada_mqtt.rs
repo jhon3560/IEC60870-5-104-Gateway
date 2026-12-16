@@ -11,10 +11,11 @@
 //! - **配置**: 存 SQLite app_settings(`mqtt_config`),运行时热更新(开关/地址/账号改动立即生效);
 //! - 数据源: 复用 dispatch 路径,变位点与 InfluxSink 平行 push。
 
+use crate::influx_spool::SpoolCursor;
 use crate::scada_runtime::EngineeredPoint;
-use rumqttc::{AsyncClient, Event, MqttOptions, QoS};
+use rumqttc::{AsyncClient, ClientError, Event, Incoming, MqttOptions, QoS};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
@@ -28,6 +29,12 @@ const IDLE_POLL: Duration = Duration::from_millis(200);
 /// MQTT 落盘缓冲: 单段 4MB 滚动, 总量上限 64MB(超限丢最旧段并计数)。
 const SPOOL_SEG_BYTES: u64 = 4 * 1024 * 1024;
 const SPOOL_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// 单轮定时分支最多发布的消息条数:必须明显小于 rumqttc requests channel 容量(512)。
+/// 旧实现在一个分支里 `publish().await` 排空整条队列/整盘积压,事件循环得不到 poll,
+/// channel 满后第 513 条永久阻塞 → MQTT sink 死锁(2026-12 审计 N-1)。
+const PUBLISH_BUDGET: usize = 256;
+/// QoS1/2 落盘补发每批行数(收到 PUBACK/PUBCOMP 后才推进游标)。
+const SPOOL_BATCH_LINES: usize = 256;
 
 /// 落盘目录: 环境变量 SCADA_MQTT_SPOOL_DIR 优先, 否则平台数据目录 iec104sim/mqtt_spool。
 fn default_spool_dir() -> std::path::PathBuf {
@@ -72,6 +79,12 @@ fn msg_to_spool_line(msg: &MqttMsg) -> Option<String> {
 fn spool_line_to_msg(line: &str) -> Option<MqttMsg> {
     let m: SpooledMsg = serde_json::from_str(line).ok()?;
     Some(MqttMsg { topic: m.t, payload: m.p.into_bytes() })
+}
+
+/// MQTT 3.1.1 主题合法性(发布主题不得含通配符 # / + 或 NUL, 长度 ≤65535)。
+/// 避免非法主题让 try_publish 永久报错 → 落盘后重放又报错 → 队头毒丸卡死整个 sink。
+fn valid_publish_topic(topic: &str) -> bool {
+    !topic.is_empty() && topic.len() <= 65_535 && !topic.contains(['#', '+', '\0'])
 }
 
 fn default_client_id() -> String { "iec104sim-gateway".into() }
@@ -211,7 +224,9 @@ pub struct MqttSink {
     cfg: Arc<RwLock<MqttConfig>>,
     tx: mpsc::Sender<MqttMsg>,
     stats: Arc<RwLock<MqttStats>>,
-    spool: Arc<crate::influx_spool::LineSpool>,
+    /// 落盘缓冲由 push_point(调用方线程)与 mqtt 线程共享 → 必须加锁,
+    /// 否则并发 append/ack 会写坏游标/段(2026-12 审计 N-4)。
+    spool: Arc<Mutex<crate::influx_spool::LineSpool>>,
 }
 
 impl MqttSink {
@@ -223,7 +238,11 @@ impl MqttSink {
     pub fn new_with_spool_dir(cfg: MqttConfig, spool_dir: std::path::PathBuf) -> Arc<Self> {
         let cfg = Arc::new(RwLock::new(cfg));
         let stats = Arc::new(RwLock::new(MqttStats::default()));
-        let spool = Arc::new(crate::influx_spool::LineSpool::new(spool_dir, SPOOL_SEG_BYTES, SPOOL_MAX_BYTES));
+        let spool = Arc::new(Mutex::new(crate::influx_spool::LineSpool::new(
+            spool_dir,
+            SPOOL_SEG_BYTES,
+            SPOOL_MAX_BYTES,
+        )));
         let (tx, rx) = mpsc::channel::<MqttMsg>(CHANNEL_CAP);
         let sink = Arc::new(Self { cfg: cfg.clone(), tx, stats: stats.clone(), spool: spool.clone() });
 
@@ -265,6 +284,12 @@ impl MqttSink {
             return;
         };
         let topic = self.cfg.read().unwrap().topic(station_id, p.point_id);
+        if !valid_publish_topic(&topic) {
+            // 非法主题(如 station_id 含 #/+): 丢弃并计数, 不落盘(否则重放永久失败毒丸)。
+            self.stats.write().unwrap().dropped += 1;
+            log::warn!("MQTT 主题非法, 丢弃消息: {topic:?}");
+            return;
+        }
         let msg = MqttMsg { topic, payload };
         match self.tx.try_send(msg) {
             Ok(()) => {}
@@ -282,14 +307,16 @@ impl MqttSink {
         if lines.is_empty() {
             return;
         }
-        match self.spool.append(&lines) {
+        let spool = self.spool.lock().unwrap();
+        match spool.append(&lines) {
             Ok(()) => {
+                // 增量维护 pending(避免每次溢出都全盘扫描 O(N));启动/断连时会对账。
                 let mut st = self.stats.write().unwrap();
                 st.spooled += lines.len() as u64;
-                st.spool_pending = self.spool.pending().map(|(n, _)| n as u64).unwrap_or(0);
+                st.spool_pending = st.spool_pending.saturating_add(lines.len() as u64);
             }
             Err(e) => {
-                log::warn!("MQTT 落盘失败({}): {e}", self.spool.dir().display());
+                log::warn!("MQTT 落盘失败({}): {e}", spool.dir().display());
                 self.stats.write().unwrap().dropped += lines.len() as u64;
             }
         }
@@ -362,21 +389,38 @@ impl MqttSink {
 }
 
 /// 独立写线程主循环(current_thread tokio runtime):
-/// 驱动 EventLoop(连接/保活/自动重连),同时把有界缓冲中的消息 publish 出去;
-/// broker 不可用 → 计数 + 清空缓冲(丢弃)+ 退避重连。
+/// 驱动 EventLoop(连接/保活/自动重连),同时把有界缓冲中的消息 publish 出去。
+///
+/// 2026-12 审计修复:
+/// - N-1 死锁:旧实现在一个 select 分支里连续 `publish().await` 直到排空整条队列/整盘积压,
+///   期间不 poll eventloop;rumqttc requests channel 容量 512,第 513 条永久阻塞。
+///   现在每轮有界预算(PUBLISH_BUDGET)+ `try_publish`(channel 满即让出,剩余落盘),
+///   并保证每轮都回到 select 驱动 eventloop(收发/确认/保活);
+/// - QoS1/2 落盘补发改为**收到 PUBACK/PUBCOMP 后再推进游标**(at-least-once):
+///   旧实现 publish 入队即 ack 游标,随后断线/崩溃时该批既不在盘上也不在 broker;
+/// - 配置热更新:连接期间检测 enabled/host/port/凭据/clientId/keepalive 变化并重建连接
+///   (旧实现只在断线后才看新配置,改地址/停用不生效);
+/// - 停用/断连时把管道里的消息落盘而不是静默丢弃;落盘缓冲加锁(push_point 与 sink 线程共享)。
 async fn mqtt_loop(
     mut rx: mpsc::Receiver<MqttMsg>,
     cfg: Arc<RwLock<MqttConfig>>,
     stats: Arc<RwLock<MqttStats>>,
-    spool: Arc<crate::influx_spool::LineSpool>,
+    spool: Arc<Mutex<crate::influx_spool::LineSpool>>,
 ) {
     // 启动时把盘上积压条数刷进统计。
-    refresh_pending(&spool, &stats);
+    {
+        let s = spool.lock().unwrap();
+        let pending = s.pending().map(|(n, _)| n as u64).unwrap_or(0);
+        stats.write().unwrap().spool_pending = pending;
+    }
     loop {
         let cfg_now = cfg.read().unwrap().clone();
         if !cfg_now.enabled {
-            // 停用: 清空管道与内存,不发 broker(盘上积压保留, 重新启用后补发)。
-            while rx.try_recv().is_ok() {}
+            // 停用: 管道里的消息落盘(不静默丢), 盘上积压保留, 重新启用后补发。
+            let batch: Vec<MqttMsg> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+            if !batch.is_empty() {
+                spill_messages(&spool, &stats, batch);
+            }
             tokio::time::sleep(IDLE_POLL).await;
             continue;
         }
@@ -386,185 +430,326 @@ async fn mqtt_loop(
         match eventloop.poll().await {
             Ok(Event::Incoming(_)) | Ok(Event::Outgoing(_)) => {}
             Err(e) => {
-                let mut st = stats.write().unwrap();
-                st.err_connections += 1;
-                st.last_error = e.to_string();
-                drop(st);
-                // broker 不可用: 把管道里的消息落盘, 不要丢。
-                let mut batch = Vec::new();
-                while let Ok(m) = rx.try_recv() {
-                    batch.push(m);
+                {
+                    let mut st = stats.write().unwrap();
+                    st.err_connections += 1;
+                    st.last_error = e.to_string();
                 }
+                // broker 不可用: 把管道里的消息落盘, 不要丢。
+                let batch: Vec<MqttMsg> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
                 if !batch.is_empty() {
-                    let lines: Vec<String> = batch.iter().filter_map(msg_to_spool_line).collect();
-                    if spool.append(&lines).is_ok() {
-                        let mut st = stats.write().unwrap();
-                        st.spooled += lines.len() as u64;
-                        st.spool_pending = spool.pending().map(|(n, _)| n as u64).unwrap_or(0);
-                    } else {
-                        let mut st = stats.write().unwrap();
-                        st.dropped += lines.len() as u64;
-                    }
+                    spill_messages(&spool, &stats, batch);
                 }
                 tokio::time::sleep(RECONNECT_DELAY).await;
                 continue;
             }
         }
 
-        // 已连接主循环: 事件循环(保活/重连)+ 消息发布并行驱动。
-        // 循环返回 Some(错误) → 断连;None → 继续。
-        let run_error: Option<String> = 'run: loop {
+        // QoS1/2 落盘补发的"确认后推进游标"状态(仅本连接有效):
+        // - outstanding_acks: 已入队(qos>0)但还没收到 PUBACK/PUBCOMP 的条数;
+        // - pending_spool_cursor: 待确认批次末尾的落盘游标;
+        // - uncommitted_lines: 该批次覆盖的落盘行数(确认后从 spool_pending 扣减)。
+        let mut outstanding_acks: usize = 0;
+        let mut pending_spool_cursor: Option<SpoolCursor> = None;
+        let mut uncommitted_lines: u64 = 0;
+        // 盘上旧数据是否还有未发布的(跨 tick 保持): 为 true 时本轮不发布内存新消息,
+        // 严格保证"旧消息(盘)→新消息(内存)"顺序(2026-12 并发审计 R1)。
+        let mut spool_draining = false;
+
+        let run_end: RunEnd = 'run: loop {
             let step = tokio::select! {
-                ev = eventloop.poll() => match ev {
-                    Ok(_) => None,
-                    Err(e) => Some(e.to_string()),
-                },
-                _ = tokio::time::sleep(Duration::from_millis(50)) => {
-                    let mut failed: Option<String> = None;
-                    // 每次取当前配置的 QoS(热更新即时生效)。
-                    let qos = match cfg.read().unwrap().qos {
-                        0 => QoS::AtMostOnce,
-                        2 => QoS::ExactlyOnce,
-                        _ => QoS::AtLeastOnce,
-                    };
-                    // (1) 先补发盘上积压(保序: 旧消息先出)。
-                    loop {
-                        let (lines, cursor) = match spool.peek_batch(64) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                log::warn!("MQTT 落盘缓冲读取失败: {e}");
-                                break;
-                            }
-                        };
-                        let Some(cursor) = cursor else { break };
-                        let mut failed_here = false;
-                        let mut sent = 0usize;
-                        for line in &lines {
-                            let Some(msg) = spool_line_to_msg(line) else {
-                                sent += 1; // 坏行直接跳过(写游标时不阻塞)
-                                continue;
-                            };
-                            match client.publish(msg.topic, qos, false, msg.payload).await {
-                                Ok(()) => {
-                                    sent += 1;
-                                    let mut st = stats.write().unwrap();
-                                    st.ok_publishes += 1;
-                                    st.replayed += 1;
-                                    st.last_ok_at = Some(chrono::Utc::now().timestamp() as u64);
-                                    st.last_error.clear();
-                                }
-                                Err(e) => {
-                                    let mut st = stats.write().unwrap();
-                                    st.err_publishes += 1;
-                                    st.last_error = e.to_string();
-                                    failed = Some(e.to_string());
-                                    failed_here = true;
-                                    break;
-                                }
-                            }
-                        }
-                        // 只推进实际发出去的条数(失败时保留剩余)。
-                        if sent > 0 {
-                            // 逐行游标: 这里按整批 ack 语义简化 —— 用已发条数重新计算游标。
-                            let _ = advance_by(&spool, &lines[..sent]);
-                        }
-                        if failed_here {
-                            break;
-                        }
-                        if lines.len() < 64 {
-                            break; // 本轮已读完
-                        }
-                    }
-                    if failed.is_none() {
-                        // (2) 再发内存队列里的新消息; 发布失败则把剩余落盘。
-                        while let Ok(msg) = rx.try_recv() {
-                            match client.publish(msg.topic.clone(), qos, false, msg.payload.clone()).await {
-                                Ok(()) => {
-                                    let mut st = stats.write().unwrap();
-                                    st.ok_publishes += 1;
-                                    st.last_ok_at = Some(chrono::Utc::now().timestamp() as u64);
-                                    st.last_error.clear();
-                                }
-                                Err(e) => {
-                                    let mut st = stats.write().unwrap();
-                                    st.err_publishes += 1;
-                                    st.last_error = e.to_string();
-                                    drop(st);
-                                    // 失败的消息与其余积压全部落盘。
-                                    let mut batch = vec![msg];
-                                    while let Ok(m) = rx.try_recv() {
-                                        batch.push(m);
-                                    }
-                                    let lines: Vec<String> = batch.iter().filter_map(msg_to_spool_line).collect();
-                                    if spool.append(&lines).is_ok() {
-                                        let mut st = stats.write().unwrap();
-                                        st.spooled += lines.len() as u64;
-                                    } else {
-                                        let mut st = stats.write().unwrap();
-                                        st.dropped += lines.len() as u64;
-                                    }
-                                    failed = Some(e.to_string());
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    refresh_pending(&spool, &stats);
-                    failed
-                }
+                ev = eventloop.poll() => Some(ev.map_err(|e| e.to_string())),
+                _ = tokio::time::sleep(Duration::from_millis(50)) => None,
             };
             match step {
-                Some(e) => break 'run Some(e),
-                None => continue 'run,
+                Some(Ok(ev)) => {
+                    // broker 确认: 减计数;全部确认后推进落盘游标。
+                    let acked = matches!(
+                        ev,
+                        Event::Incoming(Incoming::PubAck(_)) | Event::Incoming(Incoming::PubComp(_))
+                    );
+                    if acked {
+                        outstanding_acks = outstanding_acks.saturating_sub(1);
+                        if outstanding_acks == 0 && pending_spool_cursor.is_some() {
+                            if let Some(c) = pending_spool_cursor.take() {
+                                let s = spool.lock().unwrap();
+                                if let Err(e) = s.ack(c) {
+                                    log::warn!("MQTT 落盘游标推进失败: {e}");
+                                }
+                            }
+                            let mut st = stats.write().unwrap();
+                            st.spool_pending = st.spool_pending.saturating_sub(uncommitted_lines);
+                            uncommitted_lines = 0;
+                        }
+                    }
+                    continue 'run;
+                }
+                Some(Err(e)) => {
+                    // rumqttc 的 readb 在同一次读取里可能先处理完 PUBACK/PUBCOMP 并压入
+                    // state.events, 随后读到 EOF 返回 ConnectionAborted; 此时 poll() 直接
+                    // 返回 Err 而不会交付已入队的确认事件。先把这些确认消费掉再按断链处理,
+                    // 否则已被 broker 确认的落盘批次会被误判未确认而重复补发/卡住。
+                    while let Some(ev) = eventloop.state.events.pop_front() {
+                        let acked = matches!(
+                            ev,
+                            Event::Incoming(Incoming::PubAck(_))
+                                | Event::Incoming(Incoming::PubComp(_))
+                        );
+                        if !acked {
+                            continue;
+                        }
+                        outstanding_acks = outstanding_acks.saturating_sub(1);
+                        if outstanding_acks == 0 && pending_spool_cursor.is_some() {
+                            if let Some(c) = pending_spool_cursor.take() {
+                                let s = spool.lock().unwrap();
+                                if let Err(err) = s.ack(c) {
+                                    log::warn!("MQTT 落盘游标推进失败: {err}");
+                                }
+                            }
+                            let mut st = stats.write().unwrap();
+                            st.spool_pending = st.spool_pending.saturating_sub(uncommitted_lines);
+                            uncommitted_lines = 0;
+                        }
+                    }
+                    break 'run RunEnd::Error(e);
+                }
+                None => {}
             }
-        };
-        // 断连: 计数 + 把管道里剩余消息落盘 + 退避重连。
-        {
-            let mut st = stats.write().unwrap();
-            st.err_connections += 1;
-            if let Some(e) = run_error {
-                st.last_error = e;
-            }
-            drop(st);
-            let mut batch = Vec::new();
-            while let Ok(m) = rx.try_recv() {
-                batch.push(m);
-            }
-            if !batch.is_empty() {
-                let lines: Vec<String> = batch.iter().filter_map(msg_to_spool_line).collect();
-                if spool.append(&lines).is_ok() {
-                    let mut st = stats.write().unwrap();
-                    st.spooled += lines.len() as u64;
-                } else {
-                    let mut st = stats.write().unwrap();
-                    st.dropped += lines.len() as u64;
+
+            // ---- 定时分支: 先检查配置热更新, 再发布 ----
+            {
+                let cur = cfg.read().unwrap().clone();
+                if !conn_unchanged(&cfg_now, &cur) {
+                    break 'run RunEnd::ConfigChanged;
                 }
             }
-            refresh_pending(&spool, &stats);
-        }
-        tokio::time::sleep(RECONNECT_DELAY).await;
-    }
-}
+            let qos = match cfg.read().unwrap().qos {
+                0 => QoS::AtMostOnce,
+                2 => QoS::ExactlyOnce,
+                _ => QoS::AtLeastOnce,
+            };
+            let mut budget = PUBLISH_BUDGET;
+            let mut failed: Option<String> = None;
 
-/// 把"已发送的前 n 行"从落盘缓冲确认掉: 重新从游标读 n 行算出新游标再 ack。
-fn advance_by(spool: &crate::influx_spool::LineSpool, sent_lines: &[String]) {
-    if sent_lines.is_empty() {
-        return;
-    }
-    match spool.peek_batch(sent_lines.len()) {
-        Ok((_, Some(cursor))) => {
-            if let Err(e) = spool.ack(cursor) {
-                log::warn!("MQTT 落盘游标推进失败: {e}");
+            // (1) 先补发盘上积压(保序: 旧消息先出)。有未确认批次时先不取下一批
+            //     (游标未推进,重读会重复发同一批;等 PUBACK 后再继续)。
+            if pending_spool_cursor.is_none() {
+                let batch = {
+                    let s = spool.lock().unwrap();
+                    match s.peek_batch(SPOOL_BATCH_LINES) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            log::warn!("MQTT 落盘缓冲读取失败: {e}");
+                            (Vec::new(), None)
+                        }
+                    }
+                };
+                if let Some(batch_cursor) = batch.1 {
+                    let lines = batch.0;
+                    let mut sent = 0usize;
+                    let mut expect_ack = 0usize;
+                    let mut rate_limited = false;
+                    for (idx, line) in lines.iter().enumerate() {
+                        if budget == 0 {
+                            break;
+                        }
+                        let Some(msg) = spool_line_to_msg(line) else {
+                            sent = idx + 1; // 坏行: 跳过(计入已消费, 不期待确认)
+                            continue;
+                        };
+                        if !valid_publish_topic(&msg.topic) {
+                            // 毒丸行(非法主题): 跳过并计数, 不得让它卡死整个补发队列。
+                            stats.write().unwrap().dropped += 1;
+                            log::warn!("MQTT 落盘行主题非法, 跳过: {:?}", msg.topic);
+                            sent = idx + 1;
+                            continue;
+                        }
+                        match client.try_publish(msg.topic, qos, false, msg.payload) {
+                            Ok(()) => {
+                                sent = idx + 1;
+                                budget -= 1;
+                                if !matches!(qos, QoS::AtMostOnce) {
+                                    expect_ack += 1;
+                                }
+                                let mut st = stats.write().unwrap();
+                                st.ok_publishes += 1;
+                                st.replayed += 1;
+                                st.last_ok_at = Some(chrono::Utc::now().timestamp() as u64);
+                                st.last_error.clear();
+                            }
+                            Err(ClientError::TryRequest(_)) => {
+                                // requests channel 满: 让出给 eventloop 消化, 下一轮重试剩余。
+                                rate_limited = true;
+                                break;
+                            }
+                            Err(e) => {
+                                let mut st = stats.write().unwrap();
+                                st.err_publishes += 1;
+                                st.last_error = e.to_string();
+                                failed = Some(e.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    if sent > 0 {
+                        // 已消费前缀的游标(并发 append 只动尾部, 前缀不变)。
+                        let consumed_cursor = {
+                            let s = spool.lock().unwrap();
+                            s.peek_batch(sent).ok().and_then(|(_, c)| c)
+                        }
+                        .unwrap_or(batch_cursor);
+                        if matches!(qos, QoS::AtMostOnce) || expect_ack == 0 {
+                            // QoS0 无确认(或全是坏行): 发布即推进游标。
+                            let s = spool.lock().unwrap();
+                            if let Err(e) = s.ack(consumed_cursor) {
+                                log::warn!("MQTT 落盘游标推进失败: {e}");
+                            }
+                            let mut st = stats.write().unwrap();
+                            st.spool_pending = st.spool_pending.saturating_sub(sent as u64);
+                        } else {
+                            // QoS1/2: 记录待确认游标, 收到全部 PUBACK/PUBCOMP 后再 ack。
+                            pending_spool_cursor = Some(consumed_cursor);
+                            uncommitted_lines = sent as u64;
+                            outstanding_acks += expect_ack;
+                        }
+                    }
+                    // 还有没发完的旧数据 → 后续 tick 继续发盘上数据, 期间不发新消息。
+                    spool_draining = sent < lines.len()
+                        || rate_limited
+                        || failed.is_some()
+                        || lines.len() >= SPOOL_BATCH_LINES;
+                } else {
+                    // 盘上已无待发数据。
+                    spool_draining = false;
+                }
+            }
+
+            // (2) 再发内存队列里的新消息。
+            // 严格保序(并发审计 R1): 只要盘上还有未发完的旧数据(spool_draining),
+            // 或有一批落盘消息在等 PUBACK(pending_spool_cursor), 就绝不发布内存里的新消息;
+            // 新消息留在有界内存队列(满时由 push_point 追加到盘尾, 顺序仍在旧数据之后)。
+            if !spool_draining && pending_spool_cursor.is_none() && failed.is_none() {
+                while budget > 0 {
+                    let Ok(msg) = rx.try_recv() else { break };
+                    if !valid_publish_topic(&msg.topic) {
+                        stats.write().unwrap().dropped += 1;
+                        log::warn!("MQTT 主题非法, 丢弃消息: {:?}", msg.topic);
+                        continue;
+                    }
+                    match client.try_publish(msg.topic.clone(), qos, false, msg.payload.clone()) {
+                        Ok(()) => {
+                            budget -= 1;
+                            if !matches!(qos, QoS::AtMostOnce) {
+                                outstanding_acks += 1;
+                            }
+                            let mut st = stats.write().unwrap();
+                            st.ok_publishes += 1;
+                            st.last_ok_at = Some(chrono::Utc::now().timestamp() as u64);
+                            st.last_error.clear();
+                        }
+                        Err(ClientError::TryRequest(_)) => {
+                            // requests channel 满: 该条 + 其余积压落盘, 让 eventloop 先消化。
+                            let mut batch = vec![msg];
+                            while let Ok(m) = rx.try_recv() {
+                                batch.push(m);
+                            }
+                            spill_messages(&spool, &stats, batch);
+                            break;
+                        }
+                        Err(e) => {
+                            {
+                                let mut st = stats.write().unwrap();
+                                st.err_publishes += 1;
+                                st.last_error = e.to_string();
+                            }
+                            let mut batch = vec![msg];
+                            while let Ok(m) = rx.try_recv() {
+                                batch.push(m);
+                            }
+                            spill_messages(&spool, &stats, batch);
+                            failed = Some(e.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(e) = failed {
+                break 'run RunEnd::Error(e);
+            }
+        };
+
+        match run_end {
+            RunEnd::ConfigChanged => {
+                // 配置热更新: 不记错、不退避;管道消息保留给新连接(停用时由外层落盘)。
+                continue;
+            }
+            RunEnd::Error(run_error) => {
+                // 断连: 计数 + 把管道里剩余消息落盘 + 退避重连。
+                {
+                    let mut st = stats.write().unwrap();
+                    st.err_connections += 1;
+                    st.last_error = run_error;
+                }
+                let batch: Vec<MqttMsg> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+                if !batch.is_empty() {
+                    spill_messages(&spool, &stats, batch);
+                }
+                // 重新对账(落盘上限可能淘汰了旧段, 未确认批次仍留在盘上)。
+                let pending = {
+                    let s = spool.lock().unwrap();
+                    s.pending().map(|(n, _)| n as u64).unwrap_or(0)
+                };
+                stats.write().unwrap().spool_pending = pending;
+                tokio::time::sleep(RECONNECT_DELAY).await;
             }
         }
-        Ok((_, None)) => {}
-        Err(e) => log::warn!("MQTT 落盘读取失败: {e}"),
     }
 }
 
-fn refresh_pending(spool: &crate::influx_spool::LineSpool, stats: &Arc<RwLock<MqttStats>>) {
-    let pending = spool.pending().map(|(n, _)| n as u64).unwrap_or(0);
-    stats.write().unwrap().spool_pending = pending;
+/// 一次连接循环的结束原因。
+enum RunEnd {
+    Error(String),
+    /// 配置热更新(停用或连接参数变化): 立即重建/停用。
+    ConfigChanged,
+}
+
+/// 连接参数是否未变(决定是否需要重建 MQTT 连接;qos/topic_prefix 可运行期变化)。
+fn conn_unchanged(used: &MqttConfig, cur: &MqttConfig) -> bool {
+    used.enabled
+        && cur.enabled
+        && used.host == cur.host
+        && used.port == cur.port
+        && used.username == cur.username
+        && used.password == cur.password
+        && used.client_id == cur.client_id
+        && used.keep_alive_s == cur.keep_alive_s
+}
+
+/// 把一批消息追加到落盘缓冲(线程安全;失败计入 dropped)。返回写入行数。
+fn spill_messages(
+    spool: &Mutex<crate::influx_spool::LineSpool>,
+    stats: &Arc<RwLock<MqttStats>>,
+    msgs: impl IntoIterator<Item = MqttMsg>,
+) -> usize {
+    let lines: Vec<String> = msgs.into_iter().filter_map(|m| msg_to_spool_line(&m)).collect();
+    if lines.is_empty() {
+        return 0;
+    }
+    let s = spool.lock().unwrap();
+    match s.append(&lines) {
+        Ok(()) => {
+            let pending = s.pending().map(|(n, _)| n as u64).unwrap_or(0);
+            let mut st = stats.write().unwrap();
+            st.spooled += lines.len() as u64;
+            st.spool_pending = pending;
+            lines.len()
+        }
+        Err(e) => {
+            log::warn!("MQTT 落盘失败({}): {e}", s.dir().display());
+            stats.write().unwrap().dropped += lines.len() as u64;
+            0
+        }
+    }
 }
 
 #[cfg(test)]
@@ -890,7 +1075,9 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         loop {
             let st = sink2.stats();
-            if st.replayed >= 3 {
+            // QoS1 落盘游标在收到 PUBACK 后才推进: replayed 计的是"已入队", 还要等
+            // spool_pending 归零才算确认完成(2026-12 审计: 确认后推进游标/at-least-once)。
+            if st.replayed >= 3 && st.spool_pending == 0 {
                 break;
             }
             assert!(std::time::Instant::now() < deadline, "等待补发超时: {st:?}");

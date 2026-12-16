@@ -416,6 +416,32 @@ pub async fn send_interrogation(
         .map_err(|e| format!("failed to send GI: {}", e))
 }
 
+/// 分组召唤（QOI 21..=36 对应第 1..=16 组）。2026-12 审计 CG-02：库 API 原仅测试可达，现暴露到桌面端。
+#[tauri::command]
+pub async fn send_group_interrogation(
+    state: State<'_, AppState>,
+    id: String,
+    common_address: u16,
+    group: u8,
+) -> Result<(), String> {
+    if !(1..=16).contains(&group) {
+        return Err(format!("分组号必须在 1..=16,实际 {group}"));
+    }
+    let conn = {
+        let connections = state.connections.read().await;
+        connections
+            .get(&id)
+            .map(|c| c.connection.clone())
+            .ok_or_else(|| format!("connection {} not found", id))?
+    };
+
+    let guard = conn.lock().await;
+    guard
+        .send_group_interrogation(common_address, group)
+        .await
+        .map_err(|e| format!("failed to send group GI: {}", e))
+}
+
 /// 发送停止激活(COT=8)总召唤,取消进行中的 GI 周期。slave 回 COT=9 并停止上送。
 #[tauri::command]
 pub async fn send_interrogation_deactivation(
@@ -1183,8 +1209,6 @@ pub async fn set_logging_enabled(
     conn.log_collector.set_enabled(enabled);
     Ok(())
 }
-
-#[tauri::command]
 
 /// H10: 路径白名单——拒绝任意路径读写。允许范围: 用户文档/下载/桌面、
 /// 系统临时目录(经规范化后判定,防 .. 穿越)。

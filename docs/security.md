@@ -6,7 +6,7 @@
 
 | 资产 | 说明 | 敏感级别 |
 |---|---|---|
-| 配置库（SQLite **v14**） | 单位/子站/链路/测点/参数/集群配置，含时序库/MQTT 凭据 | 高 |
+| 配置库（SQLite **v15**） | 单位/子站/链路/测点/参数/集群配置，含时序库/MQTT 凭据 | 高 |
 | 登录会话 / 机器令牌 | 浏览器会话（7 天滑动）、节点互信与运维脚本令牌 | 高 |
 | TLS 证书与私钥 | 104 链路（含双向 mTLS）、OPC UA PKI | 高 |
 | 落盘缓冲文件 | `influx_spool` / `mqtt_spool`（**明文**的行协议/JSON 行，含采集值） | 中 |
@@ -90,3 +90,12 @@ RTU/子站/电表/PLC/OPC UA ──(104·102·Modbus·OPC UA)──► scada_gat
 - 协议：布局互操作、码流解析、非 ASCII hex 拒绝、IOA 越界拒绝、command_deactivation、分组召唤、同键遥控串行。
 - 集群：空令牌拒绝、密文同步、多数派矩阵。
 - TLS：`tls_reconnect` / `tls_version_negotiation` / `tls_send_latency` / `tls_e2e`（含 **mTLS：有无客户端证书两条路径**）。
+
+## 8. 2026-12-17 全盘复审计补充（详见 [AUDIT_2026-12-17.md](AUDIT_2026-12-17.md)）
+
+- **登录限速/Argon2**：限速检查与失败额度预占合并到同一临界区，消除并发绕过；Argon2 改 `spawn_blocking` + 并发信号量（2..4），闸门满快速拒绝，避免占死 tokio worker；默认密码判断按密码哈希缓存（避免每次 /auth/me 跑 Argon2）。
+- **依赖**：SCADA Cargo.lock 升级 serde_json 1.0.157（RUSTSEC-2026-0650/0649/0659）、rustls 0.23.49、rustls-webpki 0.103.17、webpki-roots/webpki-root-certs 1.0.12、tokio 1.54.2；残余见 §6 与 AUDIT 报告（zip 4.6.1 随 Tauri updater、npm dev 链、libsqlite3-sys 等）。
+- **Tauri 命令注册**：补齐 `send_raw_apdu`、新增 `send_group_interrogation`；移除 `path_is_allowed` 的残留 `#[tauri::command]`；新增启动即跑的“命令必须注册”单测，防止再次出现“前端可 invoke 但后端未注册”。
+- **集群/删除/连接生命周期**：集群配置导入改为同锁事务版本比较 + revision 严格单调 + evaluate 互斥；删除子站墓碑防幽灵/孤儿链路；主站连接改异步 TCP + TLS 握手 spawn_blocking + stop 可取消；从站 TLS 握手移出 accept 循环、stop 快速退出。
+- **新增参数/迁移**：`station_params.startdt_compat`（STARTDT 兼容开关，默认 0 标准）；`gi_ioa` 默认 1（标准带 IOA=0）并由 v14→v15 迁移旧默认 0；schema v15（旧二进制不能打开 v15，回退需恢复 DB 备份）。
+- **残留风险**：见 [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md) §八与审计报告 §8（GI 可观测性、wait_window、C6、TLS 发送阻塞、累计量 i64、FT1.2 串口总线、OPC UA 认证/PKI、MQTT/Influx 残余、C9–C13 等）。

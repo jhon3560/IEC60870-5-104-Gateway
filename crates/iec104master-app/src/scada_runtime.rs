@@ -18,7 +18,7 @@ use iec104sim_core::log_collector::LogCollector;
 use iec104sim_core::master::{MasterConfig, MasterConnection, MasterError, MasterState, SharedReceivedData, TlsConfig, TlsVersionPolicy};
 use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -221,6 +221,9 @@ pub struct RuntimeManager {
     pub mqtt: Arc<crate::scada_mqtt::MqttSink>,
     /// 集群门控(可选): 启用后仅"本节点拥有"的子站允许拉起链路。
     pub cluster: RwLock<Option<Arc<crate::scada_cluster::ClusterManager>>>,
+    /// 已删除子站墓碑(C3)：删除与 reconcile 并发时，防止已删除站被重新注册成
+    /// 幽灵 StationRuntime / 孤儿链路；同 id 子站重新创建时按 DB 存在自动解除。
+    removed_stations: RwLock<HashSet<String>>,
 }
 
 /// 从 DB 设置读取 Influx 配置(缺省用默认值)。
@@ -299,6 +302,7 @@ impl RuntimeManager {
             influx,
             mqtt,
             cluster: RwLock::new(None),
+            removed_stations: RwLock::new(HashSet::new()),
         })
     }
 
@@ -338,13 +342,32 @@ impl RuntimeManager {
     /// 配置热更新: 按 DB 配置对齐某站的运行时(启动/停止链路、更新参数与点表)。
     /// 幂等,可被任意配置命令调用。
     pub fn reconcile(self: &Arc<Self>, station_id: &str) {
+        // C3：已删除的站不再因并发 reconcile 被重新注册。墓碑只能由显式
+        // 路径解除（create_station / 配置同步导入），不能因 DB 行暂时还在
+        // （delete_station 先标记、后删 DB 的窗口）就自动清除，否则仍会复活幽灵站。
+        if self.removed_stations.read().unwrap().contains(station_id) {
+            return;
+        }
         let st = self.get_or_create(station_id);
         st.reconcile();
     }
 
-    /// 移除一个站(删除子站时调用): 停掉所有链路并从注册表移除。
+    /// 解除单个站的删除墓碑（同 id 子站被显式重建/导入时调用）。
+    pub fn clear_removed(&self, station_id: &str) {
+        self.removed_stations.write().unwrap().remove(station_id);
+    }
+
+    /// 解除全部删除墓碑（全量配置同步导入后调用，配置里的站应重新对齐）。
+    pub fn clear_removed_all(&self) {
+        self.removed_stations.write().unwrap().clear();
+    }
+
+    /// 移除一个站(删除子站时调用): 标记墓碑并停掉所有链路，再从注册表移除。
+    /// 墓碑阻止删除窗口内的并发 reconcile 重新拉起/t 重新注册该站（C3）。
     pub fn remove_station(self: &Arc<Self>, station_id: &str) {
+        self.removed_stations.write().unwrap().insert(station_id.to_string());
         if let Some(st) = self.stations.write().unwrap().remove(station_id) {
+            st.removed.store(true, Ordering::SeqCst);
             st.stop_all_links();
         }
     }
@@ -404,6 +427,8 @@ pub struct StationRuntime {
     pub soe_ring: RwLock<VecDeque<SoeRecord>>,
     /// 串行化 reconcile,避免并发配置变更竞态。
     reconcile_lock: tokio::sync::Mutex<()>,
+    /// 已被删除(C3)：置位后拒绝再启动任何链路/仲裁任务；并发 reconcile 尽快退出。
+    removed: AtomicBool,
     db: Arc<Database>,
     mgr: Weak<RuntimeManager>,
     arbiter_stop: tokio::sync::Notify,
@@ -426,6 +451,7 @@ impl StationRuntime {
             ca_mismatch_dropped: std::sync::atomic::AtomicU64::new(0),
             soe_ring: RwLock::new(VecDeque::with_capacity(SOE_RING_CAP)),
             reconcile_lock: tokio::sync::Mutex::new(()),
+            removed: AtomicBool::new(false),
             db,
             mgr,
             arbiter_stop: tokio::sync::Notify::new(),
@@ -437,6 +463,10 @@ impl StationRuntime {
         let st = self.clone();
         spawn_task(async move {
             let _guard = st.reconcile_lock.lock().await;
+            if st.removed.load(Ordering::SeqCst) {
+                st.stop_all_links();
+                return;
+            }
             let db = st.db.clone();
 
             // 子站已删除 → 整体停止。
@@ -489,7 +519,17 @@ impl StationRuntime {
                 .map(|c| c.owns(&st.station_id))
                 .unwrap_or(true);
             let start_enabled = st.desired.load(Ordering::SeqCst) && cluster_allows;
+            // C3：DB 读取期间可能被删除；删除后不得再拉起链路/仲裁。
+            if st.removed.load(Ordering::SeqCst) {
+                st.stop_all_links();
+                return;
+            }
             st.sync_link_entries(&links, start_enabled);
+            // 收尾再查一次：覆盖“检查后、start_link 前被删除”的窗口。
+            if st.removed.load(Ordering::SeqCst) {
+                st.stop_all_links();
+                return;
+            }
             st.reevaluate_active();
         });
     }
@@ -541,6 +581,10 @@ impl StationRuntime {
     }
 
     fn start_link(self: &Arc<Self>, lc: Link) {
+        // C3：已删除站拒绝启动链路（remove_station 置位）。
+        if self.removed.load(Ordering::SeqCst) {
+            return;
+        }
         let lr = Arc::new(LinkRuntime::new(lc));
         {
             let mut links = self.links.write().unwrap();
@@ -554,6 +598,9 @@ impl StationRuntime {
 
     /// 确保站仲裁任务在跑(活跃链路仲裁 + 周期总召/对时/召唤)。
     fn ensure_arbiter(self: &Arc<Self>) {
+        if self.removed.load(Ordering::SeqCst) {
+            return;
+        }
         {
             let h = self.arbiter_handle.read().unwrap();
             if h.is_some() {
@@ -581,14 +628,19 @@ impl StationRuntime {
                             st.links.read().unwrap().get(id).cloned()
                         });
                         // 首次获得活跃链路 → 总召(先等 M_EI,3s 超时兜底)。
+                        // C5：同一 tick 里“首次/补发 GI”与周期 GI 可能连发两条；
+                        // 发送首次 GI 时同步刷新 last_gi，周期分支同一 tick 不再重复。
                         if was_active != active {
                             was_active = active.clone();
                             if let Some(lr) = &active_runtime {
                                 if lr.is_initialized().await {
                                     let _ = lr.send_gi().await;
+                                    last_gi = Some(tokio::time::Instant::now());
                                     gi_pending_since = None;
                                 } else {
                                     gi_pending_since = Some(tokio::time::Instant::now());
+                                    // 未初始化时不立即发；抑制周期分支在等待窗口内抢先发 GI。
+                                    last_gi = Some(tokio::time::Instant::now());
                                 }
                             }
                         }
@@ -598,6 +650,7 @@ impl StationRuntime {
                                 || since.elapsed() >= std::time::Duration::from_secs(3)
                             {
                                 let _ = lr.send_gi().await;
+                                last_gi = Some(tokio::time::Instant::now());
                                 gi_pending_since = None;
                             }
                         }
@@ -1316,6 +1369,9 @@ fn build_master_config(l: &Link, p: &StationParams) -> MasterConfig {
         broadcast_address: 0xFFFF,
         layout,
         gi_with_ioa: p.gi_ioa != 0,
+        // STARTDT 兼容（站点参数 startdt_compat）：0=标准（等待 CON，最长 t1）；
+        // 1=兼容不响应 STARTDT 的非标 RTU（跳过 CON 等待，仍发送 STARTDT ACT）。
+        require_startdt_con: p.startdt_compat == 0,
     };
     // 强制 IEC104 时序不变量 (t2<t1<t3, w≤⌊2k/3⌋)。
     config.normalize_timing();
@@ -1501,7 +1557,17 @@ async fn link_supervisor(link: Arc<LinkRuntime>, station: Weak<StationRuntime>) 
         };
         let mut state_rx = conn.subscribe_state();
 
-        match conn.connect().await {
+        // C4：连接阶段也响应 stop/停用（旧实现 connect().await 期间无视 stopped_signal，
+        // t0=30 时停链路要等半分钟）；connect 内部已改异步 TCP + TLS 握手 spawn_blocking。
+        let connect_result = tokio::select! {
+            r = conn.connect() => Some(r),
+            _ = link.stopped_signal() => None,
+        };
+        let connect_result = match connect_result {
+            Some(r) => r,
+            None => break,
+        };
+        match connect_result {
             Ok(()) => {}
             Err(e) => {
                 link.set_state(LinkState::Failed, format!("连接失败: {e}"));
@@ -1773,7 +1839,7 @@ impl StationParams {
             t3: 20,
             k: 12,
             w: 8,
-            gi_ioa: 0,
+            gi_ioa: 1,
             gi_interval: 0,
             counter_interval: 0,
             clock_sync_interval: 0,
@@ -1781,6 +1847,7 @@ impl StationParams {
             iec102_record: 1,
             iec102_link_addr_size: 0,
             iec102_read_type: 104,
+            startdt_compat: 0,
         }
     }
 }
@@ -1961,7 +2028,7 @@ mod tests {
         listener.local_addr().unwrap().port()
     }
 
-    fn test_link(station_id: &str, link_id: &str, port: u16, priority: i32) -> Link {
+    pub(super) fn test_link(station_id: &str, link_id: &str, port: u16, priority: i32) -> Link {
         Link {
             id: 0,
             station_id: station_id.to_string(),
@@ -1989,7 +2056,7 @@ mod tests {
         }
     }
 
-    fn test_db() -> (Arc<Database>, String) {
+    pub(super) fn test_db() -> (Arc<Database>, String) {
         let db = Arc::new(Database::open_in_memory().unwrap());
         let g = db.create_group("测试组", None).unwrap();
         let s = db.create_station(g.id, "RTU001", "测试站").unwrap();
@@ -2889,5 +2956,78 @@ mod tests {
         assert!(got, "gi_interval=1 时 3 秒内应收到 ≥2 次 C_CI_NA_2,实际 {actual}");
 
         st.stop_all_links();
+    }
+}
+
+#[cfg(test)]
+mod audit_c3_tests {
+    use super::tests::{test_db, test_link};
+    use super::*;
+
+    /// 兼容项映射（2026-12 审计）：gi_ioa 默认=标准带 IOA；startdt_compat=1 关闭 STARTDT CON 等待。
+    #[test]
+    fn station_params_map_to_master_compat_flags() {
+        let link = test_link("S", "L", 2404, 100);
+        let mut p = StationParams::default_for("S");
+        let c = build_master_config(&link, &p);
+        assert!(c.gi_with_ioa, "default GI must include IOA=0 (standard)");
+        assert!(c.require_startdt_con, "default STARTDT must wait for CON (standard)");
+        p.startdt_compat = 1;
+        assert!(!build_master_config(&link, &p).require_startdt_con, "startdt_compat=1 skips CON wait");
+        p.gi_ioa = 0;
+        assert!(!build_master_config(&link, &p).gi_with_ioa, "gi_ioa=0 omits IOA (vendor dialect)");
+    }
+
+    /// C3 回归：删除子站后，迟到的/并发的 reconcile 不得把已删除站重新注册成幽灵站；
+    /// 同 id 子站重建后应可正常重新注册。
+    #[tokio::test]
+    async fn removed_station_is_not_reregistered_by_late_reconcile() {
+        let (db, sid) = test_db();
+        let rt = RuntimeManager::new(db.clone());
+        rt.reconcile(&sid);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(rt.stations.read().unwrap().contains_key(&sid), "initial reconcile should register station");
+
+        // 与 service::delete_station 相同顺序：先墓碑+移除运行时，再删 DB。
+        let st = db.list_stations().unwrap().into_iter().find(|s| s.station_id == sid).unwrap();
+        rt.remove_station(&sid);
+        db.delete_station(st.id).unwrap();
+        assert!(!rt.stations.read().unwrap().contains_key(&sid));
+
+        // 多个迟到 reconcile（模拟配置写/集群/心跳）不得复活幽灵站。
+        for _ in 0..10 {
+            rt.reconcile(&sid);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(
+            !rt.stations.read().unwrap().contains_key(&sid),
+            "deleted station was re-registered as a ghost by a late reconcile"
+        );
+
+        // 关键窗口：remove_station 已标记墓碑但 DB 行尚未删除时，reconcile 也不得
+        // 因“DB 里还有该站”而自动解除墓碑（旧实现会在该窗口复活幽灵站）。
+        let s_gid = db.list_groups().unwrap()[0].id;
+        let s_tmp = db.create_station(s_gid, "TMP_RACE", "临时").unwrap();
+        rt.reconcile(&s_tmp.station_id);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        rt.remove_station(&s_tmp.station_id); // 仅移除运行时+墓碑；DB 行仍在
+        rt.reconcile(&s_tmp.station_id);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !rt.stations.read().unwrap().contains_key(&s_tmp.station_id),
+            "tombstone must not be cleared merely because DB row still exists"
+        );
+        db.delete_station(s_tmp.id).unwrap();
+
+        // 同 station_id 重建后（service 显式 clear_removed）可重新注册。
+        let gid = db.list_groups().unwrap()[0].id;
+        let s2 = db.create_station(gid, &sid, "重建站").unwrap();
+        db.create_link(&test_link(&sid, "L1", 1, 100)).unwrap();
+        rt.clear_removed(&sid);
+        rt.reconcile(&s2.station_id);
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let map = rt.stations.read().unwrap();
+        assert!(map.contains_key(&sid), "recreated station must register again");
+        assert!(!map.get(&sid).unwrap().removed.load(Ordering::SeqCst));
     }
 }
