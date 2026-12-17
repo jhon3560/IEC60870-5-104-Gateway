@@ -42,8 +42,11 @@ crates/*/gen/schemas/
 .playwright-mcp/
 
 # Local agent tooling (opencode / subagent scratch, per-machine — do not commit)
+# 例外：项目共享审计技能随仓库版本化（.agents/skills/）
 .opencode/
-.agents/
+.agents/*
+!.agents/skills/
+!.agents/skills/**
 
 # Local code index (per-machine)
 .codegraph/

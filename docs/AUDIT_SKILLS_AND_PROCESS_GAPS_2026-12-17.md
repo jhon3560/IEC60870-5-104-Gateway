@@ -127,6 +127,8 @@
 
 ### 4.1 立即（0–1 周，低成本、无第三方运行时代码）
 
+> **已落地（2026-12-17）**：本仓新增 [docs/AUDIT_SOP.md](AUDIT_SOP.md) 与项目技能 .agents/skills/scada-audit/SKILL.md；IoT 仓库同步 docs/AUDIT_SOP.md 与 .agents/skills/iot-audit/SKILL.md。两者包含 Phase 0–8、AUDIT_STATUS/接受风险/finding 模板、退出标准与反模式清单；后续按 §4 继续补威胁模型、标准矩阵与 CI 门禁。
+
 1. **采用 dsh-engineering-skills 的 3 个核心方法**：code-review-methodology、redundancy-and-boundary-audit、repo-analysis 加入项目 .agents/skills 或 ~/.dsh/skills（数据型；先读源；可解包后手工复制 SKILL.md，避免不必要安装）。
 2. **每个修复 PR/commit 走 code-review 两轴**：Standards（仓库规范+坏味道）与 Spec（需求/协议）双并行子代理；固定点=上次审计/修复前 commit；Spec 来源=docs/AUDIT、IOT_PROTOCOL、计划文档。
 3. **建“审计状态/接受风险”表**：把 AUDIT_2026-12-17 与 AUDIT_2026-12-16 的 IOT-A/IOT2/SCADA 编号逐条标 Resolved/Still valid/Outdated/Accepted；每次新审计先做 delta；接受项需 owner、期限、缓解与验证方式。
