@@ -1,5 +1,6 @@
 # SCADA 标准/需求符合性矩阵（CONFORMANCE_MATRIX）
 
+> **新方向（2026-12-17）**：光伏四可要求（政策/CSEE 草案/地方“一发双收”）见 [PV_FOUR_OBSERVABLE_REQUIREMENTS.md](../PV_FOUR_OBSERVABLE_REQUIREMENTS.md)；当前均为 Planned/未验证，不改变本矩阵。
 > 版本：2026-12-17（v1，基于 2026-12 全盘复审计）。范围：SCADA 协议栈、北向、Web/API 安全、构建/发布；服务端/桌面端。
 > 状态定义：**Verified**=有实现+自动化/参考互通/动态证据；**Partial**=主路径已验证但有明确缺口/未测边；**Not tested**=未验证/验证缺口；**N/A**=不在范围/未实现（需在 KNOWN/接受风险登记）；**Accepted**=已知缺口按接受风险处理（见 ACCEPTED_RISKS）。
 > 依据：IEC 60870-5-104/101/102、Modbus Application Protocol V1.1b3 / Modbus over Serial Line V1.02、OPC UA Part 4/6/Security、MQTT 3.1.1、IEC 62351-3/5、IEC 62443、OWASP ASVS、内部规划/测试。**非正式认证/未做外部实验室测试；条款引用为描述性主题，不替代标准原文。**

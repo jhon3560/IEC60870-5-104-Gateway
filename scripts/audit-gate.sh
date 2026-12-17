@@ -30,6 +30,9 @@ warn() { echo "[WARN] $*"; }
 step "1) 审计文档/台账一致性"
 run python3 scripts/check-audit-docs.py || true
 
+step "1b) 光伏四可模板契约校验"
+run python3 scripts/check-pv-profile.py || true
+
 step "2) 脚本语法与 shellcheck"
 if compgen -G "scripts/*.sh" >/dev/null; then
   run bash -n scripts/*.sh || true

@@ -1,6 +1,7 @@
 # 协议能力现状与路线
 
-> 最后更新 2026-12-15。把"已经做到什么程度 / 还没做 / 下一步"写清楚。
+> 最后更新 2026-12-17。把"已经做到什么程度 / 还没做 / 下一步"写清楚。
+> **产品方向更新（2026-12）**：自研 4G 网关/DTU 面向分布式光伏“四可”装置（可观/可测/可调/可控）；需求与改造见 [PV_FOUR_OBSERVABLE_REQUIREMENTS.md](PV_FOUR_OBSERVABLE_REQUIREMENTS.md)、[PV_FOUR_OBSERVABLE_ARCHITECTURE.md](PV_FOUR_OBSERVABLE_ARCHITECTURE.md)。
 > 逐条的不足与取舍见 [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md)。
 
 ## 1. 现状地图
@@ -38,9 +39,19 @@
 | 低 | 会话绝对上限 / RBAC / 遥控审计 | 合规与多人使用 | 小-中 |
 | 低 | Modbus 从站 / OPC UA Server / IEC103 主站 | 暂无需求 | 大 |
 
+## 3.1 光伏四可装置产品方向（2026-12 起，需求冻结中）
+
+以下为**计划/未实现**，不改变上表现状；详见 PV 文档与 deploy-templates/pv/ 模板：
+
+- IEC104 **从站接入网关**（当前从站只在模拟器/core）；IEC101 按目标网省；DL/T645 电表、I 型 AC 采样/DI/DO/继电器+并网开关返送。
+- PV 数据模型（站点/逆变器/电表/PCC、总体+个体聚合、年月周日电量、1 年历史）、控制引擎（目标分配/限幅/爬坡/计划离网/防误闭锁/回读/返送/优先级/审计）。
+- “一发双收”：单 SIM 双 APN/双通道隔离（调度 IEC104 + 用户云 MQTT）；PV JSON schema；旧云适配/客户 SCADA 接口。
+- 国密 SM2/SM3/SM4/安全芯片/安全启动/安全接入；headless 无 Tauri ARM 打包（当前 lib 硬依赖 Tauri）；4G/宽温/EMC/入网检测。
+
 ## 4. 相关文档
 
 - [IEC102_FT12.md](IEC102_FT12.md) — FT1.2 帧/ASDU/记录地址/未实现项
 - [MODBUS_SPEC.md](MODBUS_SPEC.md) — Modbus 实现细节与限制
 - [OPCUA_MQTT_SPEC.md](OPCUA_MQTT_SPEC.md) — OPC UA / MQTT 实现与限制
 - [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md) — 全部不足与取舍汇总
+- [PV_FOUR_OBSERVABLE_REQUIREMENTS.md](PV_FOUR_OBSERVABLE_REQUIREMENTS.md) / [PV_FOUR_OBSERVABLE_ARCHITECTURE.md](PV_FOUR_OBSERVABLE_ARCHITECTURE.md) — 光伏四可装置需求/架构（新方向基线）

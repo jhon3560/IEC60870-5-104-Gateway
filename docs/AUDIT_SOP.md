@@ -162,7 +162,7 @@ id, severity, title, category, files, lines, evidence, impact, fix_commit, regre
 
 ## 8. 项目入口
 
-- SCADA：技能 .agents/skills/scada-audit/SKILL.md；**状态台账 docs/audit/AUDIT_STATUS.md、接受风险 docs/audit/ACCEPTED_RISKS.md、威胁模型 docs/audit/THREAT_MODEL.md、符合性矩阵 docs/audit/CONFORMANCE_MATRIX.md**；历史 docs/AUDIT_2026-12-17.md、docs/AUDIT_2026-12.md；边界 docs/KNOWN_LIMITATIONS.md；安全 docs/security.md；证据 docs/audit-2026-12-17/；门禁 scripts/audit-gate.sh、scripts/check-audit-docs.py、.github/workflows/test.yml。
+- SCADA：技能 .agents/skills/scada-audit/SKILL.md；**状态台账 docs/audit/AUDIT_STATUS.md、接受风险 docs/audit/ACCEPTED_RISKS.md、威胁模型 docs/audit/THREAT_MODEL.md、符合性矩阵 docs/audit/CONFORMANCE_MATRIX.md**；历史 docs/AUDIT_2026-12-17.md、docs/AUDIT_2026-12.md；边界 docs/KNOWN_LIMITATIONS.md；安全 docs/security.md；证据 docs/audit-2026-12-17/；门禁 scripts/audit-gate.sh、scripts/check-audit-docs.py、scripts/check-pv-profile.py、.github/workflows/test.yml；**新方向：光伏四可装置需求/架构 docs/PV_FOUR_OBSERVABLE_REQUIREMENTS.md、PV_FOUR_OBSERVABLE_ARCHITECTURE.md 与 deploy-templates/pv/（契约基线，未实现/未审计）**。
 - IoT：技能 .agents/skills/iot-audit/SKILL.md；**状态台账 docs/audit/AUDIT_STATUS.md、接受风险 docs/audit/ACCEPTED_RISKS.md、威胁模型 docs/audit/THREAT_MODEL.md、符合性矩阵 docs/audit/CONFORMANCE_MATRIX.md**；历史 docs/AUDIT_2026-12-17.md、docs/AUDIT_2026-12-16.md；协议 docs/IOT_PROTOCOL.md；边界 docs/KNOWN_LIMITATIONS.md；证据 docs/audit-2026-12-17/、deploy-templates/iot/evidence/；门禁 scripts/audit-gate.sh、scripts/check-audit-docs.py、.github/workflows/ci.yml。
 - 跨仓调研与差距：docs/AUDIT_SKILLS_AND_PROCESS_GAPS_2026-12-17.md（两仓同文）。
 - 技能使用：项目 audit 技能为主；diff 用 code-review；安全/OT/威胁建模用 cyber-skills；标准查证用 research；测试设计用 qa-skills（若装）；方法论框架用 dsh-engineering-skills（若装）。不要求第三方运行时代码。
@@ -174,3 +174,4 @@ id, severity, title, category, files, lines, evidence, impact, fix_commit, regre
 - **CI**：SCADA .github/workflows/test.yml（rust 双平台/Ubuntu clippy 阻断/audit-policy/audit/frontend npm prod audit report-only，见 R08）；IoT .github/workflows/ci.yml（文档/shellcheck/fmt/全仓 clippy/test/cargo-audit）；动作固定 SHA；.github/dependabot.yml；.cargo/audit.toml allowlist 仅含已登记接受项。
 - **重型门禁**：需 Mosquitto 2.0.11 解包、docker、ARM 工具链、qemu-arm-static 的 realstack/broker/cloud-sync/nginx/qemu/OS 重建仍由发布机执行 scripts/audit-gate.sh --heavy（CI 托管 runner 未接重型任务，避免环境漂移；可在自托管 runner 接）。
 - **未接/后续**：OSV 全量/SBOM/Trivy/镜像扫描/DAST/浏览器 E2E/AFL++ 定时；外部渗透/OT 评估；详见 ACCEPTED_RISKS R10/R12 与流程报告 §4.3。
+- **光伏四可产品基线（2026-12-17）**：docs/PV_FOUR_OBSERVABLE_REQUIREMENTS.md、docs/PV_FOUR_OBSERVABLE_ARCHITECTURE.md、deploy-templates/pv/、scripts/check-pv-profile.py（模板契约校验，已接 CI/audit-gate）；当前仅需求/契约，运行时未实现、未审计、未认证；实现前须冻结目标网省点表/逆变器映射/安全与认证输入。

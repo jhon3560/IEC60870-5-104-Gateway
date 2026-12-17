@@ -1,5 +1,6 @@
 # SCADA 威胁模型（THREAT_MODEL）
 
+> **新方向（2026-12-17）**：光伏四可装置（4G 网关/DTU）新增威胁草案 T-PV-01..10 见 [PV_FOUR_OBSERVABLE_ARCHITECTURE.md](../PV_FOUR_OBSERVABLE_ARCHITECTURE.md) §5；**尚未纳入本威胁模型/审计**，实现前须合入并复评。
 > 版本：2026-12-17（v1，基于 2026-12 全盘复审计与 AUDIT_STATUS/ACCEPTED_RISKS 建立）。范围：/home/wjl/scada（IEC104 主/从、IEC102/FT1.2、Modbus、OPC UA、北向 Influx/MQTT/REST/WS、网关运行时/鉴权/集群/更新、Tauri 桌面端与前端、构建/发布）。配套：docs/audit/AUDIT_STATUS.md、docs/audit/ACCEPTED_RISKS.md、docs/KNOWN_LIMITATIONS.md、docs/security.md。
 > 方法：资产/信任边界/攻击者能力 → 滥用用例 → 现有控制与残余 → 映射到 finding/接受风险；参考 STRIDE、MITRE ATT&CK（ICS/Enterprise）、IEC 62443（分区/管道/SL 理念）、OWASP ASVS、NIST 800-30。**非正式认证/未做外部渗透**；结论用于指导审计与发布门禁。
 > Owner：架构/安全/研发；复审：每季度、重大新面（协议/更新/集群/OS/云）或事故后；所有残余链接到 ACCEPTED_RISKS，不在本文件重复接受。

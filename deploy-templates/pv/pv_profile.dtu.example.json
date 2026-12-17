@@ -1,0 +1,195 @@
+{
+  "schemaVersion": 1,
+  "profile": "pv-four-observable",
+  "sku": "pv-dtu-4g",
+  "station": {
+    "id": "pv-demo-dtu-001",
+    "name": "示例分布式光伏站点（DTU/采集控制棒，II型形态）",
+    "terminalType": "II",
+    "gridRegion": "待填写-目标网省/调度细则版本",
+    "capacityKw": 200,
+    "gridConnectionVoltageKv": 0.4
+  },
+  "hardware": {
+    "sku": "pv-dtu-4g",
+    "interfaces": {
+      "rs485": 2,
+      "ethernet": 2,
+      "wireless": [
+        "4g"
+      ],
+      "acSampling": false,
+      "digitalInputs": 0,
+      "relayOutputs": 0,
+      "bdsGps": false
+    },
+    "security": {
+      "secureElement": "待选型-国密安全芯片",
+      "algorithms": [
+        "SM2",
+        "SM3",
+        "SM4"
+      ],
+      "secureBoot": true,
+      "signedFirmware": true
+    }
+  },
+  "channels": {
+    "dispatch": {
+      "protocol": "IEC104",
+      "role": "slave",
+      "apn": "grid-apn",
+      "endpoint": "待填写-调度主站可达地址:2404",
+      "pointMap": "iec104_point_map.example.csv",
+      "selectExecute": true,
+      "antiMisoperation": true,
+      "allowedControlSources": [
+        "dispatch"
+      ],
+      "controlPriority": 100
+    },
+    "cloud": {
+      "protocol": "MQTT",
+      "role": "client",
+      "apn": "user-apn",
+      "endpoint": "mqtts://待填写-旧云/新云端点:8883",
+      "topicPrefix": "pv/v1/pv-demo-dtu-001",
+      "payloadSchema": "pv-telemetry-v1",
+      "pointMap": "iec104_point_map.example.csv",
+      "controlEnabled": true,
+      "allowedControlSources": [
+        "cloud"
+      ],
+      "controlPriority": 50
+    },
+    "local": {
+      "protocol": "ModbusTCP",
+      "role": "slave",
+      "enabled": false,
+      "note": "可选；本地调试/客户SCADA，需与调度/用户云权限隔离"
+    }
+  },
+  "independentChannels": true,
+  "devices": {
+    "inverters": [
+      {
+        "id": "inv-01",
+        "vendor": "待填写",
+        "model": "待填写",
+        "protocol": "ModbusRTU",
+        "bus": "rs485-1",
+        "unitId": 1,
+        "registerMap": "modbus_inverter.example.csv",
+        "capacityKw": 100
+      }
+    ],
+    "meters": [
+      {
+        "id": "meter-01",
+        "protocol": "DLT645-2007",
+        "bus": "rs485-2",
+        "address": "000000000001",
+        "note": "按目标电表协议；也可用Modbus电表"
+      }
+    ],
+    "weather": []
+  },
+  "acquisition": {
+    "pollIntervalMs": 1000,
+    "readTimeoutMs": 500,
+    "retry": 1,
+    "historyRetentionDays": 365,
+    "timeSync": [
+      "dispatch_clock",
+      "sntp",
+      "bds_gps_optional"
+    ],
+    "timekeepingMaxDriftSecondsPerDay": 2
+  },
+  "control": {
+    "readOnly": false,
+    "defaultMode": "remote",
+    "features": {
+      "inverterStartStop": true,
+      "activePowerLimit": true,
+      "reactivePowerSetpoint": true,
+      "powerFactorSetpoint": true,
+      "pccBreaker": false
+    },
+    "antiMisoperation": {
+      "requireSelectBeforeOperate": true,
+      "requireFeedbackCheck": true,
+      "requireOnline": true,
+      "requireNoFault": true,
+      "requireRemoteMode": true,
+      "forbidDuringMaintenance": true,
+      "forbidBroadcast": true,
+      "requireCommandAuth": true,
+      "commandTimeoutMs": 5000
+    },
+    "allocation": {
+      "strategy": "proportional_capacity",
+      "minActivePowerLimitPercent": 0,
+      "maxActivePowerLimitPercent": 100,
+      "rampPercentPerSecond": 10,
+      "targetTolerancePercent": 5
+    },
+    "failSafe": {
+      "onCommLoss": "hold_last_setpoint_and_alarm",
+      "onFault": "stop_inverter",
+      "onGridDispatchLoss": "hold_last_setpoint_and_alarm",
+      "onCloudLoss": "continue_dispatch_control"
+    }
+  },
+  "storage": {
+    "retentionDays": 365,
+    "eventLog": true,
+    "encryptionAtRest": true
+  },
+  "security": {
+    "deviceCertificate": "required",
+    "mutualAuth": true,
+    "encryptedTunnel": "gm-tls",
+    "updateSignature": "required",
+    "debugPortDisabled": true,
+    "strongPassword": true,
+    "auditLog": true
+  },
+  "traceability": {
+    "requirements": [
+      "PV-REQ-OBS-01",
+      "PV-REQ-OBS-02",
+      "PV-REQ-OBS-03",
+      "PV-REQ-MEAS-01",
+      "PV-REQ-MEAS-02",
+      "PV-REQ-MEAS-03",
+      "PV-REQ-PERF-01",
+      "PV-REQ-ADJ-01",
+      "PV-REQ-ADJ-02",
+      "PV-REQ-ADJ-03",
+      "PV-REQ-CTRL-01",
+      "PV-REQ-CTRL-02",
+      "PV-REQ-CTRL-03",
+      "PV-REQ-COMM-01",
+      "PV-REQ-COMM-02",
+      "PV-REQ-DUAL-01",
+      "PV-REQ-DUAL-02",
+      "PV-REQ-TIME-01",
+      "PV-REQ-STORE-01",
+      "PV-REQ-OPS-01",
+      "PV-REQ-SYS-01",
+      "PV-REQ-SEC-01",
+      "PV-REQ-SEC-02",
+      "PV-REQ-SEC-03",
+      "PV-REQ-HW-01",
+      "PV-REQ-HW-02",
+      "PV-REQ-EMC-01",
+      "PV-REQ-REG-01"
+    ]
+  },
+  "notes": [
+    "示例模板：所有待填写字段/示例寄存器/示例IOA/APN/安全芯片必须按目标网省正式文件与设备手册替换",
+    "本文件仅定义产品契约；当前仓库尚未实现四可运行时，不能据此宣称已通过验收或认证",
+    "II型/采集控制棒的具体接口与认证要求以目标地区规范为准"
+  ]
+}
