@@ -17,6 +17,7 @@
 | [AUDIT_2026-12.md](AUDIT_2026-12.md) | **2026-12 审计与修复纪要**：问题编号、证据、修法、残留项 | 开发、验收 |
 | [AUDIT_2026-12-17.md](AUDIT_2026-12-17.md) | **2026-12 全盘复审计与修复（SCADA + iot-gateway）**：协议标准/非标兼容、竞态、codegraph、安全依赖、验证与残留（跨仓整合结论） | 研发、验收 |
 | [AUDIT_SKILLS_AND_PROCESS_GAPS_2026-12-17.md](AUDIT_SKILLS_AND_PROCESS_GAPS_2026-12-17.md) | **DSH 审计技能调研与流程差距分析**：官方无中央市场/官方审计技能；第三方/本地审计技能短名单；两轮审计流程的 13 项不足与改进路线（含 [DSH 市场调研子报告](audit-2026-12-17/dsh-market-audit-skills.md)） | 研发、验收 |
+| [audit/THREAT_MODEL.md](audit/THREAT_MODEL.md) / [audit/CONFORMANCE_MATRIX.md](audit/CONFORMANCE_MATRIX.md) | **威胁模型 + 标准/需求符合性矩阵**：资产/信任边界/滥用用例（STRIDE/ATT&CK/IEC 62443）；IEC104/102/Modbus/OPC UA/北向/ASVS 逐项 Verified/Partial/Not tested/Accepted | 研发、验收 |
 | [audit/AUDIT_STATUS.md](audit/AUDIT_STATUS.md) / [audit/ACCEPTED_RISKS.md](audit/ACCEPTED_RISKS.md) | **审计状态台账 + 接受风险/现场门禁**：SCADA 全部 finding 的 delta/状态（Resolved/Accepted/Outdated/Field）、开放项与放行判断；接受风险 owner/期限/缓解/签字；配套 SCADA 审计技能 | 研发、验收 |
 | [AUDIT_SOP.md](AUDIT_SOP.md) | **全盘审计 SOP**：角色/Phase 0–8、威胁模型、标准矩阵、差异审查、测试有效性/迁移审查、finding/AUDIT_STATUS/接受风险模板与退出标准；配套技能 [.agents/skills/scada-audit/SKILL.md](../.agents/skills/scada-audit/SKILL.md) | 研发、验收 |
 | [audit-2026-12-17/](audit-2026-12-17/) | 复审计四份详细子报告：IEC104、IEC102/Modbus/OPC UA/北向、并发/竞态、静态+codegraph | 研发、验收 |

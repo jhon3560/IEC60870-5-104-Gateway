@@ -84,7 +84,7 @@
 
 ### Phase 8 — 发布、现场与持续门禁
 - 外部独立评估/渗透/OT 评估（发布前）；真机 firstboot/RAUC 写槽回退/4G/RS485/断电/7 天浸泡/备份恢复演练。
-- CI 门禁：fmt/clippy/test/realstack/qemu/OS build/shellcheck/OSV/semgrep/secret/SBOM/镜像扫描/fuzz 定时；PR 阻断高优；每 High/Medium 必有回归测试。
+- CI 门禁：已落地快速门禁（.github/workflows/test.yml / ci.yml：fmt、全仓 clippy、全仓测试、审计文档台账校验、shellcheck error、cargo-audit allowlist、npm prod audit、action SHA pin、Dependabot）；重型门禁用 scripts/audit-gate.sh --heavy（IoT：realstack/broker/cloud-sync/nginx/qemu/OS 重建；SCADA 以测试/前端/真实互通为主）。后续补 OSV/SBOM/镜像扫描/DAST/fuzz 定时。每 High/Medium 必有回归测试。
 - 之后：按新攻击面/季度做专项；事故后复盘；不再频繁全量重扫。
 
 ## 4. 退出/放行标准（Gate）
@@ -162,7 +162,15 @@ id, severity, title, category, files, lines, evidence, impact, fix_commit, regre
 
 ## 8. 项目入口
 
-- SCADA：技能 .agents/skills/scada-audit/SKILL.md；**状态台账 docs/audit/AUDIT_STATUS.md、接受风险 docs/audit/ACCEPTED_RISKS.md**；历史 docs/AUDIT_2026-12-17.md、docs/AUDIT_2026-12.md；边界 docs/KNOWN_LIMITATIONS.md；安全 docs/security.md；证据 docs/audit-2026-12-17/。
-- IoT：技能 .agents/skills/iot-audit/SKILL.md；**状态台账 docs/audit/AUDIT_STATUS.md、接受风险 docs/audit/ACCEPTED_RISKS.md**；历史 docs/AUDIT_2026-12-17.md、docs/AUDIT_2026-12-16.md；协议 docs/IOT_PROTOCOL.md；边界 docs/KNOWN_LIMITATIONS.md；证据 docs/audit-2026-12-17/、deploy-templates/iot/evidence/。
+- SCADA：技能 .agents/skills/scada-audit/SKILL.md；**状态台账 docs/audit/AUDIT_STATUS.md、接受风险 docs/audit/ACCEPTED_RISKS.md、威胁模型 docs/audit/THREAT_MODEL.md、符合性矩阵 docs/audit/CONFORMANCE_MATRIX.md**；历史 docs/AUDIT_2026-12-17.md、docs/AUDIT_2026-12.md；边界 docs/KNOWN_LIMITATIONS.md；安全 docs/security.md；证据 docs/audit-2026-12-17/；门禁 scripts/audit-gate.sh、scripts/check-audit-docs.py、.github/workflows/test.yml。
+- IoT：技能 .agents/skills/iot-audit/SKILL.md；**状态台账 docs/audit/AUDIT_STATUS.md、接受风险 docs/audit/ACCEPTED_RISKS.md、威胁模型 docs/audit/THREAT_MODEL.md、符合性矩阵 docs/audit/CONFORMANCE_MATRIX.md**；历史 docs/AUDIT_2026-12-17.md、docs/AUDIT_2026-12-16.md；协议 docs/IOT_PROTOCOL.md；边界 docs/KNOWN_LIMITATIONS.md；证据 docs/audit-2026-12-17/、deploy-templates/iot/evidence/；门禁 scripts/audit-gate.sh、scripts/check-audit-docs.py、.github/workflows/ci.yml。
 - 跨仓调研与差距：docs/AUDIT_SKILLS_AND_PROCESS_GAPS_2026-12-17.md（两仓同文）。
 - 技能使用：项目 audit 技能为主；diff 用 code-review；安全/OT/威胁建模用 cyber-skills；标准查证用 research；测试设计用 qa-skills（若装）；方法论框架用 dsh-engineering-skills（若装）。不要求第三方运行时代码。
+
+## 9. 已落地工具（2026-12-17）
+
+- **台账/风险/威胁/矩阵**：docs/audit/AUDIT_STATUS.md、ACCEPTED_RISKS.md、THREAT_MODEL.md、CONFORMANCE_MATRIX.md；scripts/check-audit-docs.py 校验必需文件、风险 ID 唯一/引用闭合、到期/签字栏、关键章节与相对链接。
+- **本地门禁**：scripts/audit-gate.sh（SCADA：文档/shellcheck error/clippy/test/cargo-audit + --frontend；IoT：文档/shellcheck error/fmt/clippy/test/cargo-audit，--heavy 追加 release/ARM/realstack/broker/cloud-sync/nginx/qemu/OS 临时重建）。本地无外网可用 CARGO_AUDIT_DB=/path/to/advisory-db 指定 RustSec DB。
+- **CI**：SCADA .github/workflows/test.yml（rust 双平台/Ubuntu clippy 阻断/audit-policy/audit/frontend npm prod audit report-only，见 R08）；IoT .github/workflows/ci.yml（文档/shellcheck/fmt/全仓 clippy/test/cargo-audit）；动作固定 SHA；.github/dependabot.yml；.cargo/audit.toml allowlist 仅含已登记接受项。
+- **重型门禁**：需 Mosquitto 2.0.11 解包、docker、ARM 工具链、qemu-arm-static 的 realstack/broker/cloud-sync/nginx/qemu/OS 重建仍由发布机执行 scripts/audit-gate.sh --heavy（CI 托管 runner 未接重型任务，避免环境漂移；可在自托管 runner 接）。
+- **未接/后续**：OSV 全量/SBOM/Trivy/镜像扫描/DAST/浏览器 E2E/AFL++ 定时；外部渗透/OT 评估；详见 ACCEPTED_RISKS R10/R12 与流程报告 §4.3。

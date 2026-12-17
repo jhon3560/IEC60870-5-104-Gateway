@@ -1,0 +1,28 @@
+# cargo-audit 配置：仅允许已登记在 docs/audit/ACCEPTED_RISKS.md 的已知残余；
+# 任何新增 advisory（不在本列表）应使 CI 失败，先评估/升级/登记接受后再加入。
+# 依据：2026-12-17 cargo-audit 基线（RustSec advisory-db main 快照）。
+[advisories]
+ignore = [
+  # SCADA-R08：zip 4.6.1（仅 Tauri Windows updater，minisign 签名校验前置；Linux/macOS 不走该解压路径）
+  "RUSTSEC-2026-0367",
+  "RUSTSEC-2026-0368",
+  "RUSTSEC-2026-0369",
+  "RUSTSEC-2026-0429",
+  "RUSTSEC-2026-0545",
+  "RUSTSEC-2026-0548",
+  # SCADA-R08：libsqlite3-sys 0.28.0（本地 SQLite/WAL，需本地写恶意 DB；路径受控）
+  "RUSTSEC-2026-0459",
+  # SCADA-R08：rsa 0.9.10（仅密钥解析/生成，无远程解密 oracle）
+  "RUSTSEC-2023-0071",
+  # SCADA-R08：cookie 0.18.1（Tauri 本地 cookie，未 fork；低风险）
+  "RUSTSEC-2026-0594",
+  # SCADA-R11：url 1.7.2/idna 0.1.5（opcua 0.12 硬依赖；URL 来自配置非远端输入）
+  "RUSTSEC-2024-0421",
+  "RUSTSEC-2026-0592",
+  # SCADA-R11：rustls-webpki 0.102.8（仅 rumqttc 错误类型；实际 TLS 走 rustls 0.23.49/webpki 0.103.17，CRL 未启用）
+  "RUSTSEC-2026-0104",
+  "RUSTSEC-2026-0049",
+  "RUSTSEC-2026-0382",
+  "RUSTSEC-2026-0099",
+  "RUSTSEC-2026-0098",
+]

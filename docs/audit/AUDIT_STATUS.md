@@ -2,7 +2,7 @@
 
 > 更新：2026-12-17。适用基线：SCADA 仓库审计修复提交 **565564b**（台账建立时 HEAD **4208588**，其后仅文档/技能/台账提交）。上轮：docs/AUDIT_2026-12.md；本轮：docs/AUDIT_2026-12-17.md；流程：docs/AUDIT_SOP.md；接受风险：docs/audit/ACCEPTED_RISKS.md。
 > 状态口径：**Resolved**=已修且有回归/独立验证；**Outdated**=复核为非问题/已被后续修复取代；**Accepted**=按边界或延后接受（需在 ACCEPTED_RISKS 登记、待发布/安全负责人签字）；**Open**=未修且未接受（阻塞放行）；**Field**=需真机/现场验证（发布门禁）。
-> 原则：本表是“上轮发现 → 本轮 delta → 当前状态”的唯一台账；新审计先做 delta，不重复把 Accepted 边界当新缺陷。
+> 原则：本表是“上轮发现 → 本轮 delta → 当前状态”的唯一台账；新审计先做 delta，不重复把 Accepted 边界当新缺陷。 威胁模型/矩阵见 docs/audit/THREAT_MODEL.md、CONFORMANCE_MATRIX.md；CI 门禁见 .github/workflows/test.yml、scripts/audit-gate.sh。
 
 ## 1. 本轮 Delta 摘要（2026-12-17）
 
@@ -119,7 +119,8 @@
 - 测试：/tmp/scada-push-tests.log（2026-12-17 06:58–07:02）：54 targets, 564 passed, 0 failed, 7 ignored；前端 /tmp/scada-frontend-master-test.log（81）、/tmp/scada-frontend-test.log（93）；clippy /tmp/audit/scada-clippy-final.log（0 error）。
 - 关键修复标记：SCHEMA_VERSION=15（scada_db.rs:192）；startdt_compat/迁移（scada_db.rs:161,314,635+）；serde_json 1.0.157（Cargo.lock）；[ignore] X-1 复现（audit_legacy_iec102.rs:430）；C6 共享 shutdown_flag/protocol 仍在（master.rs:498 等）。
 - 上轮/子报告：docs/AUDIT_2026-12.md、docs/AUDIT_2026-12-17.md、docs/audit-2026-12-17/（iec104、legacy-protocols、scada-concurrency、static-codegraph、lead-notes）。
-- 待补：本轮接受项签字；真机/现场验收；CI 门禁（见 AUDIT_SOP Phase 8）。
+- 本地门禁：scripts/audit-gate.sh --frontend 2026-12-17 PASS（docs 校验、shellcheck error、clippy、tests 564/0/7 ignored、frontend 81+93、cargo-audit allowlist 0 vulnerability/23 warnings）；CI YAML/脚本语法校验通过；重型门禁见 SOP Phase 8。
+- 待补：本轮接受项签字；真机/现场验收；CI 重型任务/SBOM/OSV/DAST（见 AUDIT_SOP Phase 8）。
 
 ## 6. 变更记录
 

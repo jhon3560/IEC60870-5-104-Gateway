@@ -146,6 +146,8 @@ cd master-frontend && npm ci && npm run build
 | [安全设计](docs/security.md) | 信任边界、鉴权、TLS/mTLS、集群加密、已知缺口 |
 | [已知不足与设计取舍](docs/KNOWN_LIMITATIONS.md) | **所有"没做/刻意不做/打折扣"的地方** |
 | [2026-12 审计与修复纪要](docs/AUDIT_2026-12.md) | 上一轮审计的问题编号、证据、修法与提交 |
+| [威胁模型](docs/audit/THREAT_MODEL.md) / [符合性矩阵](docs/audit/CONFORMANCE_MATRIX.md) | 资产/信任边界/滥用用例/风险排序；标准与需求逐项验证状态与缺口（含非标兼容矩阵） | 研发、验收 |
+| [CI 门禁](scripts/audit-gate.sh) / [审计文档校验](scripts/check-audit-docs.py) | 本地/CI 门禁：台账一致性、shellcheck、clippy、测试、cargo-audit allowlist、前端审计；action SHA pin + Dependabot | 研发、CI |
 | [审计状态台账](docs/audit/AUDIT_STATUS.md) / [接受风险](docs/audit/ACCEPTED_RISKS.md) | SCADA finding 逐条 delta/状态、开放与接受项、放行判断；接受风险 owner/期限/缓解/签字与现场门禁 | 研发、验收 |
 | [审计 SOP](docs/AUDIT_SOP.md) / [审计技能](.agents/skills/scada-audit/SKILL.md) | 全盘/专项审计流程（Phase 0–8）、威胁模型、标准矩阵、退出标准、AUDIT_STATUS/接受风险模板；SCADA 专项红线与基线命令 | 研发、验收 |
 | [DSH 审计技能调研与流程差距](docs/AUDIT_SKILLS_AND_PROCESS_GAPS_2026-12-17.md) | 官方市场核查、第三方/本地审计技能短名单、我们审计流程的 13 项不足与落地路线 | 研发、验收 |

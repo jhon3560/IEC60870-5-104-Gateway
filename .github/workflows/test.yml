@@ -5,12 +5,16 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: test-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   rust:
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -19,84 +23,98 @@ jobs:
         platform: [ubuntu-22.04, windows-latest]
     runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v4
-
+      # 供应链：action 固定到 commit SHA（注释为对应 tag；Dependabot 负责升级 PR）
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install dependencies (Ubuntu)
         if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
-
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # tauri::generate_context! 编译期要求 frontendDist 目录存在,空目录即可
       - name: Create empty frontend dist dirs
         shell: bash
         run: mkdir -p frontend/dist master-frontend/dist
-
       - name: Run Rust tests
-        run: cargo test --workspace
-
-      # P1-27: clippy —— 存量告警基线 122 条(含 iec104sim-core 1 处 deny 级
-      # never_loop,属历史存量,不在本批次修复范围),用 --cap-lints warn 只报不阻,
-      # 新引入的告警同样在日志可见。
-      - name: Clippy (warnings visible, non-blocking)
+        run: cargo test --workspace --no-fail-fast
+      # SEC-07 修复后 Linux clippy 基线 0 error；Ubuntu 阻断 error（warning 仍可见），不再用 cap-lints 掩盖 deny 级问题。
+      - name: Clippy (Ubuntu, blocking on errors; warnings visible)
+        if: matrix.platform == 'ubuntu-22.04'
+        run: cargo clippy --workspace --all-targets
+      # Windows 平台专属代码/依赖可能触发平台 lints；保留 cap-lints warn 报告，避免无关平台差异阻断；
+      # 新引入的 deny 级问题仍应在 Ubuntu/本地 gate 修复。
+      - name: Clippy (Windows, report-only; platform lints visible)
+        if: matrix.platform == 'windows-latest'
         run: cargo clippy --workspace --all-targets -- --cap-lints warn
-
       # P1-27: fmt —— 存量代码未按当前 rustfmt 格式化(基线 1146 处 diff),
-      # 本步骤只报告不阻断;新改动请自觉 cargo fmt。
+      # 本步骤只报告不阻断; 新改动请自觉 cargo fmt（见 docs/AUDIT_SOP.md）。
       - name: Format check (report only)
         shell: bash
         run: |
           if cargo fmt --check; then
-            echo "✅ rustfmt 干净"
+            echo "rustfmt 干净"
           else
-            echo "⚠️ 存量代码存在格式 diff(基线 1146 处,见 P1-27);仅报告不阻断 CI。"
+            echo "::warning::存量代码存在格式 diff(基线 1146 处,见 P1-27);仅报告不阻断 CI。"
           fi
 
-  # P1-27: 依赖安全审计 —— 已知残余告警 RUSTSEC-2024-0421(idna 0.1.5,
-  # opcua 0.12 硬依赖无法升级,见 P1-29)在日志中保持可见,不阻断 CI。
-  audit:
+  audit-policy:
+    timeout-minutes: 15
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@cargo-audit
-
-      - name: Cargo audit
-        shell: bash
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: Audit docs / registers consistency
+        run: python3 scripts/check-audit-docs.py
+      - name: Shell scripts syntax + shellcheck errors
         run: |
-          cargo audit || echo "⚠️ cargo audit 发现告警(已知残余: RUSTSEC-2024-0421 idna 0.1.5,opcua 0.12 硬依赖,见 PI_FIX_AGREEMENT P1-29);新告警同样在日志可见。"
+          bash -n scripts/*.sh
+          shellcheck -S error scripts/*.sh
+
+  audit:
+    timeout-minutes: 20
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@b1a876d7afccaaeecc95516ca36439b46005409f # cargo-audit
+        with:
+          tool: cargo-audit
+      # 默认阻断：仅 .cargo/audit.toml allowlist 中已登记在 docs/audit/ACCEPTED_RISKS.md 的已知残余被忽略；
+      # 任何新增 advisory（或允许列表过期）会使 CI 失败，需评估/升级/登记接受后再更新 allowlist。
+      - name: Cargo audit (blocking; allowlist = accepted risks)
+        run: cargo audit
 
   frontend:
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         app: [frontend, master-frontend]
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20
           cache: 'npm'
           cache-dependency-path: ${{ matrix.app }}/package-lock.json
-
       - name: Install dependencies
         run: npm ci
         working-directory: ${{ matrix.app }}
-
       - name: Unit tests
         run: npm test
         working-directory: ${{ matrix.app }}
-
+      # npm audit 暂为 report-only：2026-12-17 实测 frontend --omit=dev 报 5 high（lockfile 解析口径，运行时为静态 SPA）、
+      # master-frontend 因 lockfile 包树不一致报 400；均登记在 SCADA-R08（含 npm dev/build 链 advisories）。
+      # 待刷新 lockfile/升级 vue/vite/vitest 后再转为阻断；Rust cargo-audit 已阻断。
+      - name: Production dependency audit (report-only; see SCADA-R08)
+        continue-on-error: true
+        run: npm audit --omit=dev --audit-level=high
+        working-directory: ${{ matrix.app }}
       - name: Type-check and build
         run: npm run build
         working-directory: ${{ matrix.app }}

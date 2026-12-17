@@ -10,7 +10,7 @@ keywords: [audit, scada, iec104, iec102, modbus, opcua, concurrency, tauri, revi
 
 ## 触发后第一步（省 token，先读最小集合）
 
-1. 读 docs/AUDIT_SOP.md（流程/退出标准/模板）、docs/AUDIT_2026-12-17.md（上轮结论/残余）、docs/KNOWN_LIMITATIONS.md、docs/security.md；读 docs/audit/AUDIT_STATUS.md 与 docs/audit/ACCEPTED_RISKS.md（已建立），先做 delta。
+1. 读 docs/AUDIT_SOP.md、docs/AUDIT_2026-12-17.md、docs/KNOWN_LIMITATIONS.md、docs/security.md；读 docs/audit/AUDIT_STATUS.md、ACCEPTED_RISKS.md、THREAT_MODEL.md、CONFORMANCE_MATRIX.md，先做 delta 与威胁模型/矩阵对照。
 2. git status --short、git log --oneline -5、当前分支/固定点；确认未授权环境/真机不动。
 3. 声明本次审计类型（全盘/专项/差异/发布门禁）、范围、固定点、时间盒与退出标准；加载 code-review（diff 两轴）与 cyber-skills 相关安全框架（如已接入）。
 4. 不在未读上轮报告与 KNOWN 的情况下重复报已知边界。
@@ -72,4 +72,5 @@ git diff --check
 - 流程/模板/退出标准：docs/AUDIT_SOP.md；流程差距与技能：docs/AUDIT_SKILLS_AND_PROCESS_GAPS_2026-12-17.md。
 - 上轮：docs/AUDIT_2026-12-17.md（含 IOT2 跨仓与 SCADA 整合）、docs/AUDIT_2026-12.md、docs/audit-2026-12-17/（iec104、legacy-protocols、scada-concurrency、static-codegraph、lead-notes）。
 - 边界/安全/架构：docs/KNOWN_LIMITATIONS.md、docs/security.md、docs/ARCHITECTURE.md、docs/FEATURES.md。
+- 门禁与 CI：scripts/audit-gate.sh、scripts/check-audit-docs.py、.github/workflows/test.yml、.github/dependabot.yml、.cargo/audit.toml；威胁模型/矩阵见 docs/audit/。
 - 其它技能：code-review（diff 两轴）、cyber-skills（威胁建模/OT/SAST/fuzz/SBOM/DevSecOps）、research（标准一手资料）、qa-skills（QA/E2E，若装）、dsh-engineering-skills（18 维/冗余 delta，若装）。
