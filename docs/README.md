@@ -5,6 +5,7 @@
 
 | 文档 | 内容 | 读者 |
 |------|------|------|
+| [../crates/pv-gateway/README.md](../crates/pv-gateway/README.md) / [crates/pv-gateway](../crates/pv-gateway/) | **光伏四可采集控制终端软件 v1.0（可运行）**：Modbus TCP/RTU、PV 数据/聚合、IEC104 从站、控制/防误/分配/爬坡/审计、Web 控制台、MQTT/JSON 云、SQLite 历史；含模拟器、测试、发布脚本与诚实边界（未认证） | 产品、研发、实施、验收 |
 | [PV_FOUR_OBSERVABLE_REQUIREMENTS.md](PV_FOUR_OBSERVABLE_REQUIREMENTS.md) / [PV_FOUR_OBSERVABLE_ARCHITECTURE.md](PV_FOUR_OBSERVABLE_ARCHITECTURE.md) | **光伏“四可”装置需求/架构基线**：政策/CSEE 草案/地方“一发双收”要求、I/II 型与 DTU/网关 SKU、四可需求 ID、控制/双 APN/安全/硬件/验收矩阵、现有差距与 Phase 0–3；配套 [deploy-templates/pv/](../deploy-templates/pv/README.md) 与校验脚本 | 产品、研发、验收 |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | **架构与实现**：组件/拓扑、模块地图、数据流、协议引擎（104 / 102 / Modbus / OPC UA）、北向（时序库 / MQTT）、并发模型、关键上限、测试体系 | 开发、集成、二次开发 |
 | [FEATURES.md](FEATURES.md) | **功能手册**：控制台页签、协议支持矩阵（南向/北向/模拟器）、分组召唤、TLS/mTLS、高可用、REST API 摘要、规模上限 | 用户、集成、验收 |

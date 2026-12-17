@@ -2,6 +2,10 @@
 
 ## [未发布 / Unreleased] - 2026-12-17
 
+### 新增 — 光伏四可采集控制终端软件 v1.0（pv-gateway）
+
+- 新 crate `crates/pv-gateway`（依赖 `iec104sim-core`）：Modbus TCP/RTU 采集 + 内置模拟器、PV 数据/聚合、IEC104 从站（43 遥测/遥信+9 控制、SBO/防误/目标返回）、控制引擎（启停/有功/无功/PF/分配/爬坡/回读/审计、调度/本地/云优先级与调度锁定、远方就地）、本地 Web 控制台 + 令牌 API、MQTT/JSON 用户云（含 TLS/mTLS、可选下行控制）、SQLite 历史/事件/命令/审计、配置校验、发布打包。8 单元 + 1 e2e 测试通过。需求/架构/点表模板见 docs/PV_FOUR_OBSERVABLE_* 与 deploy-templates/pv/；**未审计/未认证**，边界见 crates/pv-gateway/README.md。
+
 ### 修复 — 全盘复审计（静态 / codegraph / 动态 / 竞态 / 协议标准与不标准对端兼容）
 
 > 报告：[docs/AUDIT_2026-12-17.md](docs/AUDIT_2026-12-17.md) 与 [docs/audit-2026-12-17/](docs/audit-2026-12-17/) 四份子报告（IEC104、IEC102/Modbus/OPC UA/北向、并发/竞态、静态+codegraph）。iot-gateway 独立审计见其仓库 docs/AUDIT_2026-12-16.md。全部发现、证据、复现命令与残余见报告。

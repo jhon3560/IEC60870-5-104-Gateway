@@ -1,0 +1,28 @@
+[package]
+name = "pv-gateway"
+version = "1.0.0"
+edition = "2021"
+description = "光伏四可采集控制网关/DTU 软件（Modbus / IEC104 从站 / MQTT / 本地 Web / 控制/存储/审计）"
+license = "MIT"
+
+[[bin]]
+name = "pv-gateway"
+path = "src/main.rs"
+
+[dependencies]
+iec104sim-core = { path = "../iec104sim-core" }
+tokio = { version = "1", features = ["full"] }
+tokio-serial = "5.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+axum = "0.8"
+rusqlite = { version = "0.31", features = ["bundled"] }
+rumqttc = "0.25"
+rand = "0.9"
+uuid = { version = "1", features = ["v4"] }
+log = "0.4"
+env_logger = "0.11"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full", "test-util"] }

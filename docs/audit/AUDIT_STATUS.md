@@ -1,6 +1,6 @@
 # SCADA 审计状态登记（AUDIT_STATUS）
 
-> **新方向（2026-12-17）**：光伏四可装置为新产品范围（需求/架构/模板见 docs/PV_FOUR_OBSERVABLE_*、deploy-templates/pv/）；**未纳入本台账/状态统计**，实现后另立审计、验收与接受风险。
+> **新方向（2026-12-17）**：光伏四可装置为新产品范围（需求/架构/模板见 docs/PV_FOUR_OBSERVABLE_*、deploy-templates/pv/）；v1.0 核心/DTU 软件基线已落地（crates/pv-gateway），但**未纳入本台账/状态统计**，上线前另立审计、验收与接受风险。
 > 更新：2026-12-17。适用基线：SCADA 仓库审计修复提交 **565564b**（台账建立时 HEAD **4208588**，其后仅文档/技能/台账提交）。上轮：docs/AUDIT_2026-12.md；本轮：docs/AUDIT_2026-12-17.md；流程：docs/AUDIT_SOP.md；接受风险：docs/audit/ACCEPTED_RISKS.md。
 > 状态口径：**Resolved**=已修且有回归/独立验证；**Outdated**=复核为非问题/已被后续修复取代；**Accepted**=按边界或延后接受（需在 ACCEPTED_RISKS 登记、待发布/安全负责人签字）；**Open**=未修且未接受（阻塞放行）；**Field**=需真机/现场验证（发布门禁）。
 > 原则：本表是“上轮发现 → 本轮 delta → 当前状态”的唯一台账；新审计先做 delta，不重复把 Accepted 边界当新缺陷。 威胁模型/矩阵见 docs/audit/THREAT_MODEL.md、CONFORMANCE_MATRIX.md；CI 门禁见 .github/workflows/test.yml、scripts/audit-gate.sh。

@@ -3790,6 +3790,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "pv-gateway"
+version = "1.0.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "env_logger",
+ "iec104sim-core",
+ "log",
+ "rand 0.9.5",
+ "rumqttc",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-serial",
+ "uuid",
+]
+
+[[package]]
 name = "quick-xml"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

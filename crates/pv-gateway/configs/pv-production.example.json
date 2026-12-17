@@ -1,0 +1,113 @@
+{
+  "station": {
+    "id": "pv-site-001",
+    "name": "待填写-站点名称",
+    "common_address": 1,
+    "grid_region": "待填写-目标网省/调度细则",
+    "capacity_kw": 100
+  },
+  "inverters": [
+    {
+      "id": "inv-01",
+      "name": "1# 逆变器",
+      "transport": {
+        "type": "rtu",
+        "path": "/dev/ttyS1",
+        "baud": 9600,
+        "parity": "none",
+        "data_bits": 8,
+        "stop_bits": 1
+      },
+      "unit_id": 1,
+      "capacity_kw": 100,
+      "register_map": {
+        "status": 4096,
+        "active_power": 4097,
+        "reactive_power": 4099,
+        "voltage": 4101,
+        "current": 4103,
+        "power_factor": 4105,
+        "energy_total": 4106,
+        "energy_year": 4108,
+        "energy_month": 4110,
+        "energy_week": 4112,
+        "energy_day": 4114,
+        "active_limit": 4116,
+        "reactive_setpoint": 4118,
+        "pf_setpoint": 4120,
+        "start_stop": 8192,
+        "start_value": 1,
+        "stop_value": 0,
+        "write_active_limit": 8194,
+        "write_reactive_setpoint": 8196,
+        "write_pf_setpoint": 8198,
+        "read_fc": 3
+      }
+    }
+  ],
+  "polling": {
+    "interval_ms": 1000,
+    "timeout_ms": 500,
+    "retries": 1,
+    "history_interval_ms": 60000,
+    "offline_after_failures": 3
+  },
+  "dispatch": {
+    "enabled": true,
+    "bind": "0.0.0.0",
+    "port": 2404,
+    "apn": "待填写-调度专网APN",
+    "sbo_enforce": true,
+    "sbo_timeout_ms": 5000,
+    "point_map_note": "按目标网省点表替换"
+  },
+  "control": {
+    "local_enabled": true,
+    "cloud_enabled": true,
+    "dispatch_priority": 100,
+    "local_priority": 60,
+    "cloud_priority": 50,
+    "ramp_percent_per_second": 20,
+    "target_tolerance_percent": 5,
+    "command_timeout_ms": 15000,
+    "dispatch_lock_seconds": 60,
+    "initial_mode": "remote"
+  },
+  "storage": {
+    "path": "/data/pv-gateway/pv-gateway.db",
+    "retention_days": 365
+  },
+  "cloud": {
+    "mode": "mqtt",
+    "file_path": "/data/pv-gateway/cloud-telemetry.jsonl",
+    "interval_ms": 1000,
+    "topic_prefix": "pv/v1/pv-site-001",
+    "control_enabled": true,
+    "apn": "待填写-用户网APN",
+    "mqtt": {
+      "host": "待填写-旧云MQTT地址",
+      "port": 8883,
+      "client_id": "pv-site-001",
+      "username": "待填写",
+      "password": "待填写",
+      "tls": true,
+      "ca_file": "/etc/pv-gateway/pki/ca.pem",
+      "cert_file": "/etc/pv-gateway/pki/client.pem",
+      "key_file": "/etc/pv-gateway/pki/client.key",
+      "keep_alive_secs": 30
+    }
+  },
+  "web": {
+    "bind": "127.0.0.1",
+    "port": 8080,
+    "auth_token": ""
+  },
+  "simulation": {
+    "enabled": false,
+    "bind": "127.0.0.1",
+    "port": 15020,
+    "mode": "solar",
+    "irradiance_percent": 75,
+    "fault_inverter": ""
+  }
+}

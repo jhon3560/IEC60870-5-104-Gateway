@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>光伏四可采集控制终端</title>
+<style>
+:root{--bg:#0b1220;--panel:#111b2e;--panel2:#16233a;--line:#233552;--txt:#e6eefc;--muted:#8aa0bf;--accent:#22d3ee;--ok:#10b981;--warn:#f59e0b;--bad:#ef4444;--purple:#a78bfa}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(1200px 600px at 20% -10%,#16304f 0,#0b1220 55%,#070d17 100%);color:var(--txt);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;font-size:13px}
+a{color:var(--accent)}
+.top{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;padding:16px 22px;border-bottom:1px solid var(--line);background:rgba(9,16,28,.86);backdrop-filter:blur(10px);position:sticky;top:0;z-index:5}
+.brand{display:flex;align-items:center;gap:12px}
+.logo{width:38px;height:38px;border-radius:10px;background:linear-gradient(135deg,#0ea5e9,#22d3ee 55%,#a3e635);display:grid;place-items:center;font-weight:800;color:#06202c;font-size:16px}
+h1{font-size:17px;margin:0;letter-spacing:.3px}
+.sub{color:var(--muted);font-size:11px;margin-top:2px}
+.badges{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.badge{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;background:var(--panel2);border:1px solid var(--line);color:var(--muted);font-size:11px}
+.dot{width:7px;height:7px;border-radius:50%;background:#64748b;display:inline-block}
+.dot.ok{background:var(--ok);box-shadow:0 0 8px var(--ok)}
+.dot.bad{background:var(--bad);box-shadow:0 0 8px var(--bad)}
+.dot.warn{background:var(--warn)}
+.wrap{padding:18px 22px 40px;max-width:1500px;margin:0 auto}
+.grid4{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.kpi{background:linear-gradient(180deg,var(--panel),#0e182a);border:1px solid var(--line);border-radius:12px;padding:14px 16px;position:relative;overflow:hidden}
+.kpi:after{content:"";position:absolute;right:-18px;top:-18px;width:70px;height:70px;border-radius:50%;background:radial-gradient(circle,rgba(34,211,238,.18),transparent 65%)}
+.kpi .k{color:var(--muted);font-size:11px;letter-spacing:.4px}
+.kpi .v{font-size:26px;font-weight:700;margin-top:6px;font-variant-numeric:tabular-nums}
+.kpi .u{font-size:11px;color:var(--muted);margin-left:4px;font-weight:400}
+.kpi .hint{font-size:11px;color:var(--muted);margin-top:4px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-top:12px}
+.panel h2{font-size:13px;margin:0 0 10px;display:flex;align-items:center;gap:8px;justify-content:space-between}
+.panel h2 .t{display:flex;align-items:center;gap:8px}
+.panel h2 .t:before{content:"";width:3px;height:14px;background:var(--accent);border-radius:2px}
+.row{display:grid;grid-template-columns:1.15fr .85fr;gap:12px}
+@media(max-width:1100px){.row{grid-template-columns:1fr}.grid4{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:640px){.wrap{padding:12px}.grid4{grid-template-columns:1fr}}
+.chartBox{position:relative;height:220px}
+canvas{width:100%;height:100%;display:block}
+.legend{display:flex;gap:14px;color:var(--muted);font-size:11px;margin-top:6px}
+.legend i{display:inline-block;width:10px;height:3px;border-radius:2px;margin-right:5px;vertical-align:middle}
+.btn{background:var(--panel2);color:var(--txt);border:1px solid var(--line);border-radius:8px;padding:7px 11px;font-size:12px;cursor:pointer;transition:.15s}
+.btn:hover{border-color:var(--accent);color:#fff}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn.primary{background:linear-gradient(135deg,#0891b2,#06b6d4);border-color:#22d3ee;color:#04202a;font-weight:600}
+.btn.danger{background:rgba(239,68,68,.14);border-color:rgba(239,68,68,.5);color:#fecaca}
+.btn.warn{background:rgba(245,158,11,.14);border-color:rgba(245,158,11,.5);color:#fde68a}
+.btn.ok{background:rgba(16,185,129,.14);border-color:rgba(16,185,129,.5);color:#a7f3d0}
+.btn.sm{padding:4px 8px;font-size:11px;border-radius:6px}
+.ctl{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}
+.field{display:flex;align-items:center;gap:6px;background:#0c1728;border:1px solid var(--line);border-radius:8px;padding:4px 8px}
+.field label{color:var(--muted);font-size:11px;white-space:nowrap}
+.field input{background:transparent;border:0;color:var(--txt);width:76px;outline:none;font-size:12px;text-align:right;font-variant-numeric:tabular-nums}
+.note{color:var(--muted);font-size:11px;line-height:1.6}
+table{width:100%;border-collapse:collapse}
+th{color:var(--muted);font-weight:500;text-align:left;font-size:11px;padding:7px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:8px;border-bottom:1px solid rgba(35,53,82,.6);font-variant-numeric:tabular-nums;vertical-align:middle}
+tr:last-child td{border-bottom:0}
+.st{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font-size:11px;border:1px solid transparent}
+.st.running{color:#a7f3d0;background:rgba(16,185,129,.13);border-color:rgba(16,185,129,.35)}
+.st.stopped{color:#cbd5e1;background:rgba(100,116,139,.18);border-color:rgba(100,116,139,.35)}
+.st.fault{color:#fecaca;background:rgba(239,68,68,.15);border-color:rgba(239,68,68,.4)}
+.st.offline{color:#fde68a;background:rgba(245,158,11,.14);border-color:rgba(245,158,11,.4)}
+.muted{color:var(--muted)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.evt{max-height:240px;overflow:auto}
+.evt .item{display:flex;gap:8px;padding:7px 2px;border-bottom:1px dashed rgba(35,53,82,.6);align-items:flex-start}
+.evt .item:last-child{border:0}
+.tag{font-size:10px;padding:1px 6px;border-radius:4px;border:1px solid var(--line);color:var(--muted);white-space:nowrap}
+.tag.info{color:#93c5fd;border-color:rgba(59,130,246,.4);background:rgba(59,130,246,.1)}
+.tag.warn{color:#fde68a;border-color:rgba(245,158,11,.4);background:rgba(245,158,11,.1)}
+.tag.alarm{color:#fecaca;border-color:rgba(239,68,68,.4);background:rgba(239,68,68,.1)}
+.alertbar{display:none;margin-bottom:10px;padding:9px 12px;border-radius:8px;background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.4);color:#fecaca}
+.alertbar.warn{background:rgba(245,158,11,.1);border-color:rgba(245,158,11,.35);color:#fde68a}
+.alertbar.show{display:block}
+.tabs{display:flex;gap:6px;flex-wrap:wrap}
+.tab{padding:5px 9px;border-radius:7px;border:1px solid var(--line);color:var(--muted);cursor:pointer;font-size:11px;background:transparent}
+.tab.on{color:var(--accent);border-color:rgba(34,211,238,.5);background:rgba(34,211,238,.08)}
+.hidden{display:none!important}
+.modal{position:fixed;inset:0;background:rgba(3,8,16,.78);display:grid;place-items:center;z-index:20;backdrop-filter:blur(4px)}
+.modal .box{width:min(400px,92vw);background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px;box-shadow:0 24px 80px rgba(0,0,0,.55)}
+.modal h3{margin:0 0 6px;font-size:16px}
+.modal p{color:var(--muted);font-size:12px;margin:0 0 12px;line-height:1.6}
+.modal input{width:100%;background:#0b1626;border:1px solid var(--line);border-radius:8px;padding:10px 12px;color:var(--txt);outline:none;font-size:13px}
+.modal .actions{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
+.toast{position:fixed;right:18px;bottom:18px;z-index:30;display:flex;flex-direction:column;gap:8px;max-width:min(440px,90vw)}
+.toast .t{padding:10px 14px;border-radius:9px;background:#0f2238;border:1px solid var(--line);border-left:3px solid var(--accent);font-size:12px;box-shadow:0 10px 30px rgba(0,0,0,.4);animation:in .18s ease-out}
+.toast .t.bad{border-left-color:var(--bad)}
+.toast .t.ok{border-left-color:var(--ok)}
+@keyframes in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.foot{margin-top:14px;color:var(--muted);font-size:11px;display:flex;flex-wrap:wrap;gap:12px;justify-content:space-between}
+.foot a{color:var(--accent);text-decoration:none}
+</style>
+</head>
+<body>
+<div class="top">
+  <div class="brand">
+    <div class="logo">PV</div>
+    <div><h1>光伏四可采集控制终端 <span class="muted" style="font-weight:400;font-size:12px">· 可观 / 可测 / 可调 / 可控</span></h1><div class="sub" id="stationLine">正在加载站点…</div></div>
+  </div>
+  <div class="badges">
+    <span class="badge"><span class="dot" id="dotDispatch"></span>调度 104 <span id="dispatchTxt" class="mono">--</span></span>
+    <span class="badge"><span class="dot" id="dotCloud"></span>用户云 <span id="cloudTxt">--</span></span>
+    <span class="badge"><span class="dot" id="dotSim"></span>模拟器</span>
+    <span class="badge"><span class="dot" id="dotMode"></span><span id="modeTxt">--</span></span>
+    <span class="badge mono" id="clock">--:--:--</span>
+  </div>
+</div>
+<div class="wrap">
+  <div class="alertbar" id="alertBar"></div>
+  <div class="grid4">
+    <div class="kpi"><div class="k">总有功功率</div><div class="v"><span id="kpiP">--</span><span class="u">kW</span></div><div class="hint" id="kpiPHint">—</div></div>
+    <div class="kpi"><div class="k">总无功功率 / PF</div><div class="v"><span id="kpiQ">--</span><span class="u">kvar</span> <span style="font-size:15px;color:var(--muted)">/</span> <span id="kpiPF" style="font-size:20px">--</span></div><div class="hint" id="kpiQHint">—</div></div>
+    <div class="kpi"><div class="k">今日发电量</div><div class="v"><span id="kpiDay">--</span><span class="u">kWh</span></div><div class="hint" id="kpiEnergyHint">—</div></div>
+    <div class="kpi"><div class="k">运行 / 在线 / 总数</div><div class="v"><span id="kpiRun">--</span> <span style="font-size:15px;color:var(--muted)">/</span> <span id="kpiOnline">--</span> <span style="font-size:15px;color:var(--muted)">/</span> <span id="kpiTotal">--</span></div><div class="hint" id="kpiAlarmHint">—</div></div>
+  </div>
+
+  <div class="row">
+    <div>
+      <div class="panel">
+        <h2><span class="t">有功功率趋势</span><span class="muted" id="chartRange">最近 5 分钟</span></h2>
+        <div class="chartBox"><canvas id="chart"></canvas></div>
+        <div class="legend"><span><i style="background:var(--accent)"></i>总有功 (kW)</span><span class="muted">数据来自本地历史库（1s 实时 / 可配历史间隔）</span></div>
+      </div>
+      <div class="panel">
+        <h2><span class="t">站点控制</span><span class="muted">控制前置防误闭锁 / 回读 / 审计</span></h2>
+        <div class="ctl">
+          <button class="btn" id="btnMode">切换就地/远方</button>
+          <button class="btn ok" data-act="start" data-target="station">全部启动</button>
+          <button class="btn danger" data-act="stop" data-target="station">全部停止</button>
+          <span class="field"><label>有功目标</label><input id="inActive" type="number" step="0.1" min="0" placeholder="kW"><span class="muted">kW</span></span>
+          <button class="btn primary" id="btnActive">应用有功</button>
+          <span class="field"><label>无功目标</label><input id="inReactive" type="number" step="0.1" placeholder="kvar"><span class="muted">kvar</span></span>
+          <button class="btn" id="btnReactive">应用无功</button>
+          <span class="field"><label>功率因数</label><input id="inPf" type="number" step="0.01" min="0.8" max="1" placeholder="0.95"></span>
+          <button class="btn" id="btnPf">应用 PF</button>
+        </div>
+        <div class="note">调度通道（IEC104 从站）与用户云通道（MQTT/JSON）独立；默认调度优先，调度命令后 60s 内本地/云端设点受限（可切换就地模式）。写操作仅针对在线且无故障的逆变器；命令均记录审计与事件。</div>
+      </div>
+    </div>
+    <div class="panel">
+      <h2><span class="t">逆变器</span><span class="muted" id="invHint"></span></h2>
+      <div style="overflow:auto">
+        <table>
+          <thead><tr><th>设备</th><th>状态</th><th>有功 kW</th><th>无功 kvar</th><th>电压 V</th><th>电流 A</th><th>PF</th><th>日电量 kWh</th><th>限值 kW</th><th>操作</th></tr></thead>
+          <tbody id="invBody"><tr><td colspan="10" class="muted">加载中…</td></tr></tbody>
+        </table>
+      </div>
+      <div class="note" style="margin-top:8px">当前站级目标返回：<span id="retActive" class="mono">--</span> kW / 无功 <span id="retReactive" class="mono">--</span> kvar / PF <span id="retPf" class="mono">--</span>；控制失败标记：<span id="cmdFailed" class="mono">--</span></div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2><span class="t">事件 / 命令 / 审计</span>
+      <span class="tabs"><button class="tab on" data-tab="events">事件</button><button class="tab" data-tab="commands">命令</button><button class="tab" data-tab="audit">审计</button></span>
+    </h2>
+    <div id="tab-events" class="evt"></div>
+    <div id="tab-commands" class="evt hidden"></div>
+    <div id="tab-audit" class="evt hidden"></div>
+  </div>
+  <div class="foot"><span>pv-gateway v1.0 · 光伏四可采集控制软件（可运行基线）· 本地 Web 默认仅回环 / 令牌鉴权</span><span id="footLinks">—</span></div>
+</div>
+
+<div class="modal" id="login">
+  <div class="box">
+    <h3>访问验证</h3>
+    <p>请输入启动日志中打印的本地访问令牌（demo 配置默认 pv-demo-token；生产请替换为随机强令牌）。令牌只保存在当前浏览器会话。</p>
+    <input id="tokenInput" type="password" placeholder="访问令牌" autocomplete="off">
+    <div class="actions"><button class="btn primary" id="btnLogin">进入控制台</button></div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(function(){
+  var token = sessionStorage.getItem("pv_token") || "";
+  var ov = null, hist = [], activeTab = "events", chartTimer = null, reqTimer = null;
+  var $ = function(id){ return document.getElementById(id); };
+  function esc(s){ return String(s == null ? "" : s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]; }); }
+  function fmt(v, d){ if(v === null || v === undefined || isNaN(Number(v))) return "--"; return Number(v).toFixed(d === undefined ? 1 : d); }
+  function hhmm(ts){ var d = new Date(ts); return ("0"+d.getHours()).slice(-2)+":"+("0"+d.getMinutes()).slice(-2)+":"+("0"+d.getSeconds()).slice(-2); }
+  function toast(msg, kind){ var box = $("toast"); var el = document.createElement("div"); el.className = "t " + (kind || ""); el.textContent = msg; box.appendChild(el); setTimeout(function(){ el.remove(); }, 4200); }
+  function api(path, opts){
+    opts = opts || {};
+    opts.headers = Object.assign({"X-Auth-Token": token, "Content-Type": "application/json"}, opts.headers || {});
+    return fetch(path, opts).then(function(r){
+      return r.json().catch(function(){ return {}; }).then(function(j){
+        if(r.status === 401){ showLogin(); throw new Error(j.error || "未授权"); }
+        if(!r.ok){ throw new Error(j.error || ("HTTP " + r.status)); }
+        return j;
+      });
+    });
+  }
+  function showLogin(){ $("login").style.display = "grid"; setTimeout(function(){ $("tokenInput").focus(); }, 30); }
+  function hideLogin(){ $("login").style.display = "none"; }
+  $("btnLogin").onclick = function(){
+    token = $("tokenInput").value.trim();
+    if(!token){ toast("请输入访问令牌", "bad"); return; }
+    sessionStorage.setItem("pv_token", token);
+    refresh().then(function(){ hideLogin(); }).catch(function(e){ toast(e.message, "bad"); });
+  };
+  $("tokenInput").addEventListener("keydown", function(e){ if(e.key === "Enter") $("btnLogin").click(); });
+
+  function setBadge(id, txtId, ok, text, cls){
+    var d = $(id); d.className = "dot " + (ok ? "ok" : (cls || ""));
+    if(txtId) $(txtId).textContent = text;
+  }
+
+  function renderOverview(o){
+    ov = o;
+    var s = o.station, t = o.totals, l = o.links || {};
+    $("stationLine").textContent = s.name + " · " + s.id + " · 容量 " + fmt(t.total_capacity_kw, 0) + " kW · " + (s.maintenance ? "维护中" : "运行中") + " · 模式 " + (s.mode === "remote" ? "远方" : "就地");
+    $("modeTxt").textContent = (s.mode === "remote" ? "远方模式" : "就地模式") + (s.dispatchLockActive ? " · 调度锁定" : "");
+    $("dotMode").className = "dot " + (s.mode === "remote" ? "ok" : "warn");
+    var d = l.dispatch || {}, c = l.cloud || {};
+    setBadge("dotDispatch", "dispatchTxt", (d.connections || 0) > 0, (d.enabled ? (d.connections || 0) + " 连接" : "停用"));
+    $("dispatchTxt").textContent = d.enabled ? ((d.connections || 0) + " 连接") : "停用";
+    $("dotCloud").className = "dot " + (c.connected ? "ok" : (c.mode === "off" ? "" : "warn"));
+    $("cloudTxt").textContent = (c.mode || "--") + (c.connected ? " 已连接" : (c.mode === "file" ? " 文件" : " 未连接")) + (c.published ? " · " + c.published : "");
+    $("dotSim").className = "dot " + (l.simulation ? "ok" : "");
+    $("clock").textContent = hhmm(Date.now());
+    $("kpiP").textContent = fmt(t.total_active_kw, 1);
+    $("kpiQ").textContent = fmt(t.total_reactive_kvar, 1);
+    $("kpiPF").textContent = fmt(t.total_power_factor, 3);
+    $("kpiDay").textContent = fmt(t.day_energy_kwh, 1);
+    $("kpiRun").textContent = t.running_count; $("kpiOnline").textContent = t.online_count; $("kpiTotal").textContent = t.inverter_count;
+    $("kpiPHint").textContent = "限值合计 " + fmt(t.active_limit_kw, 1) + " kW · 容量 " + fmt(t.total_capacity_kw, 0) + " kW";
+    $("kpiQHint").textContent = "无功设定 " + fmt(t.reactive_setpoint_kvar, 1) + " kvar · PF 设定 " + fmt(o.pfSetpointReturn, 3);
+    $("kpiEnergyHint").textContent = "年 " + fmt(t.year_energy_kwh, 0) + " · 月 " + fmt(t.month_energy_kwh, 0) + " · 总 " + fmt(t.total_energy_kwh, 0) + " kWh";
+    $("kpiAlarmHint").textContent = "故障 " + t.fault_count + " 台 · 通信失败 " + (s.lastCommError ? "是" : "否") + " · 轮询 " + s.pollCount + " 次";
+    $("retActive").textContent = fmt(o.activeTargetReturnKw, 1);
+    $("retReactive").textContent = fmt(o.reactiveTargetReturnKvar, 1);
+    $("retPf").textContent = fmt(o.pfSetpointReturn, 3);
+    $("cmdFailed").textContent = o.lastCommandFailed ? ("是（" + (o.lastCommandMessage || "") + "）") : "否";
+    // alert bar
+    var ab = $("alertBar"), msgs = [];
+    if(s.lastCommError) msgs.push("通信异常：" + s.lastCommError);
+    if(o.lastCommandFailed) msgs.push("最近控制失败：" + (o.lastCommandMessage || ""));
+    if((d.enabled && (d.connections || 0) === 0)) msgs.push("调度 104 尚无主站连接");
+    if(s.maintenance) msgs.push("终端处于维护状态");
+    if(msgs.length){ ab.className = "alertbar show" + (o.lastCommandFailed || s.lastCommError ? "" : " warn"); ab.textContent = msgs.join("；"); } else { ab.className = "alertbar"; ab.textContent = ""; }
+    // inverters
+    var rows = "";
+    (o.inverters || []).forEach(function(i){
+      var cls = i.status === "running" ? "running" : (i.status === "fault" ? "fault" : (i.status === "offline" ? "offline" : "stopped"));
+      var stTxt = {running:"运行", stopped:"停机", fault:"故障", offline:"离线"}[i.status] || i.status;
+      var ops = "";
+      if(s.mode === "local" || !s.dispatchLockActive){
+        ops += '<button class="btn sm ok" data-act="start" data-target="' + esc(i.id) + '">启动</button> ';
+        ops += '<button class="btn sm danger" data-act="stop" data-target="' + esc(i.id) + '">停止</button> ';
+      }
+      if(l.simulation){
+        ops += '<button class="btn sm warn" data-sim="' + esc(i.id) + '" data-fault="' + (i.fault ? "0" : "1") + '">' + (i.fault ? "恢复" : "故障") + '</button>';
+      }
+      rows += '<tr><td><b>' + esc(i.name) + '</b><div class="muted mono" style="font-size:10px">' + esc(i.id) + ' · Unit ' + i.unit_id + '</div></td>' +
+        '<td><span class="st ' + cls + '">' + stTxt + '</span></td>' +
+        '<td>' + fmt(i.active_power_kw, 1) + '</td><td>' + fmt(i.reactive_power_kvar, 1) + '</td>' +
+        '<td>' + fmt(i.voltage_v, 1) + '</td><td>' + fmt(i.current_a, 2) + '</td><td>' + fmt(i.power_factor, 3) + '</td>' +
+        '<td>' + fmt(i.energy_day_kwh, 1) + '</td><td>' + fmt(i.active_limit_kw, 1) + '</td><td style="white-space:nowrap">' + ops + '</td></tr>';
+    });
+    $("invBody").innerHTML = rows || '<tr><td colspan="10" class="muted">无逆变器</td></tr>';
+    $("invHint").textContent = "上限 " + fmt(t.total_capacity_kw, 0) + " kW · 数据时标 " + (s.lastPollMs ? hhmm(s.lastPollMs) : "--");
+    renderTabs(o);
+  }
+
+  function renderTabs(o){
+    var evs = o.events || [], cmds = o.commands || [], aud = o.audit || [];
+    $("tab-events").innerHTML = evs.length ? evs.map(function(e){
+      return '<div class="item"><span class="tag ' + esc(e.level) + '">' + esc(e.level) + '</span><span class="mono muted">' + hhmm(e.ts) + '</span><span>' + esc(e.message) + '</span></div>';
+    }).join("") : '<div class="muted" style="padding:8px">暂无事件</div>';
+    $("tab-commands").innerHTML = cmds.length ? cmds.map(function(c){
+      var st = c.state === "succeeded" ? "ok" : (c.state === "failed" || c.state === "rejected" ? "alarm" : "warn");
+      return '<div class="item"><span class="tag ' + st + '">' + esc(c.state) + '</span><span class="mono muted">' + hhmm(c.ts) + '</span><span><b>' + esc(c.action) + '</b> → ' + esc(c.target) + (c.value != null ? " = " + fmt(c.value, 2) : "") + ' <span class="muted">[' + esc(c.source) + ']</span> ' + esc(c.message || "") + '</span></div>';
+    }).join("") : '<div class="muted" style="padding:8px">暂无命令记录</div>';
+    $("tab-audit").innerHTML = aud.length ? aud.map(function(a){
+      return '<div class="item"><span class="tag info">' + esc(a.result) + '</span><span class="mono muted">' + hhmm(a.ts) + '</span><span><b>' + esc(a.actor) + '</b> ' + esc(a.action) + ' → ' + esc(a.target) + ' <span class="muted">' + esc(a.detail || "") + '</span></span></div>';
+    }).join("") : '<div class="muted" style="padding:8px">暂无审计记录</div>';
+    ["events","commands","audit"].forEach(function(k){ $("tab-" + k).className = "evt" + (activeTab === k ? "" : " hidden"); });
+  }
+
+  document.querySelectorAll(".tab").forEach(function(b){ b.onclick = function(){ activeTab = b.getAttribute("data-tab"); document.querySelectorAll(".tab").forEach(function(x){ x.classList.remove("on"); }); b.classList.add("on"); if(ov) renderTabs(ov); }; });
+
+  function drawChart(){
+    var cv = $("chart"), box = cv.parentElement, dpr = window.devicePixelRatio || 1;
+    var w = box.clientWidth, h = box.clientHeight;
+    cv.width = Math.max(1, Math.floor(w * dpr)); cv.height = Math.max(1, Math.floor(h * dpr));
+    var ctx = cv.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
+    var pad = {l: 42, r: 10, t: 10, b: 22};
+    var pts = hist.filter(function(r){ return r.active_power_kw != null; });
+    var maxV = 1; pts.forEach(function(p){ if(p.active_power_kw > maxV) maxV = p.active_power_kw; });
+    maxV = Math.ceil(maxV * 1.15);
+    ctx.strokeStyle = "rgba(35,53,82,.85)"; ctx.lineWidth = 1; ctx.font = "10px sans-serif"; ctx.fillStyle = "#8aa0bf";
+    for(var i = 0; i <= 4; i++){
+      var y = pad.t + (h - pad.t - pad.b) * i / 4;
+      ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
+      var val = maxV * (1 - i / 4); ctx.fillText(val.toFixed(0), 4, y + 3);
+    }
+    if(pts.length < 2){ ctx.fillStyle = "#8aa0bf"; ctx.fillText("等待历史数据…", w / 2 - 42, h / 2); return; }
+    var t0 = pts[0].ts, t1 = pts[pts.length - 1].ts; if(t1 === t0) t1 = t0 + 1;
+    function X(ts){ return pad.l + (w - pad.l - pad.r) * (ts - t0) / (t1 - t0); }
+    function Y(v){ return pad.t + (h - pad.t - pad.b) * (1 - v / maxV); }
+    ctx.beginPath(); ctx.moveTo(X(t0), Y(0));
+    pts.forEach(function(p){ ctx.lineTo(X(p.ts), Y(p.active_power_kw)); });
+    ctx.lineTo(X(t1), Y(0)); ctx.closePath();
+    var g = ctx.createLinearGradient(0, pad.t, 0, h - pad.b); g.addColorStop(0, "rgba(34,211,238,.28)"); g.addColorStop(1, "rgba(34,211,238,0)"); ctx.fillStyle = g; ctx.fill();
+    ctx.beginPath(); pts.forEach(function(p, idx){ if(idx === 0) ctx.moveTo(X(p.ts), Y(p.active_power_kw)); else ctx.lineTo(X(p.ts), Y(p.active_power_kw)); });
+    ctx.strokeStyle = "#22d3ee"; ctx.lineWidth = 2; ctx.stroke();
+    var lp = pts[pts.length - 1]; ctx.fillStyle = "#22d3ee"; ctx.beginPath(); ctx.arc(X(lp.ts), Y(lp.active_power_kw), 3.2, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#8aa0bf"; ctx.fillText(hhmm(t0), pad.l, h - 6); var label = hhmm(t1); ctx.fillText(label, w - pad.r - ctx.measureText(label).width, h - 6);
+  }
+
+  function refresh(){
+    if(!token) return Promise.resolve();
+    return api("/api/overview").then(function(o){ renderOverview(o); }).catch(function(e){ if(!/未授权/.test(e.message)) toast(e.message, "bad"); });
+  }
+  function refreshHistory(){
+    if(!token) return Promise.resolve();
+    return api("/api/history?minutes=5").then(function(j){ hist = j.rows || []; drawChart(); }).catch(function(){});
+  }
+  function startTimers(){
+    if(reqTimer) clearInterval(reqTimer); if(chartTimer) clearInterval(chartTimer);
+    reqTimer = setInterval(function(){ refresh(); }, 1000);
+    chartTimer = setInterval(function(){ refreshHistory(); }, 2000);
+  }
+
+  function postControl(action, target, value){
+    var body = { action: action, target: target || "station", confirm: true };
+    if(value !== null && value !== undefined && value !== "") body.value = Number(value);
+    return api("/api/control", {method: "POST", body: JSON.stringify(body)}).then(function(j){ toast("命令成功：" + (j.command && j.command.message || "已执行"), "ok"); return refresh(); }).catch(function(e){ toast("命令失败：" + e.message, "bad"); refresh(); });
+  }
+  function ask(text){ return window.confirm(text); }
+
+  document.addEventListener("click", function(ev){
+    var b = ev.target.closest("button"); if(!b) return;
+    var act = b.getAttribute("data-act");
+    if(act){
+      var target = b.getAttribute("data-target");
+      if(!ask("确认执行 " + (target === "station" ? "站点全部" : target) + " " + (act === "start" ? "启动" : "停止") + "？")) return;
+      b.disabled = true; postControl(act, target).then(function(){ b.disabled = false; });
+      return;
+    }
+    var sim = b.getAttribute("data-sim");
+    if(sim){
+      var fault = b.getAttribute("data-fault") === "1";
+      if(!ask("确认对 " + sim + (fault ? " 注入故障" : " 恢复故障") + "（仅模拟器）？")) return;
+      api("/api/sim/fault", {method: "POST", body: JSON.stringify({inverter_id: sim, fault: fault})}).then(function(){ toast("模拟故障状态已更新", "ok"); refresh(); }).catch(function(e){ toast(e.message, "bad"); });
+    }
+  });
+  $("btnActive").onclick = function(){ var v = parseFloat($("inActive").value); if(isNaN(v)){ toast("请输入有功目标(kW)", "bad"); return; } if(ask("确认下发总有功目标 " + v + " kW？")) postControl("set_active_target", "station", v); };
+  $("btnReactive").onclick = function(){ var v = parseFloat($("inReactive").value); if(isNaN(v)){ toast("请输入无功目标(kvar)", "bad"); return; } if(ask("确认下发总无功目标 " + v + " kvar？")) postControl("set_reactive", "station", v); };
+  $("btnPf").onclick = function(){ var v = parseFloat($("inPf").value); if(isNaN(v)){ toast("请输入功率因数(0.8~1.0)", "bad"); return; } if(ask("确认下发功率因数设定 " + v + "？")) postControl("set_pf", "station", v); };
+  $("btnMode").onclick = function(){
+    if(!ov) return;
+    var next = ov.station.mode === "remote" ? "local" : "remote";
+    if(!ask("确认切换为 " + (next === "remote" ? "远方模式（允许调度控制）" : "就地模式（拒绝调度控制）") + "？")) return;
+    api("/api/mode", {method: "POST", body: JSON.stringify({mode: next, confirm: true})}).then(function(){ toast("模式已切换", "ok"); refresh(); }).catch(function(e){ toast(e.message, "bad"); });
+  };
+  window.addEventListener("resize", function(){ drawChart(); });
+  if(!token){ showLogin(); } else { hideLogin(); }
+  refresh().then(function(){ return refreshHistory(); }).then(startTimers).catch(function(){ startTimers(); });
+  setInterval(function(){ $("clock").textContent = hhmm(Date.now()); }, 1000);
+})();
+</script>
+</body>
+</html>

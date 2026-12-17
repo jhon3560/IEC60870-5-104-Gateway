@@ -1,0 +1,28 @@
+[Unit]
+Description=PV Four-Observable Gateway (pv-gateway)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pv-gateway
+Group=pv-gateway
+ExecStart=/opt/pv-gateway/bin/pv-gateway run --config /etc/pv-gateway/config.json
+WorkingDirectory=/var/lib/pv-gateway
+Restart=on-failure
+RestartSec=3
+RuntimeDirectory=pv-gateway
+StateDirectory=pv-gateway
+LogsDirectory=pv-gateway
+# 加固建议（按目标 OS 能力调整）
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/pv-gateway /data/pv-gateway
+PrivateTmp=true
+# 104 需监听调度专网/APN 网卡 IP；Web 默认仅回环
+# AmbientCapabilities=CAP_NET_BIND_SERVICE
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

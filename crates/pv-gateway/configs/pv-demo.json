@@ -1,0 +1,98 @@
+{
+  "station": {
+    "id": "pv-demo-001",
+    "name": "示例分布式光伏电站（演示）",
+    "common_address": 1,
+    "grid_region": "示例-待按目标网省替换",
+    "capacity_kw": 180
+  },
+  "inverters": [
+    {
+      "id": "inv-01",
+      "name": "1# 逆变器",
+      "transport": {
+        "type": "tcp",
+        "address": "127.0.0.1",
+        "port": 15020
+      },
+      "unit_id": 1,
+      "capacity_kw": 100
+    },
+    {
+      "id": "inv-02",
+      "name": "2# 逆变器",
+      "transport": {
+        "type": "tcp",
+        "address": "127.0.0.1",
+        "port": 15020
+      },
+      "unit_id": 2,
+      "capacity_kw": 80
+    }
+  ],
+  "polling": {
+    "interval_ms": 1000,
+    "timeout_ms": 400,
+    "retries": 1,
+    "history_interval_ms": 2000,
+    "offline_after_failures": 3
+  },
+  "dispatch": {
+    "enabled": true,
+    "bind": "127.0.0.1",
+    "port": 2404,
+    "apn": "grid-apn-示例",
+    "sbo_enforce": true,
+    "sbo_timeout_ms": 5000,
+    "point_map_note": "点表映射见 docs/PV_FOUR_OBSERVABLE_REQUIREMENTS.md / deploy-templates/pv/；软件内置映射与模板一致（遥测 1001-1020/个体 1101+、遥信 2001+/2140+、遥调 3001-3004、遥控 4001+/4003）"
+  },
+  "control": {
+    "local_enabled": true,
+    "cloud_enabled": true,
+    "dispatch_priority": 100,
+    "local_priority": 60,
+    "cloud_priority": 50,
+    "ramp_percent_per_second": 25,
+    "target_tolerance_percent": 5,
+    "command_timeout_ms": 15000,
+    "dispatch_lock_seconds": 60,
+    "initial_mode": "remote"
+  },
+  "storage": {
+    "path": "data/pv-gateway.db",
+    "retention_days": 365
+  },
+  "cloud": {
+    "mode": "file",
+    "file_path": "data/cloud-telemetry.jsonl",
+    "interval_ms": 1000,
+    "topic_prefix": "pv/v1/pv-demo-001",
+    "control_enabled": true,
+    "apn": "user-apn-示例",
+    "mqtt": {
+      "host": "127.0.0.1",
+      "port": 1883,
+      "client_id": "pv-demo-001",
+      "username": "",
+      "password": "",
+      "tls": false,
+      "ca_file": "",
+      "cert_file": "",
+      "key_file": "",
+      "keep_alive_secs": 30
+    }
+  },
+  "web": {
+    "bind": "127.0.0.1",
+    "port": 8080,
+    "auth_token": "pv-demo-token"
+  },
+  "simulation": {
+    "enabled": true,
+    "bind": "127.0.0.1",
+    "port": 15020,
+    "mode": "demo",
+    "irradiance_percent": 75,
+    "fault_inverter": ""
+  }
+}

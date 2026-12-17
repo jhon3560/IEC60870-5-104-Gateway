@@ -785,7 +785,7 @@ fn build_response_frame(recv: &[u8], cot: u8, seq: &mut SeqState) -> Vec<u8> {
 
 /// 控制命令携带的值(按命令族)。
 #[derive(Debug, Clone, Copy)]
-enum CommandValue {
+pub enum CommandValue {
     Single(bool),
     Double(u8),
     /// RCS 原始低 2 位:1=降一步,2=升一步(0/3 为标准保留值,照记录不执行步进)。
@@ -811,6 +811,30 @@ impl CommandValue {
         }
     }
 }
+
+/// 外部控制守卫/执行钩子（供光伏四可等业务网关在 ACK 前防误闭锁、执行后驱动下游）。
+/// 默认 None，保持模拟器/既有行为不变。
+#[derive(Debug, Clone)]
+pub struct ControlValidationRequest {
+    pub common_address: u16,
+    pub ioa: u32,
+    pub asdu_type: AsduTypeId,
+    pub value: CommandValue,
+    pub is_select: bool,
+    pub qu: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct ControlExecuted {
+    pub common_address: u16,
+    pub ioa: u32,
+    pub asdu_type: AsduTypeId,
+    pub value: CommandValue,
+    pub qu: u8,
+}
+
+pub type ControlValidator = std::sync::Arc<dyn Fn(&ControlValidationRequest) -> Result<(), String> + Send + Sync>;
+pub type ControlExecutedHook = std::sync::Arc<dyn Fn(ControlExecuted) + Send + Sync>;
 
 /// 解析后的控制方向命令。
 struct ParsedControlCommand {
@@ -931,7 +955,21 @@ fn command_rejected_log(cmd: &ParsedControlCommand, ca: u16, reason: &str, cot: 
 /// 控制命令统一处理:COT 校验 → 目标解析(显式映射 / 自动同 CA+IOA / 未映射
 /// 策略)→ SBO 状态机 → 执行(写控制点自身 + 映射目标)→ 应答帧构造。
 /// 不做任何 IO;replies/spontaneous 由调用方按各自路径投递。
+#[allow(dead_code)]
 async fn process_control_command(
+    data: &[u8],
+    cause: u8,
+    ca: u16,
+    cmd: ParsedControlCommand,
+    stations: &SharedStations,
+    ops: &RemoteOperationConfig,
+    select_state: &mut SelectStateMap,
+    layout: &AsduLayout,
+) -> ControlCommandOutcome {
+    process_control_command_with_hooks(data, cause, ca, cmd, stations, ops, select_state, layout, None, None).await
+}
+
+async fn process_control_command_with_hooks(
     _data: &[u8],
     cause: u8,
     ca: u16,
@@ -940,6 +978,8 @@ async fn process_control_command(
     ops: &RemoteOperationConfig,
     select_state: &mut SelectStateMap,
     layout: &AsduLayout,
+    control_validator: Option<&ControlValidator>,
+    control_executed: Option<&ControlExecutedHook>,
 ) -> ControlCommandOutcome {
     let mut out = ControlCommandOutcome { reply_cots: Vec::new(), log_entries: Vec::new(), spontaneous: None };
     let sel_key = (ca, cmd.ioa, cmd.type_id);
@@ -1066,6 +1106,25 @@ async fn process_control_command(
         return out;
     }
 
+    // —— 外部业务守卫（光伏四可防误闭锁/越限/远方/在线等；默认 None 不启用） ——
+    if let Some(validate) = control_validator {
+        let req = ControlValidationRequest {
+            common_address: ca,
+            ioa: cmd.ioa,
+            asdu_type: cmd.type_id,
+            value: cmd.value.clone(),
+            is_select: cmd.is_select,
+            qu: cmd.qu,
+        };
+        if let Err(reason) = validate(&req) {
+            if ops.answer_commands {
+                out.reply_cots.push(7 | 0x40);
+            }
+            out.log_entries.push(command_rejected_log(&cmd, ca, &format!("guard_rejected:{reason}"), 7 | 0x40));
+            return out;
+        }
+    }
+
     // —— Select(S/E=1):记录 SBO 状态,只回选择确认,不执行 ——
     if cmd.is_select {
         if ops.sbo_enforce || configured_sbo == Some(true) {
@@ -1132,6 +1191,16 @@ async fn process_control_command(
         out.spontaneous = target.map(|(tca, tioa, ttype)| (tca, (tioa, ttype)));
     }
 
+    if let Some(executed) = control_executed {
+        executed(ControlExecuted {
+            common_address: ca,
+            ioa: cmd.ioa,
+            asdu_type: cmd.type_id,
+            value: cmd.value.clone(),
+            qu: cmd.qu,
+        });
+    }
+
     let target_desc = match target {
         Some((tca, tioa, ttype)) => format!("{}@{}:{}", ttype.name(), tca, tioa),
         None => "unmapped".to_string(),
@@ -1179,6 +1248,10 @@ pub struct SlaveServer {
     pub remote_ops: SharedRemoteOps,
     /// 协议时序参数 (服务器级)。一期仅持久化,运行时尚未严格驱动 t1/t2/t3。
     pub protocol_timing: SharedProtocolTiming,
+    /// 可选控制守卫：在 select/execute ACK 前校验（防误闭锁/越限/远方/在线等）。
+    pub control_validator: Option<ControlValidator>,
+    /// 可选执行后钩子：在命令被接受并写点后通知业务层（下游写/分配/审计）。
+    pub control_executed: Option<ControlExecutedHook>,
     state: ServerState,
     shutdown_flag: Arc<std::sync::atomic::AtomicBool>,
     /// 与 `shutdown_flag` 搭配:stop() 置位标志后立即唤醒周期任务,
@@ -1201,6 +1274,8 @@ impl SlaveServer {
             log_collector: None,
             remote_ops: Arc::new(RwLock::new(RemoteOperationConfig::default())),
             protocol_timing: Arc::new(RwLock::new(ProtocolTimingConfig::default())),
+            control_validator: None,
+            control_executed: None,
             state: ServerState::Stopped,
             shutdown_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
@@ -1243,6 +1318,22 @@ impl SlaveServer {
     pub fn with_log_collector(mut self, collector: Arc<LogCollector>) -> Self {
         self.log_collector = Some(collector);
         self
+    }
+
+    /// 配置控制守卫/执行钩子（业务网关用；None 保持默认模拟器行为）。
+    pub fn with_control_hooks(
+        mut self,
+        validator: Option<ControlValidator>,
+        executed: Option<ControlExecutedHook>,
+    ) -> Self {
+        self.control_validator = validator;
+        self.control_executed = executed;
+        self
+    }
+
+    /// 当前已建立的主站连接数（供业务状态展示；只读统计）。
+    pub async fn connection_count(&self) -> usize {
+        self.connections.read().await.len()
     }
 
     pub fn state(&self) -> ServerState { self.state }
@@ -1421,6 +1512,8 @@ impl SlaveServer {
         let remote_ops = self.remote_ops.clone();
         let protocol_timing = self.protocol_timing.clone();
         let layout = self.transport.layout;
+        let control_validator = self.control_validator.clone();
+        let control_executed = self.control_executed.clone();
 
         // Start cyclic background task.
         let cyclic_stations = self.stations.clone();
@@ -1570,6 +1663,8 @@ impl SlaveServer {
                         let connections = connections.clone();
                         let remote_ops = remote_ops.clone();
                         let protocol_timing = protocol_timing.clone();
+                        let control_validator = control_validator.clone();
+                        let control_executed = control_executed.clone();
                         tokio::spawn(async move {
                         let stations = stations.clone();
                         let lc = log_collector.clone();
@@ -1579,6 +1674,8 @@ impl SlaveServer {
                         let conn_remote_ops = remote_ops.clone();
                         let conn_protocol_timing = protocol_timing.clone();
                         let conn_layout = layout;
+                        let conn_control_validator = control_validator.clone();
+                        let conn_control_executed = control_executed.clone();
 
                         // TLS 握手改到 async 路径(N6):旧实现是 spawn_blocking + 阻塞式
                         // native-tls(accept/read/write 全阻塞),阻塞线程必须自己读 ACK,
@@ -1722,7 +1819,7 @@ impl SlaveServer {
                             // Keep its handle so stop() can cancel read().await immediately.
                             let connections_for_handle = Arc::clone(&connections);
                             let reader_handle = tokio::spawn(async move {
-                                handle_client_read_loop(rh, stations_for_reader, lc_for_reader, flag, connections, queue_for_reader, seq_for_reader, started_for_reader, addr_for_read, conn_remote_ops, conn_protocol_timing, conn_layout).await;
+                                handle_client_read_loop(rh, stations_for_reader, lc_for_reader, flag, connections, queue_for_reader, seq_for_reader, started_for_reader, addr_for_read, conn_remote_ops, conn_protocol_timing, conn_layout, conn_control_validator, conn_control_executed).await;
                                 // 读循环退出 = 对端已断开,通知写任务退出以释放 WriteHalf。
                                 conn_closed_for_reader.store(true, std::sync::atomic::Ordering::SeqCst);
                             });
@@ -1939,6 +2036,8 @@ async fn handle_client_read_loop(
     remote_ops: SharedRemoteOps,
     protocol_timing: SharedProtocolTiming,
     layout: AsduLayout,
+    control_validator: Option<ControlValidator>,
+    control_executed: Option<ControlExecutedHook>,
 ) {
     let mut buf = [0u8; 8192];
     let mut reassembly_buf: Vec<u8> = Vec::with_capacity(65536);
@@ -2587,9 +2686,10 @@ async fn handle_client_read_loop(
                     45..=51 | 58..=64 => {
                         match parse_control_command(asdu_type, &data[..n], layout) {
                             Some(cmd) => {
-                                let outcome = process_control_command(
+                                let outcome = process_control_command_with_hooks(
                                     &data[..n], cause, ca, cmd,
                                     &stations, &ops_snapshot, &mut select_state, &layout,
+                                    control_validator.as_ref(), control_executed.as_ref(),
                                 ).await;
                                 for cot in outcome.reply_cots.clone() {
                                     enqueue_i_frames(&seq, &queue, |s| {

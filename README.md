@@ -139,6 +139,7 @@ cd master-frontend && npm ci && npm run build
 | [文档索引](docs/README.md) | 全部活文档导航（+ 历史归档说明） |
 | [功能手册](docs/FEATURES.md) | 控制台页签、协议矩阵、点表与工程值、高可用、API、规模上限 |
 | [架构与实现](docs/ARCHITECTURE.md) | 组件/数据流、模块地图、协议引擎、并发模型、关键上限、测试体系 |
+| [光伏四可终端软件 v1.0](crates/pv-gateway/README.md) | **可运行软件基线**：Modbus 采集→PV 数据/控制/审计→IEC104 调度从站 + MQTT/JSON 用户云 + 本地 Web 控制台；含模拟器、单元/e2e 测试、发布脚本（未审计/未认证，边界见 README） | 产品、研发、实施 |
 | [光伏四可装置需求](docs/PV_FOUR_OBSERVABLE_REQUIREMENTS.md) / [架构与改造方案](docs/PV_FOUR_OBSERVABLE_ARCHITECTURE.md) | **自研 4G 网关/DTU 产品化方向**：四可需求基线、双 SKU、一发双收、控制/安全/硬件/验收矩阵、现有差距与路线；配套 [PV 点表/配置模板](deploy-templates/pv/README.md) | 产品、研发、验收 |
 | [协议能力现状与路线](docs/PROTOCOL_ROADMAP.md) | 各协议完成度、未做项、下一步优先级 |
 | [IEC102 FT1.2](docs/IEC102_FT12.md) | 帧格式、标准 ASDU、记录地址、未实现项 |
