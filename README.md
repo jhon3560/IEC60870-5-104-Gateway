@@ -146,6 +146,7 @@ cd master-frontend && npm ci && npm run build
 | [安全设计](docs/security.md) | 信任边界、鉴权、TLS/mTLS、集群加密、已知缺口 |
 | [已知不足与设计取舍](docs/KNOWN_LIMITATIONS.md) | **所有"没做/刻意不做/打折扣"的地方** |
 | [2026-12 审计与修复纪要](docs/AUDIT_2026-12.md) | 上一轮审计的问题编号、证据、修法与提交 |
+| [审计状态台账](docs/audit/AUDIT_STATUS.md) / [接受风险](docs/audit/ACCEPTED_RISKS.md) | SCADA finding 逐条 delta/状态、开放与接受项、放行判断；接受风险 owner/期限/缓解/签字与现场门禁 | 研发、验收 |
 | [审计 SOP](docs/AUDIT_SOP.md) / [审计技能](.agents/skills/scada-audit/SKILL.md) | 全盘/专项审计流程（Phase 0–8）、威胁模型、标准矩阵、退出标准、AUDIT_STATUS/接受风险模板；SCADA 专项红线与基线命令 | 研发、验收 |
 | [DSH 审计技能调研与流程差距](docs/AUDIT_SKILLS_AND_PROCESS_GAPS_2026-12-17.md) | 官方市场核查、第三方/本地审计技能短名单、我们审计流程的 13 项不足与落地路线 | 研发、验收 |
 | [全盘复审计报告（2026-12-17）](docs/AUDIT_2026-12-17.md) / [子报告](docs/audit-2026-12-17/) | 协议标准/非标兼容、竞态（C1–C8）、codegraph 调用图、安全依赖、验证与残留（SCADA + iot-gateway） |

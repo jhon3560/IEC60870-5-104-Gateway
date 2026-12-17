@@ -130,7 +130,7 @@
 |---|---|---|---|---|---|---|---|
 | IOT2-X-01 | High/P1 | 一句话 | file:line / 日志 / 探针 | 业务/安全影响 | commit + test | open/fixed/accepted | @ |
 
-### 6.2 AUDIT_STATUS 行（建议路径 docs/audit/AUDIT_STATUS.md）
+### 6.2 AUDIT_STATUS 行（实际文件 docs/audit/AUDIT_STATUS.md；配套 ACCEPTED_RISKS.md）
 
 | ID | 级别 | 主题 | 状态 | 证据/提交 | 回归测试 | Owner | 接受/到期 |
 |---|---|---|---|---|---|---|---|
@@ -162,7 +162,7 @@ id, severity, title, category, files, lines, evidence, impact, fix_commit, regre
 
 ## 8. 项目入口
 
-- SCADA：技能 .agents/skills/scada-audit/SKILL.md；历史 docs/AUDIT_2026-12-17.md、docs/AUDIT_2026-12.md；边界 docs/KNOWN_LIMITATIONS.md；安全 docs/security.md；证据 docs/audit-2026-12-17/。
-- IoT：技能 .agents/skills/iot-audit/SKILL.md；历史 docs/AUDIT_2026-12-17.md、docs/AUDIT_2026-12-16.md；协议 docs/IOT_PROTOCOL.md；边界 docs/KNOWN_LIMITATIONS.md；证据 docs/audit-2026-12-17/、deploy-templates/iot/evidence/。
+- SCADA：技能 .agents/skills/scada-audit/SKILL.md；**状态台账 docs/audit/AUDIT_STATUS.md、接受风险 docs/audit/ACCEPTED_RISKS.md**；历史 docs/AUDIT_2026-12-17.md、docs/AUDIT_2026-12.md；边界 docs/KNOWN_LIMITATIONS.md；安全 docs/security.md；证据 docs/audit-2026-12-17/。
+- IoT：技能 .agents/skills/iot-audit/SKILL.md；**状态台账 docs/audit/AUDIT_STATUS.md、接受风险 docs/audit/ACCEPTED_RISKS.md**；历史 docs/AUDIT_2026-12-17.md、docs/AUDIT_2026-12-16.md；协议 docs/IOT_PROTOCOL.md；边界 docs/KNOWN_LIMITATIONS.md；证据 docs/audit-2026-12-17/、deploy-templates/iot/evidence/。
 - 跨仓调研与差距：docs/AUDIT_SKILLS_AND_PROCESS_GAPS_2026-12-17.md（两仓同文）。
 - 技能使用：项目 audit 技能为主；diff 用 code-review；安全/OT/威胁建模用 cyber-skills；标准查证用 research；测试设计用 qa-skills（若装）；方法论框架用 dsh-engineering-skills（若装）。不要求第三方运行时代码。

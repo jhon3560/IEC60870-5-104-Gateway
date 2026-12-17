@@ -10,7 +10,7 @@ keywords: [audit, scada, iec104, iec102, modbus, opcua, concurrency, tauri, revi
 
 ## 触发后第一步（省 token，先读最小集合）
 
-1. 读 docs/AUDIT_SOP.md（流程/退出标准/模板）、docs/AUDIT_2026-12-17.md（上轮结论/残余）、docs/KNOWN_LIMITATIONS.md、docs/security.md；若存在 docs/audit/AUDIT_STATUS.md，先做 delta。
+1. 读 docs/AUDIT_SOP.md（流程/退出标准/模板）、docs/AUDIT_2026-12-17.md（上轮结论/残余）、docs/KNOWN_LIMITATIONS.md、docs/security.md；读 docs/audit/AUDIT_STATUS.md 与 docs/audit/ACCEPTED_RISKS.md（已建立），先做 delta。
 2. git status --short、git log --oneline -5、当前分支/固定点；确认未授权环境/真机不动。
 3. 声明本次审计类型（全盘/专项/差异/发布门禁）、范围、固定点、时间盒与退出标准；加载 code-review（diff 两轴）与 cyber-skills 相关安全框架（如已接入）。
 4. 不在未读上轮报告与 KNOWN 的情况下重复报已知边界。
